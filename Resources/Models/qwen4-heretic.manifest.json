@@ -12,7 +12,8 @@
   },
   "attribution": [
     "Qwen4-35B-A3B is by Alibaba Qwen (huggingface.co/Qwen/Qwen4-35B-A3B).",
-    "Heretic alignment and ModelOpt NVFP4 quantization by yanauto (huggingface.co/yanauto/Qwen4-35B-A3B-Heretic-NVFP4)."
+    "Active local 4-bit GGUF uses Unsloth UD-IQ4_XS (huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) spliced with OS-Software Heretic v3 (huggingface.co/OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v3-GGUF).",
+    "Legacy NVFP4 file list below tracks yanauto ModelOpt NVFP4 quantization (huggingface.co/yanauto/Qwen4-35B-A3B-Heretic-NVFP4)."
   ],
   "totalBytes": 46920402677,
   "files": [

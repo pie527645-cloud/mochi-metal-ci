@@ -175,7 +175,14 @@ public enum MemoryStore {
     }
 
     public static func normalizedKey(_ text: String) -> String {
-        text.split(whereSeparator: \.isWhitespace).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let folded = text.lowercased().map { ch -> Character in
+            (ch.isLetter || ch.isNumber || ch.isWhitespace) ? ch : " "
+        }
+        let clean = String(folded).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        if !clean.isEmpty {
+            return clean
+        }
+        return text.split(whereSeparator: \.isWhitespace).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }
 
     /// Deterministic 10-hex-character short hash derived from kind + normalized text (stable across devices without schema changes).
@@ -265,16 +272,24 @@ public enum MemoryStore {
         let appearance = ((g["appearance"] as? String) ?? "")
             .split(whereSeparator: \.isWhitespace)
             .joined(separator: " ")
+        var seenTraits: Set<String> = []
         let traits = ((g["evolving_traits"] as? [Any]) ?? []).compactMap { item -> String? in
             let s = String(describing: item).split(whereSeparator: \.isWhitespace).joined(separator: " ")
-            return s.isEmpty ? nil : s
+            guard !s.isEmpty else { return nil }
+            let k = normalizedKey(s)
+            guard seenTraits.insert(k).inserted else { return nil }
+            return s
         }
         let style = ((g["self_style_note"] as? String) ?? "")
             .split(whereSeparator: \.isWhitespace)
             .joined(separator: " ")
+        var seenOpinions: Set<String> = []
         let opinions = ((g["formed_opinions"] as? [Any]) ?? []).compactMap { item -> String? in
             let s = String(describing: item).split(whereSeparator: \.isWhitespace).joined(separator: " ")
-            return s.isEmpty ? nil : s
+            guard !s.isEmpty else { return nil }
+            let k = normalizedKey(s)
+            guard seenOpinions.insert(k).inserted else { return nil }
+            return s
         }
         return CharacterGrowth(
             appearance: appearance,

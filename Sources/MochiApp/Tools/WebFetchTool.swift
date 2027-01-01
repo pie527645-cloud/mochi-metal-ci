@@ -195,13 +195,18 @@ public enum WebFetchTool {
         guard isOnline else {
             return offlineFallbackHint
         }
-        guard let (data, encName) = await fetchBytesCapped(url: url, timeout: 10) else {
-            return "Unable to load webpage (timed out or blocked). Fall back to search_knowledge (offline library) or try a different source."
+        let fetchResult = await fetchBytesCapped(url: url, timeout: 10)
+        guard let fetched = fetchResult.payload else {
+            let reason = fetchResult.errorReason ?? "timed out or blocked"
+            return "Unable to load webpage (\(reason)). Fall back to search_knowledge (offline library) or try a different source."
         }
-        let raw = decodeText(data: data, encodingName: encName)
-        let clean = stripHTML(raw)
-        let clipped = String(clean.prefix(8000))
-        if clipped.isEmpty {
+        let raw = decodeText(data: fetched.data, encodingName: fetched.encodingName)
+        let mime = (fetched.mimeType ?? "").lowercased()
+        let isPlainOrJSON = mime.contains("text/plain") || mime.contains("application/json")
+        let clean = isPlainOrJSON ? raw.trimmingCharacters(in: .whitespacesAndNewlines) : stripHTML(raw)
+        let wasTruncated = clean.count > 8000
+        let clipped = wasTruncated ? String(clean.prefix(8000)) + "\n[truncated]" : clean
+        if clean.isEmpty {
             return "Webpage returned no readable text."
         }
         let safeURL = Sanitizer.sanitizeAttributeValue(trimmed)
@@ -216,29 +221,40 @@ public enum WebFetchTool {
     }
 
     /// Streams at most `maxDownloadBytes` so huge responses never spike RAM next to the 35B model.
-    private static func fetchBytesCapped(url: URL, timeout: TimeInterval) async -> (Data, String?)? {
+    private static func fetchBytesCapped(url: URL, timeout: TimeInterval) async -> (payload: (data: Data, encodingName: String?, mimeType: String?)?, errorReason: String?) {
         var req = URLRequest(url: url)
         req.timeoutInterval = timeout
         req.setValue("Mochi-iOS/1.0 (https://github.com/pie527645-cloud/mochi-metal-ci; local-personal-client)", forHTTPHeaderField: "User-Agent")
         do {
             let ssrfDelegate = SSRFRedirectGuardDelegate()
             let session = URLSession(configuration: .ephemeral, delegate: ssrfDelegate, delegateQueue: nil)
-            defer { session.finishTasksAndInvalidate() }
+            var hitCap = false
+            defer {
+                if hitCap {
+                    session.invalidateAndCancel()
+                } else {
+                    session.finishTasksAndInvalidate()
+                }
+            }
             let (asyncBytes, response) = try await session.bytes(for: req)
-            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-                return nil
+            guard let http = response as? HTTPURLResponse else {
+                return (nil, "non-HTTP response")
+            }
+            guard (200..<300).contains(http.statusCode) else {
+                return (nil, "HTTP \(http.statusCode)")
             }
             var data = Data()
             data.reserveCapacity(16_384)
             for try await byte in asyncBytes {
                 data.append(byte)
                 if data.count >= maxDownloadBytes {
+                    hitCap = true
                     break
                 }
             }
-            return (data, response.textEncodingName)
+            return ((data, response.textEncodingName, response.mimeType), nil)
         } catch {
-            return nil
+            return (nil, error.localizedDescription)
         }
     }
 

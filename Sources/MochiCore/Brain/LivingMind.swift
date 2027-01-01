@@ -421,15 +421,15 @@ public enum LivingMind {
             "whats up",
         ]
 
+        let greetingPattern = "^(?:hey|hi|hii+|hello|yo|sup|good\\s+(?:morning|afternoon|evening|night)|happy\\s+new\\s+year|what'?s\\s+up|how'?s\\s+it\\s+going)\\b"
+
         var candidates: [String] = []
         // 1. Recent user turns (skip assistant echoes and casual banter).
         for msg in recentMessages.reversed().prefix(10) {
             let trimmed = msg.text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty, !MemoryStore.isPureBanter(trimmed) else { continue }
-            if msg.role == "assistant" {
-                if !trimmed.contains("?") { continue }
-                if !lastAssistantNorm.isEmpty && MemoryStore.normalizedKey(trimmed) == lastAssistantNorm { continue }
-            }
+            if msg.role == "assistant" { continue }
+            if trimmed.lowercased().range(of: greetingPattern, options: .regularExpression) != nil { continue }
             candidates.append(trimmed)
         }
         // 2. Journals (most recent entries).
@@ -512,6 +512,35 @@ public enum LivingMind {
             guard queryToks.count >= 3 else { continue }
             if seenTokenSets.contains(where: { jaccard(queryToks, $0) >= 0.55 }) { continue }
             return query
+        }
+
+        let seedBank = [
+            "starling murmurations collective phase transitions",
+            "slime mold physarum shortest path networks",
+            "mantis shrimp circularly polarized vision",
+            "ephemeral desert flower rain triggers",
+            "voynich manuscript statistical entropy studies",
+            "japanese kintsugi lacquer polymer chemistry",
+            "glacial erratic boulders paleoclimate maps",
+            "antikythera mechanism epicyclic gear trains",
+            "deep ocean hydrothermal vent chemosynthesis",
+            "acoustic levitation standing wave nodes",
+            "origami miura fold rigid deployable structures",
+            "mycorrhizal fungal nutrient exchange signals",
+            "medieval islamic geometric girih tiling",
+            "glass harp resonance stick slip physics",
+            "tardigrade cryptobiosis disordered proteins",
+            "solar coronal rain magnetic condensation",
+            "crows causal water displacement problem solving",
+            "bioluminescent dinoflagellate shear glow",
+            "viking sunstone calcite polarization navigation",
+            "resonant chaldni plate nodal sand patterns",
+        ]
+        for seed in seedBank {
+            let seedToks = contentTokens(seed, limit: 8)
+            if !seenTokenSets.contains(where: { jaccard(seedToks, $0) >= 0.55 }) {
+                return seed
+            }
         }
         return nil
     }

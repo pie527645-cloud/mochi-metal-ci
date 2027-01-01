@@ -70,7 +70,13 @@ public actor MochiSolo763BMetalStreamer {
   public static func applyNoCacheHint(fd: Int32) -> Bool { guard fd >= 0 else { return false }; return Darwin.fcntl(fd, F_NOCACHE, 1) == 0 }
   public static func constantTimeEqual(_ a: [UInt8], _ b: [UInt8]) -> Bool { guard a.count == b.count, a.isEmpty == false else { return false }; var d: UInt8 = 0; for i in 0..<a.count { d |= a[i] ^ b[i] }; return d == 0 }
   private static func r16(_ b: [UInt8], _ o: Int) -> UInt16 { (UInt16(b[o]) << 8) | UInt16(b[o + 1]) }
-  private static func r32(_ b: [UInt8], _ o: Int) -> UInt32 { (UInt32(b[o]) << 24) | (UInt32(b[o + 1]) << 16) | (UInt32(b[o + 2]) << 8) | UInt32(b[o + 3]) }
+  private static func r32(_ b: [UInt8], _ o: Int) -> UInt32 {
+    let b0 = UInt32(b[o]) << 24
+    let b1 = UInt32(b[o + 1]) << 16
+    let b2 = UInt32(b[o + 2]) << 8
+    let b3 = UInt32(b[o + 3])
+    return b0 | b1 | b2 | b3
+  }
   private static func hex(_ bs: [UInt8]) -> String { let lut = Array("0123456789abcdef".utf8); var o: [UInt8] = []; o.reserveCapacity(bs.count * 2); for b in bs { o.append(lut[Int(b >> 4)]); o.append(lut[Int(b & 0x0F)]) }; return String(decoding: o, as: UTF8.self) }
   public static func verifyCEDVQ1Header(_ bytes: [UInt8]) throws -> CEDVQ1Header {
     guard bytes.count >= C.cedvq1HeaderBytes else { throw E.badCEDVQ1Header }

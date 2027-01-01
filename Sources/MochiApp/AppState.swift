@@ -208,8 +208,11 @@ public final class AppState: ObservableObject {
                 }
             }
         case .inactive:
-            // Do not cancel generation or invoke heavy sleep on transient overlays;
-            // flush pending encrypted vault writes safely.
+            // Stop awake idle scheduling and cancel any in-flight idle turn before leaving foreground.
+            stopIdleLoop()
+            if isIdleGenerating {
+                cancelGeneration()
+            }
             flushPendingVaultSaveInBackground()
         case .background:
             stopIdleLoop()
@@ -1804,11 +1807,19 @@ public final class AppState: ObservableObject {
 
         case "DMN_INNER_DRIFT":
             guard let topic = LivingMind.pickCuriosityTopic(in: payload, recentMessages: activeConversation.messages) else {
+                act247 = prevACT
+                if replied { userRepliedSinceLastIdle = true }
                 return
             }
+            let related = MemoryStore.searchMemories(query: topic, in: payload, limit: 2)
+                .map { String($0.text.prefix(140)) }
+                .joined(separator: " | ")
+            let driftNote = related.isEmpty
+                ? "Inner drift noted open thread on: \(topic) (queued for next quiet check-in)."
+                : "Inner drift linked '\(topic)' with saved memory: \(related)"
             MemoryStore.appendStreamEntry(
                 source: "idle_log",
-                text: "Inner drift on: \(topic)",
+                text: driftNote,
                 speaker: "mochi",
                 tags: "idle_log,dmn_inner_drift",
                 into: &payload
@@ -1888,7 +1899,7 @@ public final class AppState: ObservableObject {
             )
 
             let contextSection = gatheredContext.isEmpty ? "" : "\n\nNotes gathered:\n\(gatheredContext)"
-            let idlePrompt = "[Autonomous idle check-in] You had a quiet moment and got curious about: \(topic).\(contextSection)\nShare one brief, natural, genuine thought in your own voice (no stage directions, no status jargon)."
+            let idlePrompt = "[Autonomous idle check-in] You had a quiet moment and got curious about: \(topic).\(contextSection)\nShare one brief, natural, genuine thought in your own voice (no stage directions, no status jargon, do not invoke tools or emit <tool_call> tags)."
 
             let rawLock = OSAllocatedUnfairLock(initialState: "")
             do {
@@ -1921,7 +1932,10 @@ public final class AppState: ObservableObject {
 
             let raw = rawLock.withLock { $0 }
             let parsed = StreamParser.parse(raw, startedInsideThink: defaultReasoningEffort != 0)
-            let cleanReply = Sanitizer.normalizeHumanTypography(Sanitizer.stripStageActions(parsed.visibleText).text)
+            let noToolCalls = parsed.visibleText
+                .replacingOccurrences(of: "(?is)<tool_call\\b[^>]*>.*?</tool_call>", with: "", options: .regularExpression)
+                .replacingOccurrences(of: "(?i)</?tool_call\\b[^>]*>", with: "", options: .regularExpression)
+            let cleanReply = Sanitizer.normalizeHumanTypography(Sanitizer.stripStageActions(noToolCalls).text)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             guard !cleanReply.isEmpty else {
                 act247 = prevACT
