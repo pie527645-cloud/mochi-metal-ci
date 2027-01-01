@@ -1820,9 +1820,9 @@ public final class AppState: ObservableObject {
                 "topic": topic,
                 "spoke": false,
             ])
-            payload["wanderings"] = Array(driftWanderings.suffix(64))
+            payload["wanderings"] = Array(driftWanderings.suffix(200))
             let driftNote = related.isEmpty
-                ? "Inner drift noted open thread on: \(topic) (queued for next quiet check-in)."
+                ? "Inner drift noted open thread on: \(topic) (logged to memory)."
                 : "Inner drift linked '\(topic)' with saved memory: \(related)"
             MemoryStore.appendStreamEntry(
                 source: "idle_log",
@@ -1941,7 +1941,7 @@ public final class AppState: ObservableObject {
             let parsed = StreamParser.parse(raw, startedInsideThink: defaultReasoningEffort != 0)
             let noToolCalls = parsed.visibleText
                 .replacingOccurrences(of: "(?is)<tool_call\\b[^>]*>.*?</tool_call>", with: "", options: .regularExpression)
-                .replacingOccurrences(of: "(?is)<tool_call\\b[^>]*>.*$", with: "", options: .regularExpression)
+                .replacingOccurrences(of: "(?is)<tool_call\\b.*$", with: "", options: .regularExpression)
                 .replacingOccurrences(of: "(?i)</?tool_call\\b[^>]*>", with: "", options: .regularExpression)
             let cleanReply = Sanitizer.normalizeHumanTypography(Sanitizer.stripStageActions(noToolCalls).text)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
