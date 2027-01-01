@@ -1,12 +1,6 @@
 name: job-a-metal-bench
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths:
-      - 'ws_q4_gemm.metal'
-      - 'cloud_mac_metal_bench/**'
-      - '.github/workflows/job-a-metal-bench.yml'
 jobs:
   metal-bench:
     runs-on: macos-15
