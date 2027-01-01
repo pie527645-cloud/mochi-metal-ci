@@ -2414,8 +2414,10 @@ int32_t ds4_chat_role(
 
     const double t_dec0 = now_sec();
     char piece_buf[256];
-    auto emit_token = [&](llama_token raw_tok, bool & out_stop) -> bool {
+    auto emit_token = [&](llama_token raw_tok, llama_token & out_tok, bool & out_stop, bool & out_rewritten) -> bool {
         llama_token tok = apply_loop_guard(session, raw_tok);
+        out_tok = tok;
+        out_rewritten = (tok != raw_tok);
         llama_sampler_accept(smpl, tok);
         if (llama_vocab_is_eog(session->vocab, tok) ||
             (session->tok_eos >= 0 && tok == session->tok_eos) ||
@@ -2437,7 +2439,7 @@ int32_t ds4_chat_role(
         if (session->is_qwen4) {
             sfx_push_tok(&session->suffix_ctx, tok);
         }
-        out_stop = (tok != raw_tok);
+        out_stop = false;
         return false;
     };
 
@@ -2468,11 +2470,13 @@ int32_t ds4_chat_role(
                     tok0 = sample_target_dist(pd0, spec_rng);
                 }
                 if (tok0 < 0) break;
+                llama_token emitted0 = tok0;
                 bool stop0 = false;
-                (void)emit_token(tok0, stop0);
+                bool rew0 = false;
+                (void)emit_token(tok0, emitted0, stop0, rew0);
                 if (stop0 || cancelled) break;
                 if (generated >= gen_limit) { hit_limit = true; break; }
-                last_tok = tok0;
+                last_tok = emitted0;
                 continue;
             }
 
@@ -2560,6 +2564,7 @@ int32_t ds4_chat_role(
             int32_t k_acc = 0;
             llama_token bonus = -1;
             bool stop_seq = false;
+            bool skip_bonus = false;
             llama_token last_emitted = last_tok;
             for (int32_t i = 0; i < n_d; ++i) {
                 const float * lg = llama_get_logits_ith(session->ctx, i);
@@ -2585,18 +2590,22 @@ int32_t ds4_chat_role(
                 }
                 if (accept) {
                     session->kv_tokens.push_back(last_tok);
-                    last_tok = t_i;
                     ++k_acc;
-                    if (emit_token(t_i, stop_seq)) break;
-                    last_emitted = t_i;
+                    llama_token emitted_i = t_i;
+                    bool rew_i = false;
+                    const bool stop_i = emit_token(t_i, emitted_i, stop_seq, rew_i);
+                    last_tok = emitted_i;
+                    last_emitted = emitted_i;
+                    if (stop_i) break;
                     if (generated >= gen_limit) { hit_limit = true; stop_seq = true; break; }
+                    if (rew_i) { skip_bonus = true; break; }
                 } else {
                     bonus = t_i;
                     break;
                 }
             }
 
-            if (!stop_seq && !cancelled && generated < gen_limit) {
+            if (!stop_seq && !cancelled && !skip_bonus && generated < gen_limit) {
                 if (bonus < 0) {
                     const float * lg_b = llama_get_logits_ith(session->ctx, k_acc);
                     if (eff_temp <= 0.01f) {
@@ -2608,9 +2617,11 @@ int32_t ds4_chat_role(
                     }
                 }
                 session->kv_tokens.push_back(last_tok);
-                last_tok = bonus;
-                (void)emit_token(bonus, stop_seq);
-                last_emitted = bonus;
+                llama_token emitted_b = bonus;
+                bool rew_b = false;
+                (void)emit_token(bonus, emitted_b, stop_seq, rew_b);
+                last_tok = emitted_b;
+                last_emitted = emitted_b;
                 if (generated >= gen_limit && !stop_seq) hit_limit = true;
             }
 
