@@ -286,8 +286,10 @@ jobs:
           ls -la "$APP_PATH"
           ls -la "$APP_PATH/Frameworks" 2>/dev/null || true
 
-          codesign --force --sign - --entitlements Resources/Mochi.entitlements "$APP_PATH"
-          codesign -d --entitlements :- "$APP_PATH/Mochi"
+          tr -d '\r' < Resources/Mochi.entitlements > /tmp/Mochi.entitlements
+          plutil -lint /tmp/Mochi.entitlements
+          codesign --force --sign - --entitlements /tmp/Mochi.entitlements "$APP_PATH"
+          codesign -d --entitlements - --xml "$APP_PATH/Mochi"
 
           mkdir -p /tmp/ipa_stage/Payload "${GITHUB_WORKSPACE}/dist"
           cp -R "$APP_PATH" /tmp/ipa_stage/Payload/Mochi.app
