@@ -6,12 +6,38 @@ public struct ChatWorkStep: Codable, Equatable, Identifiable, Sendable {
     public var kind: String
     public var label: String
     public var detail: String
+    public var tool: String?
+    public var verb: String?
+    public var target: String?
+    public var output: String?
+    public var passed: Bool?
+    public var banner: String?
+    public var reasons: [String]?
 
-    public init(id: String = UUID().uuidString, kind: String, label: String, detail: String = "") {
+    public init(
+        id: String = UUID().uuidString,
+        kind: String,
+        label: String,
+        detail: String = "",
+        tool: String? = nil,
+        verb: String? = nil,
+        target: String? = nil,
+        output: String? = nil,
+        passed: Bool? = nil,
+        banner: String? = nil,
+        reasons: [String]? = nil
+    ) {
         self.id = id
         self.kind = kind
         self.label = label
         self.detail = detail
+        self.tool = tool
+        self.verb = verb
+        self.target = target
+        self.output = output
+        self.passed = passed
+        self.banner = banner
+        self.reasons = reasons
     }
 }
 
@@ -24,6 +50,11 @@ public struct ChatMessage: Codable, Equatable, Identifiable, Sendable {
     public var thought: String
     public var workSteps: [ChatWorkStep]
     public var motionHTML: String?
+    public var turnID: String?
+    public var imageDataURL: String?
+    public var workDurationS: Double?
+    public var workSummary: String?
+    public var outputFiles: [String]?
 
     public init(
         id: String = UUID().uuidString,
@@ -33,7 +64,12 @@ public struct ChatMessage: Codable, Equatable, Identifiable, Sendable {
         timestamp: String? = nil,
         thought: String = "",
         workSteps: [ChatWorkStep] = [],
-        motionHTML: String? = nil
+        motionHTML: String? = nil,
+        turnID: String? = nil,
+        imageDataURL: String? = nil,
+        workDurationS: Double? = nil,
+        workSummary: String? = nil,
+        outputFiles: [String]? = nil
     ) {
         self.id = id
         self.role = role
@@ -43,6 +79,11 @@ public struct ChatMessage: Codable, Equatable, Identifiable, Sendable {
         self.thought = thought
         self.workSteps = workSteps
         self.motionHTML = motionHTML
+        self.turnID = turnID
+        self.imageDataURL = imageDataURL
+        self.workDurationS = workDurationS
+        self.workSummary = workSummary
+        self.outputFiles = outputFiles
     }
 
     public static func nowTimeString() -> String {
@@ -376,7 +417,14 @@ public enum MemoryStore {
             return "Updated appearance note."
         }
 
-        let isOpinion = fld.contains("opinion")
+        let isOpinion: Bool
+        if fld == "opinion" || fld == "opinions" || fld == "formed_opinions" || fld.contains("opinion") {
+            isOpinion = true
+        } else if fld == "trait" || fld == "traits" || fld == "evolving_traits" || fld.contains("trait") {
+            isOpinion = false
+        } else {
+            return "Specify field='trait' or field='opinion' for self_state(action='\(act)')."
+        }
         let key = isOpinion ? "formed_opinions" : "evolving_traits"
         let tombKind = isOpinion ? "opinion" : "trait"
         let cap = isOpinion ? maxOpinions : maxTraits
@@ -387,7 +435,8 @@ public enum MemoryStore {
         case "add", "append":
             guard !cleanVal.isEmpty else { return "Specify value to add." }
             let clipped = String(cleanVal.prefix(charCap))
-            if items.contains(where: { $0.caseInsensitiveCompare(clipped) == .orderedSame }) {
+            let clippedKey = normalizedKey(clipped)
+            if items.contains(where: { $0.caseInsensitiveCompare(clipped) == .orderedSame || normalizedKey($0) == clippedKey }) {
                 return "Already present in \(key): '\(clipped)'."
             }
             if items.count >= cap {
@@ -518,21 +567,20 @@ public enum MemoryStore {
             }
 
             if knd == "all" || knd == "note" || knd == "notes" {
-                if let notes = payload["life_notes"] as? [[String: Any]] {
-                    for item in notes.reversed() {
-                        let txt = (item["note"] as? String) ?? (item["text"] as? String) ?? ""
-                        guard !txt.isEmpty, matches(txt) else { continue }
-                        let mid = stableID(kind: "note", text: txt)
-                        let staleTag = (item["stale"] as? Bool) == true ? " [STALE]" : ""
-                        let ts = String(((item["ts"] as? String) ?? "").prefix(10))
-                        rows.append("[\(mid)] (note\(staleTag)\(ts.isEmpty ? "" : " \(ts)")) \(String(txt.prefix(180)))")
-                        if rows.count >= 25 { break }
-                    }
-                } else if let strNotes = payload["life_notes"] as? [String] {
-                    for txt in strNotes.reversed() {
-                        guard !txt.isEmpty, matches(txt) else { continue }
-                        let mid = stableID(kind: "note", text: txt)
-                        rows.append("[\(mid)] (note) \(String(txt.prefix(180)))")
+                if let rawNotes = payload["life_notes"] as? [Any] {
+                    for elem in rawNotes.reversed() {
+                        if let item = elem as? [String: Any] {
+                            let txt = (item["text"] as? String) ?? (item["note"] as? String) ?? ""
+                            guard !txt.isEmpty, matches(txt) else { continue }
+                            let mid = stableID(kind: "note", text: txt)
+                            let staleTag = (item["stale"] as? Bool) == true ? " [STALE]" : ""
+                            let ts = String(((item["ts"] as? String) ?? (item["day"] as? String) ?? "").prefix(10))
+                            rows.append("[\(mid)] (note\(staleTag)\(ts.isEmpty ? "" : " \(ts)")) \(String(txt.prefix(180)))")
+                        } else if let txt = elem as? String {
+                            guard !txt.isEmpty, matches(txt) else { continue }
+                            let mid = stableID(kind: "note", text: txt)
+                            rows.append("[\(mid)] (note) \(String(txt.prefix(180)))")
+                        }
                         if rows.count >= 25 { break }
                     }
                 }
@@ -604,15 +652,22 @@ public enum MemoryStore {
             return rows.joined(separator: "\n")
         }
 
-        // Normalize notes into [[String: Any]] before mutating so edited/stale metadata survives cleanly.
+        // Normalize notes element-wise into [[String: Any]] before mutating so mixed string/dict arrays survive cleanly.
         func loadDictNotes() -> [[String: Any]] {
-            if let dicts = payload["life_notes"] as? [[String: Any]] {
-                return dicts
+            guard let rawNotes = payload["life_notes"] as? [Any] else {
+                return []
             }
-            if let strs = payload["life_notes"] as? [String] {
-                return strs.map { ["ts": now, "note": $0] }
+            var out: [[String: Any]] = []
+            out.reserveCapacity(rawNotes.count)
+            let day = todayDateKey()
+            for elem in rawNotes {
+                if let d = elem as? [String: Any] {
+                    out.append(d)
+                } else if let s = elem as? String {
+                    out.append(["day": day, "text": s, "ts": now])
+                }
             }
-            return []
+            return out
         }
 
         func matchByIDOrQuery(itemID: String, text: String) -> Bool {
@@ -658,7 +713,10 @@ public enum MemoryStore {
                     return "Restored note: '\(String(oldTxt.prefix(80)))'."
                 case "edit", "replace", "update":
                     guard !cleanText.isEmpty else { return "Specify replacement text for edit." }
-                    notes[idx]["note"] = cleanText
+                    notes[idx]["text"] = cleanText
+                    if notes[idx]["note"] != nil {
+                        notes[idx]["note"] = cleanText
+                    }
                     notes[idx]["edited_ts"] = now
                     notes[idx]["stale"] = false
                     payload["life_notes"] = notes
@@ -855,7 +913,6 @@ public enum MemoryStore {
             : String(date.trimmingCharacters(in: .whitespacesAndNewlines).prefix(16))
         let cleanEntry = entry.trimmingCharacters(in: .whitespacesAndNewlines)
         var journals = (payload["journals"] as? [String: Any]) ?? [:]
-        let now = nowUTCString()
 
         func extractText(_ raw: Any?) -> String {
             if let s = raw as? String { return s }
@@ -891,7 +948,7 @@ public enum MemoryStore {
 
         case "write", "set":
             guard !cleanEntry.isEmpty else { return "Diary entry text is required." }
-            journals[dateKey] = ["date": dateKey, "text": cleanEntry, "updated_ts": now]
+            journals[dateKey] = cleanEntry
             payload["journals"] = journals
             clearTombstone(kind: "diary", hash: stableHash(kind: "diary", text: dateKey), from: &payload)
             appendStreamEntry(
@@ -907,7 +964,7 @@ public enum MemoryStore {
             guard !cleanEntry.isEmpty else { return "Diary entry text is required." }
             let prev = extractText(journals[dateKey])
             let combined = prev.isEmpty ? cleanEntry : (prev + "\n" + cleanEntry)
-            journals[dateKey] = ["date": dateKey, "text": combined, "updated_ts": now]
+            journals[dateKey] = combined
             payload["journals"] = journals
             clearTombstone(kind: "diary", hash: stableHash(kind: "diary", text: dateKey), from: &payload)
             appendStreamEntry(
@@ -963,10 +1020,22 @@ public enum MemoryStore {
                             steps.append(ChatWorkStep(
                                 kind: (st["kind"] as? String) ?? "tool",
                                 label: (st["label"] as? String) ?? "",
-                                detail: (st["detail"] as? String) ?? ""
+                                detail: (st["detail"] as? String) ?? "",
+                                tool: st["tool"] as? String,
+                                verb: st["verb"] as? String,
+                                target: st["target"] as? String,
+                                output: st["output"] as? String,
+                                passed: st["passed"] as? Bool,
+                                banner: st["banner"] as? String,
+                                reasons: st["reasons"] as? [String]
                             ))
                         }
                     }
+                    let turnID = m["turn_id"] as? String
+                    let imageDataURL = m["image_data_url"] as? String
+                    let workDurationS: Double? = (m["work_duration_s"] as? Double) ?? (m["work_duration_s"] as? NSNumber)?.doubleValue
+                    let workSummary = m["work_summary"] as? String
+                    let outputFiles = m["output_files"] as? [String]
                     msgs.append(ChatMessage(
                         id: msgID,
                         role: role,
@@ -975,7 +1044,12 @@ public enum MemoryStore {
                         timestamp: ts,
                         thought: thought,
                         workSteps: steps,
-                        motionHTML: motion
+                        motionHTML: motion,
+                        turnID: turnID,
+                        imageDataURL: imageDataURL,
+                        workDurationS: workDurationS,
+                        workSummary: workSummary,
+                        outputFiles: outputFiles
                     ))
                 }
             }
@@ -999,18 +1073,31 @@ public enum MemoryStore {
         var existing = (payload["conversations"] as? [[String: Any]]) ?? []
         var serializedMessages: [[String: Any]] = []
         for m in conv.messages {
+            let serializedSteps: [[String: Any]] = m.workSteps.map { st in
+                var d: [String: Any] = ["kind": st.kind, "label": st.label, "detail": st.detail]
+                if let v = st.tool { d["tool"] = v }
+                if let v = st.verb { d["verb"] = v }
+                if let v = st.target { d["target"] = v }
+                if let v = st.output { d["output"] = v }
+                if let v = st.passed { d["passed"] = v }
+                if let v = st.banner { d["banner"] = v }
+                if let v = st.reasons { d["reasons"] = v }
+                return d
+            }
             var item: [String: Any] = [
                 "role": m.role,
                 "speaker": m.speaker,
                 "text": String(m.text.prefix(120_000)),
                 "ts": m.timestamp,
                 "thought": String(m.thought.prefix(32_000)),
-                "work_steps": m.workSteps.map { ["kind": $0.kind, "label": $0.label, "detail": $0.detail] },
-                "work_duration_s": 0.0,
-                "work_summary": "",
-                "output_files": [String](),
+                "work_steps": serializedSteps,
+                "work_duration_s": m.workDurationS ?? 0.0,
+                "work_summary": m.workSummary ?? "",
+                "output_files": m.outputFiles ?? [String](),
                 "client_msg_id": m.id,
             ]
+            if let turnID = m.turnID { item["turn_id"] = turnID }
+            if let img = m.imageDataURL { item["image_data_url"] = img }
             if let motion = m.motionHTML, !motion.isEmpty {
                 item["motion_html"] = String(motion.prefix(64_000))
             }
@@ -1052,22 +1139,23 @@ public enum MemoryStore {
         let clean = note.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }
         let now = nowUTCString()
+        let day = todayDateKey()
+        let targetKey = normalizedKey(clean)
         clearTombstone(kind: "note", hash: stableHash(kind: "note", text: clean), from: &payload)
-        if var notes = payload["life_notes"] as? [[String: Any]] {
-            if !notes.contains(where: { normalizedKey(($0["note"] as? String) ?? ($0["text"] as? String) ?? "") == normalizedKey(clean) }) {
-                notes.append(["ts": now, "note": clean])
+        var notes = (payload["life_notes"] as? [Any]) ?? []
+        let exists = notes.contains { elem in
+            if let d = elem as? [String: Any] {
+                return normalizedKey((d["text"] as? String) ?? (d["note"] as? String) ?? "") == targetKey
+            } else if let s = elem as? String {
+                return normalizedKey(s) == targetKey
             }
-            if notes.count > maxNotes { notes = Array(notes.suffix(maxNotes)) }
-            payload["life_notes"] = notes
-        } else if var strNotes = payload["life_notes"] as? [String] {
-            if !strNotes.contains(where: { normalizedKey($0) == normalizedKey(clean) }) {
-                strNotes.append(clean)
-            }
-            if strNotes.count > maxNotes { strNotes = Array(strNotes.suffix(maxNotes)) }
-            payload["life_notes"] = strNotes
-        } else {
-            payload["life_notes"] = [["ts": now, "note": clean]]
+            return false
         }
+        if !exists {
+            notes.append(["day": day, "text": clean, "ts": now])
+        }
+        if notes.count > maxNotes { notes = Array(notes.suffix(maxNotes)) }
+        payload["life_notes"] = notes
         appendStreamEntry(
             source: "memo",
             text: clean,
@@ -1158,6 +1246,7 @@ public enum MemoryStore {
                 "stability_h": 72.0,
                 "act_prior": 0.70,
                 "recall_count": 1,
+                "ts": now,
                 "created_ts": now,
                 "last_recalled_ts": now,
             ]
@@ -1344,17 +1433,17 @@ public enum MemoryStore {
         let now = Date()
 
         var corpus: [(source: String, text: String, boost: Double)] = []
-        if let notes = payload["life_notes"] as? [[String: Any]] {
-            for item in notes.suffix(240) {
-                if (item["stale"] as? Bool) == true || (item["deleted"] as? Bool) == true { continue }
-                if let text = (item["note"] as? String) ?? (item["text"] as? String) {
-                    let ts = (item["edited_ts"] as? String) ?? (item["ts"] as? String)
-                    corpus.append(("note", text, 0.08 + recencyBoost(timestamp: ts, now: now)))
+        if let rawNotes = payload["life_notes"] as? [Any] {
+            for elem in rawNotes.suffix(240) {
+                if let item = elem as? [String: Any] {
+                    if (item["stale"] as? Bool) == true || (item["deleted"] as? Bool) == true { continue }
+                    if let text = (item["text"] as? String) ?? (item["note"] as? String) {
+                        let ts = (item["edited_ts"] as? String) ?? (item["ts"] as? String) ?? (item["day"] as? String)
+                        corpus.append(("note", text, 0.08 + recencyBoost(timestamp: ts, now: now)))
+                    }
+                } else if let text = elem as? String {
+                    corpus.append(("note", text, 0.14))
                 }
-            }
-        } else if let notes = payload["life_notes"] as? [String] {
-            for text in notes.suffix(240) {
-                corpus.append(("note", text, 0.14))
             }
         }
 
@@ -1411,7 +1500,7 @@ public enum MemoryStore {
                 if let text = node["text"] as? String, !text.isEmpty {
                     let stability = (node["stability_h"] as? Double) ?? 48.0
                     let prior = (node["act_prior"] as? Double) ?? 0.55
-                    let ts = (node["edited_ts"] as? String) ?? (node["last_recalled_ts"] as? String) ?? (node["created_ts"] as? String)
+                    let ts = (node["edited_ts"] as? String) ?? (node["last_recalled_ts"] as? String) ?? (node["ts"] as? String) ?? (node["created_ts"] as? String)
                     let ebbinghausBoost = min(0.25, prior * 0.15 + log1p(stability) * 0.02)
                     corpus.append(("fact", text, ebbinghausBoost + recencyBoost(timestamp: ts, now: now) * 0.5))
                 }
@@ -1508,16 +1597,20 @@ public enum MemoryStore {
             }
         }
 
-        if let notes = payload["life_notes"] as? [[String: Any]] {
-            for item in notes.reversed() where (item["stale"] as? Bool) != true && (item["deleted"] as? Bool) != true {
-                if let text = (item["note"] as? String) ?? (item["text"] as? String) {
+        if let rawNotes = payload["life_notes"] as? [Any] {
+            var noteAdded = 0
+            for elem in rawNotes.reversed() {
+                if noteAdded >= 3 { break }
+                if let item = elem as? [String: Any] {
+                    if (item["stale"] as? Bool) == true || (item["deleted"] as? Bool) == true { continue }
+                    if let text = (item["text"] as? String) ?? (item["note"] as? String) {
+                        appendUnique(source: "note", text: Sanitizer.normalizeHumanTypography(Sanitizer.stripStageActions(text).text), score: 0.9)
+                        noteAdded += 1
+                    }
+                } else if let text = elem as? String {
                     appendUnique(source: "note", text: Sanitizer.normalizeHumanTypography(Sanitizer.stripStageActions(text).text), score: 0.9)
-                    if out.filter({ $0.source == "note" }).count >= 3 { break }
+                    noteAdded += 1
                 }
-            }
-        } else if let notes = payload["life_notes"] as? [String] {
-            for text in notes.reversed().prefix(3) {
-                appendUnique(source: "note", text: Sanitizer.normalizeHumanTypography(Sanitizer.stripStageActions(text).text), score: 0.9)
             }
         }
 

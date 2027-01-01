@@ -133,6 +133,12 @@ public final class AppState: ObservableObject {
     private var lastVaultDiskSignature: VaultDiskSignature?
     private var injectedGrowthConvID: String?
     private var injectedGrowthSnap: CharacterGrowth?
+    private var currentScenePhase: ScenePhase = .active
+    private var idleTask: Task<Void, Never>?
+    private var act247 = ACT247Controller()
+    private var lastUserActivityAt: Date = Date()
+    private var userRepliedSinceLastIdle = false
+    private var idleStartMonotonic: TimeInterval = ProcessInfo.processInfo.systemUptime
     private let defaultReasoningEffort = 1
     private static let externalBookmarkKey = "mochi.workspace.external.bookmark"
     nonisolated private static let vaultLogger = Logger(subsystem: "com.mochi.ios", category: "vault")
@@ -188,10 +194,12 @@ public final class AppState: ObservableObject {
     // MARK: - Scene Lifecycle (Background GPU Protection & Flush)
 
     public func handleScenePhaseChange(_ phase: ScenePhase) {
+        currentScenePhase = phase
         switch phase {
         case .active:
             if isUnlocked {
                 pcBridge.setEnabled(pcBridgeEnabled)
+                startIdleLoopIfNeeded()
                 Task {
                     await reloadVaultIfChangedOnDisk()
                     _ = maybeRunBiologicalSleepIfDue()
@@ -203,6 +211,7 @@ public final class AppState: ObservableObject {
             _ = maybeRunBiologicalSleepIfDue()
             flushPendingVaultSaveInBackground()
         case .background:
+            stopIdleLoop()
             if isGenerating {
                 cancelGeneration()
             }
@@ -778,10 +787,12 @@ public final class AppState: ObservableObject {
         }
         isUnlocked = true
         pcBridge.setEnabled(pcBridgeEnabled)
+        startIdleLoopIfNeeded()
         refreshVaultAndStorageState()
     }
 
     public func lockVault() {
+        stopIdleLoop()
         cancelGeneration()
         if saveDebounceTask != nil {
             saveDebounceTask?.cancel()
@@ -939,6 +950,8 @@ public final class AppState: ObservableObject {
     public func sendUserMessage(_ rawInput: String) async {
         let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !isGenerating else { return }
+        lastUserActivityAt = Date()
+        userRepliedSinceLastIdle = true
 
         // If an external USB sync landed while idle, pull it before appending new turns.
         await reloadVaultIfChangedOnDisk()
@@ -1683,6 +1696,237 @@ public final class AppState: ObservableObject {
         applyExternalVaultReload(reloaded, newSignature: activeVault.currentDiskSignature())
     }
 
+    private func stopIdleLoop() {
+        idleTask?.cancel()
+        idleTask = nil
+    }
+
+    private func startIdleLoopIfNeeded() {
+        guard isUnlocked, currentScenePhase == .active, idleTask == nil else { return }
+        idleTask = Task { @MainActor [weak self] in
+            let initialInterval: Double
+            if let s = self {
+                let rawInterval = Double(((s.payload["state"] as? [String: Any])?["life_loop"] as? [String: Any])?["interval_sec"] as? Int ?? 300)
+                initialInterval = max(60.0, rawInterval)
+            } else {
+                return
+            }
+            let bootDelay = min(90.0, initialInterval)
+            try? await Task.sleep(for: .seconds(bootDelay))
+            while !Task.isCancelled {
+                let nextInterval: Double
+                do {
+                    guard let s = self else { return }
+                    let loopDict = (s.payload["state"] as? [String: Any])?["life_loop"] as? [String: Any]
+                    let loopEnabled = (loopDict?["enabled"] as? Bool) ?? true
+                    let intervalSec = max(60.0, Double((loopDict?["interval_sec"] as? Int) ?? 300))
+                    nextInterval = intervalSec
+                    if loopEnabled &&
+                        s.isUnlocked &&
+                        s.vault.isUnlocked &&
+                        s.currentScenePhase == .active &&
+                        !s.isGenerating &&
+                        s.isModelLoaded &&
+                        Date().timeIntervalSince(s.lastUserActivityAt) >= intervalSec {
+                        await s.runOneAwakeIdleTick()
+                    }
+                }
+                try? await Task.sleep(for: .seconds(nextInterval))
+            }
+        }
+    }
+
+    private func runOneAwakeIdleTick() async {
+        guard isUnlocked, vault.isUnlocked, currentScenePhase == .active, !isGenerating, isModelLoaded else {
+            return
+        }
+        let effHost = LivingMind.HostInteroception(
+            thermalNominal: ProcessInfo.processInfo.thermalState != .critical
+        )
+        let field = LivingMind.loadField(from: payload, host: effHost)
+        let bias = ConativeDesireEngine.load(from: payload).peekBias()
+        let cal = Calendar.current
+        let now = Date()
+        let hourOfDay = Double(cal.component(.hour, from: now)) + Double(cal.component(.minute, from: now)) / 60.0
+        let tH = max(0.0, (ProcessInfo.processInfo.systemUptime - idleStartMonotonic) / 3600.0)
+        let tempC = (ProcessInfo.processInfo.thermalState == .critical) ? 95.0 : 40.0
+        let replied = userRepliedSinceLastIdle
+        userRepliedSinceLastIdle = false
+
+        let decision = act247.decideTick(
+            tH: tH,
+            hourOfDay: hourOfDay,
+            wanting: bias.topWanting,
+            tension: bias.topZeigarnik,
+            lpEMA: max(0.0, bias.foragingPull),
+            surprise: max(0.0, field.ne - 0.3),
+            ado: field.ado,
+            tempC: tempC,
+            batteryPct: 100.0,
+            userRepliedSinceLast: replied,
+            userActiveChat: isGenerating
+        )
+
+        switch decision.action {
+        case "SLEEP_CONSOLIDATE":
+            _ = maybeRunBiologicalSleepIfDue(host: effHost)
+
+        case "DMN_INNER_DRIFT":
+            guard let topic = LivingMind.pickCuriosityTopic(in: payload, recentMessages: activeConversation.messages) else {
+                return
+            }
+            MemoryStore.appendStreamEntry(
+                source: "idle_log",
+                text: "Inner drift on: \(topic)",
+                speaker: "mochi",
+                tags: "idle_log,dmn_inner_drift",
+                into: &payload
+            )
+            scheduleVaultSave()
+
+        case "INITIATE_SPEAK":
+            guard currentScenePhase == .active, !isGenerating, isModelLoaded else { return }
+            guard let topic = LivingMind.pickCuriosityTopic(in: payload, recentMessages: activeConversation.messages) else {
+                return
+            }
+
+            var gatheredContext = ""
+            if webSearchEnabled && WebFetchTool.isOnline {
+                let webRes = await WebFetchTool.searchDuckDuckGoInstant(topic)
+                if webRes.hasPrefix("<<<UNTRUSTED_DATA_WEB_SEARCH>>>") {
+                    gatheredContext = webRes
+                }
+            }
+            if gatheredContext.isEmpty && (!zeroZimSoloModeEnabled || !zimArchives.isEmpty) {
+                let kPath = knowledgeDirURL.path
+                let hits = await Task.detached(priority: .userInitiated) {
+                    MochiZimBridge.shared().searchQuery(topic, inDirectory: kPath, maxResults: 3)
+                }.value
+                if !hits.isEmpty {
+                    let body = hits.map { "[\($0.archiveName) | path=\($0.path)] \($0.title): \($0.snippet)" }.joined(separator: "\n")
+                    gatheredContext = "<<<UNTRUSTED_DATA_ZIM>>>\n\(Sanitizer.sanitizeUntrustedExternal(body))\n<<<END_UNTRUSTED_DATA_ZIM>>>"
+                }
+            }
+            if gatheredContext.isEmpty,
+               let snapData = try? JSONSerialization.data(withJSONObject: payload, options: []) {
+                let memHits = await Task.detached(priority: .userInitiated) { () -> [MemoryHit] in
+                    guard let snap = (try? JSONSerialization.jsonObject(with: snapData)) as? [String: Any] else {
+                        return []
+                    }
+                    return MemoryStore.searchMemories(query: topic, in: snap, limit: 4)
+                }.value
+                if !memHits.isEmpty {
+                    gatheredContext = memHits.map { "[\($0.source)] \($0.text)" }.joined(separator: "\n")
+                }
+            }
+
+            guard !Task.isCancelled, currentScenePhase == .active, !isGenerating, isModelLoaded else {
+                return
+            }
+            let targetConvID = activeConversation.id
+            let priorMessages = activeConversation.messages
+            let folded = MemoryStore.foldedHistory(messages: priorMessages)
+            let seedPairs = folded.tail.map { ($0.role, MemoryStore.seedContent(for: $0)) }
+            let staticSysPrompt = buildActiveStaticSystemPrompt()
+
+            isGenerating = true
+            generatingConvID = targetConvID
+            setCancelRequested(false)
+            defer {
+                generatingConvID = nil
+                isGenerating = false
+            }
+
+            _ = try? await engine.syncConversation(
+                convID: targetConvID,
+                lastMessageID: priorMessages.last?.id,
+                systemPrompt: staticSysPrompt,
+                reasoningEffort: defaultReasoningEffort,
+                history: seedPairs,
+                forceReset: false
+            )
+
+            let contextSection = gatheredContext.isEmpty ? "" : "\n\nNotes gathered:\n\(gatheredContext)"
+            let idlePrompt = "[Autonomous idle check-in] You had a quiet moment and got curious about: \(topic).\(contextSection)\nShare one brief, natural, genuine thought in your own voice (no stage directions, no status jargon)."
+
+            let rawLock = OSAllocatedUnfairLock(initialState: "")
+            do {
+                _ = try await engine.generate(
+                    role: "user",
+                    userText: idlePrompt,
+                    maxTokens: 512,
+                    temperature: 0.72,
+                    topP: 0.95,
+                    minP: 0.05,
+                    presencePenalty: 0.25,
+                    reasoningEffort: defaultReasoningEffort,
+                    shouldCancel: { [weak self] in
+                        self?.isCancelRequested() ?? true
+                    },
+                    onChunk: { chunk in
+                        rawLock.withLock { $0 += chunk }
+                    }
+                )
+            } catch {
+                return
+            }
+            guard !isCancelRequested() else { return }
+
+            let raw = rawLock.withLock { $0 }
+            let parsed = StreamParser.parse(raw, startedInsideThink: defaultReasoningEffort != 0)
+            let cleanReply = Sanitizer.normalizeHumanTypography(Sanitizer.stripStageActions(parsed.visibleText).text)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleanReply.isEmpty else { return }
+
+            let assistantMsg = ChatMessage(
+                role: "assistant",
+                text: cleanReply,
+                thought: parsed.thinking
+            )
+            var saveConv = conversations.first(where: { $0.id == targetConvID }) ?? activeConversation
+            saveConv.messages.append(assistantMsg)
+            let asstTurnIdx = max(0, saveConv.messages.count - 1)
+            saveConv.updatedAt = MemoryStore.nowUTCString()
+            saveConversationState(saveConv)
+
+            _ = LivingMind.afterResponse(
+                userText: "[idle wander] \(topic)",
+                replyText: cleanReply,
+                thoughtText: parsed.thinking,
+                source: "idle_log",
+                convID: targetConvID,
+                turnIdx: asstTurnIdx,
+                isIdle: true,
+                eventKind: "web_discovery",
+                host: effHost,
+                persistUserEntry: false,
+                into: &payload
+            )
+            _ = MemoryStore.manageDiary(
+                action: "append",
+                date: MemoryStore.todayDateKey(),
+                entry: "[\(topic)] \(String(cleanReply.prefix(400)))",
+                into: &payload
+            )
+            var wanderings = (payload["wanderings"] as? [[String: Any]]) ?? []
+            wanderings.append([
+                "ts": MemoryStore.nowUTCString(),
+                "topic": topic,
+                "spoke": true,
+                "summary": String(cleanReply.prefix(400)),
+            ])
+            if wanderings.count > 200 {
+                wanderings = Array(wanderings.suffix(200))
+            }
+            payload["wanderings"] = wanderings
+            engine.markSynced(convID: targetConvID, lastMessageID: assistantMsg.id)
+            flushVaultSaveNow()
+
+        default:
+            break
+        }
+    }
+
     @discardableResult
     public func maybeRunBiologicalSleepIfDue(host: LivingMind.HostInteroception? = nil) -> Bool {
         guard isUnlocked, vault.isUnlocked, !isGenerating else { return false }
@@ -1792,21 +2036,31 @@ public final class AppState: ObservableObject {
             return await executeFileTool(toolName: name, call: call)
 
         case "self_state":
-            let action = firstArg(call, keys: ["action", "op", "mode"], allowSingleFallback: true)
-            let field = firstArg(call, keys: ["field", "target", "type"], allowSingleFallback: false)
+            let rawAction = firstArg(call, keys: ["action", "op", "mode"], allowSingleFallback: true)
+            let lowerAction = rawAction.lowercased()
+            let effAction = (lowerAction == "delete_opinion") ? "remove" : (rawAction.isEmpty ? "inspect" : rawAction)
+            let rawField = firstArg(call, keys: ["field", "target", "type"], allowSingleFallback: false)
+            let effField = (lowerAction == "delete_opinion" && rawField.isEmpty) ? "opinion" : rawField
             let value = firstArg(call, keys: ["value", "text", "trait", "opinion", "style_note", "appearance"], allowSingleFallback: false)
             let oldValue = firstArg(call, keys: ["old_value", "old", "match", "query"], allowSingleFallback: false)
             let idxStr = firstArg(call, keys: ["index", "idx"], allowSingleFallback: false)
             let idx = Int(idxStr)
             let msg = MemoryStore.manageSelfState(
-                action: action.isEmpty ? "inspect" : action,
-                field: field,
+                action: effAction,
+                field: effField,
                 value: value,
                 index: idx,
                 oldValue: oldValue,
                 into: &payload
             )
-            if action.lowercased() != "inspect" && action.lowercased() != "list" {
+            let effLower = effAction.lowercased()
+            let isMutating = !["inspect", "list", "show", ""].contains(effLower)
+            let isNoOpOrErr = msg.hasPrefix("Already present")
+                || msg.hasPrefix("Could not find")
+                || msg.hasPrefix("Specify ")
+                || msg.hasPrefix("Unknown ")
+                || msg.contains("is at capacity")
+            if isMutating && !isNoOpOrErr {
                 scheduleVaultSave()
             }
             return msg
@@ -1877,7 +2131,8 @@ public final class AppState: ObservableObject {
             if hits.isEmpty {
                 return "No offline archive results matched '\(q)'."
             }
-            return hits.map { "[\($0.archiveName) | path=\($0.path)] \($0.title): \($0.snippet)" }.joined(separator: "\n")
+            let body = hits.map { "[\($0.archiveName) | path=\($0.path)] \($0.title): \($0.snippet)" }.joined(separator: "\n")
+            return "<<<UNTRUSTED_DATA_ZIM>>>\n\(Sanitizer.sanitizeUntrustedExternal(body))\n<<<END_UNTRUSTED_DATA_ZIM>>>"
 
         case "read_knowledge":
             if zeroZimSoloModeEnabled && zimArchives.isEmpty {
@@ -1887,9 +2142,16 @@ public final class AppState: ObservableObject {
             let path = firstArg(call, keys: ["path", "article", "url"], allowSingleFallback: false)
             let offset = UInt(firstArg(call, keys: ["offset", "start"], allowSingleFallback: false)) ?? 0
             let kPath = knowledgeDirURL.path
-            return await Task.detached(priority: .userInitiated) {
+            let article = await Task.detached(priority: .userInitiated) {
                 MochiZimBridge.shared().readArticle(atPath: path, inArchive: archive, inDirectory: kPath, offset: offset, maxChars: 3500)
             }.value
+            guard !article.isEmpty,
+                  !article.hasPrefix("Error:"),
+                  !article.hasPrefix("Article not found"),
+                  !article.hasPrefix("No offline") else {
+                return article
+            }
+            return "<<<UNTRUSTED_DATA_ZIM>>>\n\(Sanitizer.sanitizeUntrustedExternal(article))\n<<<END_UNTRUSTED_DATA_ZIM>>>"
 
         case "recall_memories":
             let q = firstArg(call, keys: ["query", "q", "topic", "keywords", "search", "text"])
@@ -2003,7 +2265,7 @@ public final class AppState: ObservableObject {
             }
             let q = firstArg(call, keys: ["query", "q", "search"])
             let webRes = await WebFetchTool.searchDuckDuckGoInstant(q)
-            if !q.isEmpty && !webRes.isEmpty {
+            if !q.isEmpty && webRes.hasPrefix("<<<UNTRUSTED_DATA_WEB_SEARCH>>>") {
                 MemoryStore.appendStreamEntry(
                     source: "tool_log",
                     text: "web_search '\(String(q.prefix(120)))': \(String(webRes.replacingOccurrences(of: "\n", with: " ").prefix(280)))",
@@ -2021,7 +2283,7 @@ public final class AppState: ObservableObject {
             }
             let urlStr = firstArg(call, keys: ["url", "link", "href"])
             let pageRes = await WebFetchTool.readWebpage(urlStr)
-            if !urlStr.isEmpty && !pageRes.isEmpty {
+            if !urlStr.isEmpty && pageRes.hasPrefix("<<<UNTRUSTED_DATA_WEBPAGE ") {
                 MemoryStore.appendStreamEntry(
                     source: "tool_log",
                     text: "read_webpage '\(String(urlStr.prefix(160)))': \(String(pageRes.replacingOccurrences(of: "\n", with: " ").prefix(260)))",
@@ -2092,10 +2354,11 @@ public final class AppState: ObservableObject {
             }
         }.value
 
-        if ["write", "create", "save", "append", "edit", "replace", "patch", "move", "mv", "rename", "delete", "rm", "remove"].contains(action) {
+        let fileFailed = result.hasPrefix("Error:") || result.hasPrefix("Unknown files action")
+        if !fileFailed && ["write", "create", "save", "append", "edit", "replace", "patch", "move", "mv", "rename", "delete", "rm", "remove"].contains(action) {
             workspaceRevision += 1
         }
-        if ["read", "cat", "open", "write", "create", "save", "append", "edit"].contains(action) && !path.isEmpty {
+        if !fileFailed && ["read", "cat", "open", "write", "create", "save", "append", "edit"].contains(action) && !path.isEmpty {
             let safeName = URL(fileURLWithPath: path).lastPathComponent
             MemoryStore.appendStreamEntry(
                 source: "tool_log",

@@ -379,6 +379,142 @@ public enum LivingMind {
         return ordered.first ?? eventKind
     }
 
+    public static func pickCuriosityTopic(
+        in payload: [String: Any],
+        recentMessages: [ChatMessage] = [],
+        now: Date = Date()
+    ) -> String? {
+        var seenTokenSets: [Set<String>] = []
+        if let wanderings = payload["wanderings"] as? [[String: Any]] {
+            for row in wanderings.suffix(24) {
+                let raw = ((row["topic"] as? String) ?? (row["query"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let toks = contentTokens(raw, limit: 16)
+                if !toks.isEmpty { seenTokenSets.append(toks) }
+            }
+        }
+        let sevenDaysAgo = now.addingTimeInterval(-7.0 * 86400.0)
+        if let stream = payload["autobiographical_stream"] as? [[String: Any]] {
+            for row in stream.suffix(200) {
+                let src = ((row["source"] as? String) ?? "").lowercased()
+                guard src == "idle_log" || src == "wander" || src == "wandering" else { continue }
+                if let ts = MemoryStore.parseTimestamp(row["ts"] as? String), ts < sevenDaysAgo { continue }
+                let raw = ((row["text"] as? String) ?? (row["tags"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let toks = contentTokens(raw, limit: 16)
+                if !toks.isEmpty { seenTokenSets.append(toks) }
+            }
+        }
+
+        let lastAssistantNorm = recentMessages.last(where: { $0.role == "assistant" }).map {
+            MemoryStore.normalizedKey($0.text)
+        } ?? ""
+
+        let bannedSubstrings = [
+            "placeholder",
+            "todo",
+            "lorem ipsum",
+            "test topic",
+            "example query",
+            "sample topic",
+            "happy new year",
+            "what's up",
+            "whats up",
+        ]
+
+        var candidates: [String] = []
+        // 1. Recent user turns (skip assistant echoes and casual banter).
+        for msg in recentMessages.reversed().prefix(10) {
+            let trimmed = msg.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, !MemoryStore.isPureBanter(trimmed) else { continue }
+            if msg.role == "assistant" {
+                if !trimmed.contains("?") { continue }
+                if !lastAssistantNorm.isEmpty && MemoryStore.normalizedKey(trimmed) == lastAssistantNorm { continue }
+            }
+            candidates.append(trimmed)
+        }
+        // 2. Journals (most recent entries).
+        if let journals = payload["journals"] as? [String: Any] {
+            for key in journals.keys.sorted(by: >).prefix(6) {
+                let raw = journals[key]
+                let txt = (raw as? String)
+                    ?? ((raw as? [String: Any])?["text"] as? String)
+                    ?? ((raw as? [String: Any])?["entry"] as? String)
+                    ?? ((raw as? [String: Any])?["content"] as? String)
+                    ?? ""
+                if !txt.isEmpty { candidates.append(txt) }
+            }
+        }
+        // 3. Recent episodes.
+        if let eps = payload["episodes"] as? [[String: Any]] {
+            for ep in eps.reversed().prefix(20) {
+                if (ep["stale"] as? Bool) == true || (ep["deleted"] as? Bool) == true { continue }
+                let txt = (ep["summary"] as? String) ?? (ep["text"] as? String) ?? (ep["content"] as? String) ?? ""
+                if !txt.isEmpty { candidates.append(txt) }
+            }
+        }
+        // 4. Mixed life_notes.
+        if let rawNotes = payload["life_notes"] as? [Any] {
+            for elem in rawNotes.reversed().prefix(20) {
+                if let d = elem as? [String: Any] {
+                    if (d["stale"] as? Bool) == true || (d["deleted"] as? Bool) == true { continue }
+                    let txt = (d["text"] as? String) ?? (d["note"] as? String) ?? ""
+                    if !txt.isEmpty { candidates.append(txt) }
+                } else if let s = elem as? String, !s.isEmpty {
+                    candidates.append(s)
+                }
+            }
+        }
+        // 5. Active projects and knowledge nodes.
+        if let wm = payload["world_model"] as? [String: Any],
+           let projects = wm["active_projects"] as? [[String: Any]] {
+            for p in projects.prefix(10) {
+                let name = (p["name"] as? String) ?? ""
+                let next = (p["next_step"] as? String) ?? ""
+                let combo = "\(name) \(next)".trimmingCharacters(in: .whitespacesAndNewlines)
+                if !combo.isEmpty { candidates.append(combo) }
+            }
+        }
+        if let nodes = payload["knowledge_nodes"] as? [[String: Any]] {
+            for n in nodes.reversed().prefix(15) {
+                if (n["stale"] as? Bool) == true || (n["deleted"] as? Bool) == true { continue }
+                if let txt = n["text"] as? String, !txt.isEmpty { candidates.append(txt) }
+            }
+        }
+
+        for raw in candidates {
+            let cleaned = Sanitizer.stripStageActions(raw).text
+                .replacingOccurrences(of: "https?://\\S+", with: " ", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleaned.isEmpty, !MemoryStore.isPureBanter(cleaned) else { continue }
+            let low = cleaned.lowercased()
+            if bannedSubstrings.contains(where: { low.contains($0) }) { continue }
+            if !lastAssistantNorm.isEmpty && MemoryStore.normalizedKey(cleaned) == lastAssistantNorm { continue }
+
+            let allToks = contentTokens(cleaned, limit: 16)
+            guard allToks.count >= 3 else { continue }
+            if seenTokenSets.contains(where: { jaccard(allToks, $0) >= 0.55 }) { continue }
+
+            // Build concise 3-6 word ordered query keeping substantive words.
+            var picked: [String] = []
+            var seenWords: Set<String> = []
+            let words = cleaned.split { !$0.isLetter && !$0.isNumber && $0 != "-" && $0 != "_" }
+            for w in words {
+                let ws = String(w).trimmingCharacters(in: CharacterSet(charactersIn: "-_"))
+                let wl = ws.lowercased()
+                guard wl.count >= 3, !stopwords.contains(wl), !seenWords.contains(wl) else { continue }
+                seenWords.insert(wl)
+                picked.append(ws)
+                if picked.count >= 6 { break }
+            }
+            guard picked.count >= 3 else { continue }
+            let query = picked.joined(separator: " ")
+            let queryToks = contentTokens(query, limit: 8)
+            guard queryToks.count >= 3 else { continue }
+            if seenTokenSets.contains(where: { jaccard(queryToks, $0) >= 0.55 }) { continue }
+            return query
+        }
+        return nil
+    }
+
     public static func readCvecRelGain() -> Double {
         let raw = (ProcessInfo.processInfo.environment["MC5_CVEC_REL_GAIN"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty, let val = Double(raw), val.isFinite, val >= 0.0 else {
@@ -4807,9 +4943,45 @@ public struct TastePrototype: Codable, Equatable, Sendable {
     public var embedding: [Double]
     public var weight: Double
 
+    enum CodingKeys: String, CodingKey {
+        case emb
+        case w
+    }
+
+    enum LegacyCodingKeys: String, CodingKey {
+        case embedding
+        case weight
+    }
+
     public init(embedding: [Double], weight: Double) {
         self.embedding = embedding
         self.weight = weight
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let lc = try decoder.container(keyedBy: LegacyCodingKeys.self)
+        if let e = try c.decodeIfPresent([Double].self, forKey: .emb) {
+            self.embedding = e
+        } else if let e = try lc.decodeIfPresent([Double].self, forKey: .embedding) {
+            self.embedding = e
+        } else {
+            throw DecodingError.keyNotFound(
+                CodingKeys.emb,
+                DecodingError.Context(codingPath: decoder.codingPath, debugDescription: "Missing emb/embedding")
+            )
+        }
+        if let wt = try c.decodeIfPresent(Double.self, forKey: .w) {
+            self.weight = wt
+        } else {
+            self.weight = (try lc.decodeIfPresent(Double.self, forKey: .weight)) ?? 0.5
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(embedding, forKey: .emb)
+        try c.encode(weight, forKey: .w)
     }
 }
 
@@ -4916,9 +5088,50 @@ public struct TasteField: Codable, Equatable, Sendable {
     }
 }
 
+public struct DesireMetaOverlay: Codable, Equatable, Sendable {
+    public var errPrev: Double?
+    public var errFast: Double?
+    public var errSlow: Double?
+    public var lpEMA: Double?
+    public var boredom: Double?
+    public var refractory: Double?
+    public var streak: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case errPrev = "err_prev"
+        case errFast = "err_fast"
+        case errSlow = "err_slow"
+        case lpEMA = "lp_ema"
+        case boredom
+        case refractory
+        case streak
+    }
+
+    public init(
+        errPrev: Double? = nil,
+        errFast: Double? = nil,
+        errSlow: Double? = nil,
+        lpEMA: Double? = nil,
+        boredom: Double? = nil,
+        refractory: Double? = nil,
+        streak: Double? = nil
+    ) {
+        self.errPrev = errPrev
+        self.errFast = errFast
+        self.errSlow = errSlow
+        self.lpEMA = lpEMA
+        self.boredom = boredom
+        self.refractory = refractory
+        self.streak = streak
+    }
+}
+
 public struct ConativeDesireState: Codable, Equatable, Sendable {
     public var desires: [DesireTrace]
     public var taste: TasteField
+    public var vTaste: [Double]
+    public var maxActive: Int
+    public var schemaVersion: Int
     public var seq: Int
     public var remCycleIdx: Int
     public var lastUpdateTs: String
@@ -4927,6 +5140,12 @@ public struct ConativeDesireState: Codable, Equatable, Sendable {
     enum CodingKeys: String, CodingKey {
         case desires
         case taste
+        case tasteLikes = "taste_likes"
+        case tasteAversions = "taste_aversions"
+        case vTaste = "v_taste"
+        case maxActive = "max_active"
+        case schemaVersion = "schema_version"
+        case meta
         case seq
         case remCycleIdx = "rem_cycle_idx"
         case lastUpdateTs = "last_update_ts"
@@ -4936,6 +5155,9 @@ public struct ConativeDesireState: Codable, Equatable, Sendable {
     public init(
         desires: [DesireTrace] = [],
         taste: TasteField = TasteField(),
+        vTaste: [Double] = [],
+        maxActive: Int = LivingMind.maxActiveDesires,
+        schemaVersion: Int = 1,
         seq: Int = 0,
         remCycleIdx: Int = 0,
         lastUpdateTs: String = "",
@@ -4943,6 +5165,9 @@ public struct ConativeDesireState: Codable, Equatable, Sendable {
     ) {
         self.desires = desires
         self.taste = taste
+        self.vTaste = vTaste
+        self.maxActive = max(2, min(16, maxActive))
+        self.schemaVersion = max(1, schemaVersion)
         self.seq = seq
         self.remCycleIdx = max(0, remCycleIdx)
         self.lastUpdateTs = lastUpdateTs
@@ -4951,12 +5176,66 @@ public struct ConativeDesireState: Codable, Equatable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.desires = (try? c.decode([LossyDecodable<DesireTrace>].self, forKey: .desires))?.compactMap { $0.value } ?? []
-        self.taste = (try? c.decode(TasteField.self, forKey: .taste)) ?? TasteField()
+        var parsedDesires = (try? c.decode([LossyDecodable<DesireTrace>].self, forKey: .desires))?.compactMap { $0.value } ?? []
+        if let metaMap = try? c.decode([String: DesireMetaOverlay].self, forKey: .meta) {
+            for idx in 0..<parsedDesires.count {
+                if let ov = metaMap[parsedDesires[idx].desireID] {
+                    if let v = ov.errPrev, v.isFinite { parsedDesires[idx].errPrev = max(0.0, min(1.0, v)) }
+                    if let v = ov.errFast, v.isFinite { parsedDesires[idx].errFast = max(0.0, min(1.0, v)) }
+                    if let v = ov.errSlow, v.isFinite { parsedDesires[idx].errSlow = max(0.0, min(1.0, v)) }
+                    if let v = ov.lpEMA, v.isFinite { parsedDesires[idx].lpEMA = max(-1.0, min(1.0, v)) }
+                    if let v = ov.boredom, v.isFinite { parsedDesires[idx].boredom = max(0.0, min(1.0, v)) }
+                    if let v = ov.refractory, v.isFinite { parsedDesires[idx].refractory = max(0.0, min(1.0, v)) }
+                    if let v = ov.streak, v.isFinite { parsedDesires[idx].streak = max(0, Int(v.rounded())) }
+                }
+            }
+        }
+        self.desires = parsedDesires
+
+        let desktopLikes = (try? c.decode([LossyDecodable<TastePrototype>].self, forKey: .tasteLikes))?.compactMap { $0.value }
+        let desktopAversions = (try? c.decode([LossyDecodable<TastePrototype>].self, forKey: .tasteAversions))?.compactMap { $0.value }
+        if desktopLikes != nil || desktopAversions != nil {
+            self.taste = TasteField(likes: desktopLikes ?? [], aversions: desktopAversions ?? [])
+        } else {
+            self.taste = (try? c.decode(TasteField.self, forKey: .taste)) ?? TasteField()
+        }
+        self.vTaste = (try? c.decode([Double].self, forKey: .vTaste)) ?? []
+        let rawMaxActive = (try? c.decode(Int.self, forKey: .maxActive)) ?? LivingMind.maxActiveDesires
+        self.maxActive = max(2, min(16, rawMaxActive))
+        self.schemaVersion = max(1, (try? c.decode(Int.self, forKey: .schemaVersion)) ?? 1)
         self.seq = max(0, (try? c.decode(Int.self, forKey: .seq)) ?? 0)
-        self.remCycleIdx = max(0, (try? c.decodeIfPresent(Int.self, forKey: .remCycleIdx)) ?? 0)
+        self.remCycleIdx = max(0, (try? c.decode(Int.self, forKey: .remCycleIdx)) ?? 0)
         self.lastUpdateTs = (try? c.decode(String.self, forKey: .lastUpdateTs)) ?? ""
         self.lastAttendedID = (try? c.decode(String.self, forKey: .lastAttendedID)) ?? ""
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(desires, forKey: .desires)
+        try c.encode(taste.likes, forKey: .tasteLikes)
+        try c.encode(taste.aversions, forKey: .tasteAversions)
+        try c.encode(vTaste, forKey: .vTaste)
+        try c.encode(maxActive, forKey: .maxActive)
+        try c.encode(schemaVersion, forKey: .schemaVersion)
+        var metaMap: [String: DesireMetaOverlay] = [:]
+        for d in desires {
+            metaMap[d.desireID] = DesireMetaOverlay(
+                errPrev: d.errPrev,
+                errFast: d.errFast,
+                errSlow: d.errSlow,
+                lpEMA: d.lpEMA,
+                boredom: d.boredom,
+                refractory: d.refractory,
+                streak: Double(max(0, d.streak))
+            )
+        }
+        if !metaMap.isEmpty {
+            try c.encode(metaMap, forKey: .meta)
+        }
+        try c.encode(seq, forKey: .seq)
+        try c.encode(remCycleIdx, forKey: .remCycleIdx)
+        try c.encode(lastUpdateTs, forKey: .lastUpdateTs)
+        try c.encode(lastAttendedID, forKey: .lastAttendedID)
     }
 }
 

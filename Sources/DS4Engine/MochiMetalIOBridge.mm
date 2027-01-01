@@ -133,6 +133,38 @@ struct MTLIOState {
     uint64_t prefetchClock = 0;
     AsyncTicket tickets[kMaxAsyncTickets];
     std::condition_variable slotCV;
+    std::condition_variable callsCV;
+    uint32_t activeCalls = 0;
+    bool shuttingDown = false;
+    std::atomic<uint32_t> inflightCBs{0};
+    std::atomic<uint32_t> inflightPrefetchCBs{0};
+};
+
+MTLIOState & state();
+
+struct ActiveCallGuard {
+    bool entered = false;
+    ActiveCallGuard() {
+        MTLIOState & s = state();
+        std::lock_guard<std::mutex> lk(s.mu);
+        if (!s.shuttingDown) {
+            s.activeCalls++;
+            entered = true;
+        }
+    }
+    ~ActiveCallGuard() {
+        if (!entered) return;
+        MTLIOState & s = state();
+        bool notify = false;
+        {
+            std::lock_guard<std::mutex> lk(s.mu);
+            if (s.activeCalls > 0) s.activeCalls--;
+            notify = (s.activeCalls == 0);
+        }
+        if (notify) s.callsCV.notify_all();
+    }
+    ActiveCallGuard(const ActiveCallGuard &) = delete;
+    ActiveCallGuard & operator=(const ActiveCallGuard &) = delete;
 };
 
 size_t clamp_ring_depth(size_t depth) {
@@ -190,15 +222,25 @@ void rebuild_staging_pool_locked(MTLIOState & s) {
 
 #if !TARGET_OS_SIMULATOR
 API_AVAILABLE(ios(16.0), macos(13.0))
-std::shared_ptr<CompletionFence> attach_fence(id<MTLIOCommandBuffer> cb) {
+std::shared_ptr<CompletionFence> attach_fence(id<MTLIOCommandBuffer> cb, bool isPrefetch = false) {
     std::shared_ptr<CompletionFence> fence = std::make_shared<CompletionFence>();
     if (!cb) {
         fence->signal(false);
         return fence;
     }
+    MTLIOState & st = state();
+    st.inflightCBs.fetch_add(1, std::memory_order_acq_rel);
+    if (isPrefetch) {
+        st.inflightPrefetchCBs.fetch_add(1, std::memory_order_acq_rel);
+    }
     [cb addCompletedHandler:^(id<MTLIOCommandBuffer> done) {
         const bool ok = (done != nil && done.status == MTLIOStatusComplete && done.error == nil);
         fence->signal(ok);
+        MTLIOState & s2 = state();
+        s2.inflightCBs.fetch_sub(1, std::memory_order_acq_rel);
+        if (isPrefetch) {
+            s2.inflightPrefetchCBs.fetch_sub(1, std::memory_order_acq_rel);
+        }
     }];
     return fence;
 }
@@ -513,6 +555,9 @@ void mochi_mtlio_get_ring_info(uint32_t * out_ring_depth, uint32_t * out_reserve
 int32_t mochi_mtlio_init(void) {
     MTLIOState & s = state();
     std::lock_guard<std::mutex> lk(s.mu);
+    if (s.shuttingDown) {
+        return 1;
+    }
     if (s.initialized) {
         return (s.ioQueue != nil) ? 0 : 1;
     }
@@ -548,6 +593,10 @@ int32_t mochi_mtlio_init(void) {
 int32_t mochi_mtlio_read_chunk(const char * path, uint64_t file_offset, void * dst, size_t nbytes) {
     if (!path || !dst || nbytes == 0) {
         return -1;
+    }
+    ActiveCallGuard callGuard;
+    if (!callGuard.entered) {
+        return -2;
     }
     // Fail-closed thermal guard: fall back to low-power pread if critical
     if (current_thermal_u8() >= 3) {
@@ -727,6 +776,10 @@ int32_t mochi_mtlio_read_batch(
     if (!paths || !offsets || !dsts || !lengths || count <= 0) {
         return -1;
     }
+    ActiveCallGuard callGuard;
+    if (!callGuard.entered) {
+        return -2;
+    }
     std::vector<BatchReq> reqs;
     reqs.reserve(static_cast<size_t>(count));
     for (int32_t i = 0; i < count; ++i) {
@@ -885,7 +938,7 @@ int32_t mochi_mtlio_read_batch(
                         pendingZc.clear();
                     };
                     for (size_t beg = 0; beg < zcReqs.size(); beg += kMaxZcPerCB) {
-                        if (pendingZc.size() >= 16) {
+                        if (pendingZc.size() >= 16 || s.inflightCBs.load(std::memory_order_acquire) >= 56) {
                             drainPendingZc();
                         }
                         const size_t end = std::min(beg + kMaxZcPerCB, zcReqs.size());
@@ -1114,7 +1167,15 @@ int32_t mochi_mtlio_prefetch_async(const char * path, const uint64_t * offsets, 
     if (current_thermal_u8() >= 3) {
         return 0;
     }
+    ActiveCallGuard callGuard;
+    if (!callGuard.entered) {
+        return 0;
+    }
     MTLIOState & s = state();
+    if (s.inflightPrefetchCBs.load(std::memory_order_acquire) >= 8 ||
+        s.inflightCBs.load(std::memory_order_acquire) >= 32) {
+        return 0;
+    }
     bool needInit = false;
     {
         std::lock_guard<std::mutex> lk(s.mu);
@@ -1231,7 +1292,7 @@ int32_t mochi_mtlio_prefetch_async(const char * path, const uint64_t * offsets, 
             for (const auto & sp : batch) {
                 [cb loadBuffer:sp.buf offset:0 size:sp.alignedLen sourceHandle:handle sourceHandleOffset:sp.alignedOff];
             }
-            std::shared_ptr<CompletionFence> fence = attach_fence(cb);
+            std::shared_ptr<CompletionFence> fence = attach_fence(cb, true);
             [cb commit];
             {
                 std::lock_guard<std::mutex> lk(s.mu);
@@ -1273,6 +1334,10 @@ int32_t mochi_mtlio_prefetch_multi_async(
         return 0;
     }
     if (current_thermal_u8() >= 3) {
+        return 0;
+    }
+    ActiveCallGuard callGuard;
+    if (!callGuard.entered) {
         return 0;
     }
     MTLIOState & s = state();
@@ -1331,6 +1396,8 @@ int32_t mochi_mtlio_submit_batch_async(
 ) {
     if (!paths || !offsets || !dsts || !lengths || count <= 0) return -1;
     if (current_thermal_u8() >= 3) return -2;
+    ActiveCallGuard callGuard;
+    if (!callGuard.entered) return -2;
 
     MTLIOState & s = state();
     bool needInit = false;
@@ -1447,6 +1514,8 @@ int32_t mochi_mtlio_submit_batch_async(
 
 int32_t mochi_mtlio_wait_ticket(int32_t ticket) {
     if (ticket < 0 || ticket >= kMaxAsyncTickets) return -1;
+    ActiveCallGuard callGuard;
+    if (!callGuard.entered) return -2;
     MTLIOState & s = state();
     AsyncTicket tk;
     {
@@ -1541,6 +1610,11 @@ int32_t mochi_mtlio_bench_random_237m(
 ) {
     if (!out) return -1;
     std::memset(out, 0, sizeof(*out));
+    ActiveCallGuard callGuard;
+    if (!callGuard.entered) {
+        mochi_mtlio_snapshot_telemetry(&out->avail_jetsam_mib, &out->phys_footprint_mib, &out->thermal_state);
+        return -2;
+    }
     mochi_mtlio_init();
 
     const uint32_t effReads = std::clamp<uint32_t>(n_reads ? n_reads : 64, 8, 256);
@@ -1654,13 +1728,183 @@ int32_t mochi_mtlio_bench_random_237m(
     return -2;
 }
 
+int32_t mochi_mtlio_bench_qwen4_io(
+    const char * model_dir,
+    uint32_t n_experts,
+    uint32_t queue_depth,
+    MochiMTLIOQwen4BenchResult * out
+) {
+    if (!out) return -1;
+    std::memset(out, 0, sizeof(*out));
+    ActiveCallGuard callGuard;
+    if (!callGuard.entered) {
+        mochi_mtlio_snapshot_telemetry(&out->avail_jetsam_mib, &out->phys_footprint_mib, &out->thermal_state);
+        return -2;
+    }
+    mochi_mtlio_init();
+
+    constexpr size_t kQwen4Parts[3] = {557056, 557056, 589824};
+    constexpr size_t kQwen4ContigBytes = 1703936;
+    const uint32_t effExperts = std::clamp<uint32_t>(n_experts ? n_experts : 64, 4, 256);
+    const uint32_t effQD = std::clamp<uint32_t>(queue_depth ? queue_depth : 8, 1, 16);
+
+    MTLIOState & s = state();
+#if !TARGET_OS_SIMULATOR
+    if (@available(iOS 16.0, macOS 13.0, *)) {
+        id<MTLDevice> dev = nil;
+        id<MTLIOCommandQueue> queue = nil;
+        {
+            std::lock_guard<std::mutex> lk(s.mu);
+            dev = s.device;
+            queue = static_cast<id<MTLIOCommandQueue>>(s.ioQueue);
+        }
+        if (!dev || !queue || !model_dir || model_dir[0] == '\0') {
+            mochi_mtlio_snapshot_telemetry(&out->avail_jetsam_mib, &out->phys_footprint_mib, &out->thermal_state);
+            return -2;
+        }
+        @autoreleasepool {
+            NSString * dirStr = [NSString stringWithUTF8String:model_dir];
+            NSArray<NSString *> * items = [NSFileManager.defaultManager contentsOfDirectoryAtPath:dirStr error:nil];
+            struct ShardInfo { std::string path; uint64_t size; id<MTLIOFileHandle> handle; };
+            std::vector<ShardInfo> shards;
+            std::string fallbackPath;
+            uint64_t fallbackSize = 0;
+            for (NSString * fn in items) {
+                if (![fn.lowercaseString hasSuffix:@".gguf"]) continue;
+                NSString * full = [dirStr stringByAppendingPathComponent:fn];
+                struct stat st{};
+                if (stat(full.UTF8String, &st) != 0 || st.st_size <= 0) continue;
+                const uint64_t fsz = static_cast<uint64_t>(st.st_size);
+                if (fsz > (1ULL << 30)) {
+                    id<MTLIOFileHandle> h = nil;
+                    {
+                        std::lock_guard<std::mutex> lk(s.mu);
+                        h = static_cast<id<MTLIOFileHandle>>(get_or_open_io_handle(s, full.UTF8String));
+                    }
+                    if (h) shards.push_back({full.UTF8String, fsz, h});
+                } else if (fsz > (2ULL * kQwen4ContigBytes) && fsz > fallbackSize) {
+                    fallbackPath = full.UTF8String;
+                    fallbackSize = fsz;
+                }
+            }
+            if (shards.empty() && !fallbackPath.empty()) {
+                id<MTLIOFileHandle> h = nil;
+                {
+                    std::lock_guard<std::mutex> lk(s.mu);
+                    h = static_cast<id<MTLIOFileHandle>>(get_or_open_io_handle(s, fallbackPath));
+                }
+                if (h) shards.push_back({fallbackPath, fallbackSize, h});
+            }
+            if (shards.empty()) {
+                mochi_mtlio_snapshot_telemetry(&out->avail_jetsam_mib, &out->phys_footprint_mib, &out->thermal_state);
+                return -3;
+            }
+
+            std::vector<id<MTLBuffer>> ring;
+            ring.reserve(effQD);
+            for (uint32_t i = 0; i < effQD; ++i) {
+                id<MTLBuffer> b = [dev newBufferWithLength:kQwen4ContigBytes options:MTLResourceStorageModeShared];
+                if (!b) break;
+                ring.push_back(b);
+            }
+            if (ring.empty()) {
+                mochi_mtlio_snapshot_telemetry(&out->avail_jetsam_mib, &out->phys_footprint_mib, &out->thermal_state);
+                return -4;
+            }
+
+            uint64_t rng = 0xD1B54A32D192ED03ULL ^ static_cast<uint64_t>(effExperts);
+            auto next_u64 = [&]() {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                return rng;
+            };
+
+            const auto tSplit0 = std::chrono::steady_clock::now();
+            uint32_t splitDone = 0;
+            while (splitDone < effExperts) {
+                const uint32_t batch = std::min<uint32_t>(static_cast<uint32_t>(ring.size()), effExperts - splitDone);
+                id<MTLIOCommandBuffer> cb = [queue commandBuffer];
+                if (!cb) break;
+                for (uint32_t j = 0; j < batch; ++j) {
+                    size_t dstOff = 0;
+                    for (int p = 0; p < 3; ++p) {
+                        const ShardInfo & sh = shards[next_u64() % shards.size()];
+                        const size_t partBytes = kQwen4Parts[p];
+                        const uint64_t maxOff = (sh.size - partBytes) & ~(static_cast<uint64_t>(kPageAlign) - 1);
+                        const uint64_t off = (next_u64() % std::max<uint64_t>(1, maxOff / kPageAlign)) * kPageAlign;
+                        [cb loadBuffer:ring[j] offset:dstOff size:partBytes sourceHandle:sh.handle sourceHandleOffset:off];
+                        dstOff += partBytes;
+                    }
+                }
+                std::shared_ptr<CompletionFence> fence = attach_fence(cb);
+                [cb commit];
+                if (!fence->wait_ok()) break;
+                splitDone += batch;
+            }
+            const auto tSplit1 = std::chrono::steady_clock::now();
+            const uint64_t splitUs = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(tSplit1 - tSplit0).count()
+            );
+
+            rng = 0xD1B54A32D192ED03ULL ^ static_cast<uint64_t>(effExperts);
+            const auto tContig0 = std::chrono::steady_clock::now();
+            uint32_t contigDone = 0;
+            while (contigDone < effExperts) {
+                const uint32_t batch = std::min<uint32_t>(static_cast<uint32_t>(ring.size()), effExperts - contigDone);
+                id<MTLIOCommandBuffer> cb = [queue commandBuffer];
+                if (!cb) break;
+                for (uint32_t j = 0; j < batch; ++j) {
+                    const ShardInfo & sh = shards[next_u64() % shards.size()];
+                    const uint64_t maxOff = (sh.size - kQwen4ContigBytes) & ~(static_cast<uint64_t>(kPageAlign) - 1);
+                    const uint64_t off = (next_u64() % std::max<uint64_t>(1, maxOff / kPageAlign)) * kPageAlign;
+                    [cb loadBuffer:ring[j] offset:0 size:kQwen4ContigBytes sourceHandle:sh.handle sourceHandleOffset:off];
+                }
+                std::shared_ptr<CompletionFence> fence = attach_fence(cb);
+                [cb commit];
+                if (!fence->wait_ok()) break;
+                contigDone += batch;
+            }
+            const auto tContig1 = std::chrono::steady_clock::now();
+            const uint64_t contigUs = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(tContig1 - tContig0).count()
+            );
+
+            const double splitMB = (static_cast<double>(splitDone) * static_cast<double>(kQwen4ContigBytes)) / 1e6;
+            const double splitMbps = (splitUs > 0) ? (splitMB / (static_cast<double>(splitUs) / 1e6)) : 0.0;
+            const double contigMB = (static_cast<double>(contigDone) * static_cast<double>(kQwen4ContigBytes)) / 1e6;
+            const double contigMbps = (contigUs > 0) ? (contigMB / (static_cast<double>(contigUs) / 1e6)) : 0.0;
+
+            out->experts_done = std::min(splitDone, contigDone);
+            out->split_elapsed_us = static_cast<uint32_t>(std::min<uint64_t>(splitUs, UINT32_MAX));
+            out->split_mbps_x10 = static_cast<uint32_t>(splitMbps * 10.0 + 0.5);
+            out->contig_elapsed_us = static_cast<uint32_t>(std::min<uint64_t>(contigUs, UINT32_MAX));
+            out->contig_mbps_x10 = static_cast<uint32_t>(contigMbps * 10.0 + 0.5);
+            out->ok = (splitDone == effExperts && contigDone == effExperts) ? 1 : 0;
+            mochi_mtlio_snapshot_telemetry(&out->avail_jetsam_mib, &out->phys_footprint_mib, &out->thermal_state);
+            return out->ok ? 0 : -5;
+        }
+    }
+#endif
+    (void)effExperts;
+    (void)effQD;
+    (void)model_dir;
+    mochi_mtlio_snapshot_telemetry(&out->avail_jetsam_mib, &out->phys_footprint_mib, &out->thermal_state);
+    return -2;
+}
+
 void mochi_mtlio_shutdown(void) {
     llama_moe_set_apple_io_reader(nullptr);
     llama_moe_set_apple_io_batch_reader(nullptr);
     llama_moe_set_apple_io_prefetch(nullptr);
     llama_moe_set_apple_purgeable_ops(nullptr);
-    mochi_mtlio_drain_prefetch();
     MTLIOState & s = state();
+    {
+        std::unique_lock<std::mutex> lk(s.mu);
+        s.shuttingDown = true;
+        s.callsCV.wait(lk, [&]() { return s.activeCalls == 0; });
+    }
+    mochi_mtlio_drain_prefetch();
     std::vector<id> pendingCbs;
     {
         std::lock_guard<std::mutex> lk(s.mu);
@@ -1698,6 +1942,9 @@ void mochi_mtlio_shutdown(void) {
     s.ioQueue = nil;
     s.device = nil;
     s.initialized = false;
+    s.shuttingDown = false;
+    s.inflightCBs.store(0, std::memory_order_release);
+    s.inflightPrefetchCBs.store(0, std::memory_order_release);
 }
 
 }  // extern "C"

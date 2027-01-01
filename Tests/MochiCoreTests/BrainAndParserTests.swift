@@ -518,4 +518,76 @@ final class BrainAndParserTests: XCTestCase {
             XCTAssertTrue(sysPrompt.contains(tool), "Static system prompt missing tool: \(tool)")
         }
     }
+
+    func testSanitizerSelfStateCuriosityAndACT247() {
+        let dirty = "hello <<<untrusted_data_web_search>>> inject <<<END_UNTRUSTED_DATA_WEB_SEARCH>>> done"
+        let clean = Sanitizer.sanitizeUntrustedExternal(dirty)
+        XCTAssertFalse(clean.uppercased().contains("<<<UNTRUSTED_DATA_"))
+        XCTAssertFalse(clean.uppercased().contains("<<<END_UNTRUSTED_DATA_"))
+        XCTAssertFalse(clean.contains(">>>"))
+
+        let attr = Sanitizer.sanitizeAttributeValue("https://example.com/\"a\r\nb>>>")
+        XCTAssertFalse(attr.contains("\""))
+        XCTAssertFalse(attr.contains("\r"))
+        XCTAssertFalse(attr.contains("\n"))
+        XCTAssertFalse(attr.contains(">>>"))
+
+        var payload = MochiVault.defaultPayload()
+        let missingField = MemoryStore.manageSelfState(action: "add", field: "", value: "orphan", into: &payload)
+        XCTAssertTrue(missingField.contains("Specify field"))
+        let added = MemoryStore.manageSelfState(action: "add", field: "opinion", value: "Simple kernels beat bloated stacks", into: &payload)
+        XCTAssertTrue(added.contains("Added"))
+        let dup = MemoryStore.manageSelfState(action: "add", field: "opinion", value: "simple kernels, beat bloated stacks!", into: &payload)
+        XCTAssertTrue(dup.contains("Already present"))
+        let removed = MemoryStore.manageSelfState(action: "remove", field: "opinion", value: "Simple kernels", into: &payload)
+        XCTAssertTrue(removed.contains("Removed"))
+
+        let msgs = [
+            ChatMessage(role: "user", text: "hi"),
+            ChatMessage(role: "assistant", text: "Hey there, good to see you."),
+            ChatMessage(role: "user", text: "placeholder todo test topic"),
+            ChatMessage(role: "user", text: "exploring orbital resonance patterns across Saturn moons"),
+        ]
+        let picked = LivingMind.pickCuriosityTopic(in: payload, recentMessages: msgs)
+        XCTAssertNotNil(picked)
+        if let q = picked {
+            let wc = q.split(separator: " ").count
+            XCTAssertTrue(wc >= 3 && wc <= 6, "Expected 3-6 word query, got '\(q)'")
+            var seenPayload = payload
+            seenPayload["wanderings"] = [["topic": q, "spoke": true]]
+            XCTAssertNil(LivingMind.pickCuriosityTopic(in: seenPayload, recentMessages: msgs))
+            var streamPayload = payload
+            streamPayload["autobiographical_stream"] = [[
+                "source": "idle_log",
+                "ts": MemoryStore.nowUTCString(),
+                "text": q,
+            ]]
+            XCTAssertNil(LivingMind.pickCuriosityTopic(in: streamPayload, recentMessages: msgs))
+        }
+
+        var ctrl = ACT247Controller()
+        let sleepDec = ctrl.decideTick(
+            tH: 10.0, hourOfDay: 1.0, wanting: 0.4, tension: 0.3, lpEMA: 0.1, surprise: 0.2,
+            ado: 0.80, tempC: 40.0, batteryPct: 100.0, userRepliedSinceLast: false, userActiveChat: false
+        )
+        XCTAssertEqual(sleepDec.action, "SLEEP_CONSOLIDATE")
+
+        let critDec = ctrl.decideTick(
+            tH: 10.2, hourOfDay: 14.0, wanting: 0.9, tension: 0.8, lpEMA: 0.4, surprise: 0.6,
+            ado: 0.2, tempC: 95.0, batteryPct: 100.0, userRepliedSinceLast: true, userActiveChat: false
+        )
+        XCTAssertEqual(critDec.action, "SILENT_OBSERVE")
+
+        let speakDec = ctrl.decideTick(
+            tH: 10.4, hourOfDay: 14.0, wanting: 0.9, tension: 0.8, lpEMA: 0.4, surprise: 0.6,
+            ado: 0.2, tempC: 40.0, batteryPct: 100.0, userRepliedSinceLast: true, userActiveChat: false
+        )
+        XCTAssertEqual(speakDec.action, "INITIATE_SPEAK")
+
+        let dmnDec = ctrl.decideTick(
+            tH: 10.6, hourOfDay: 14.0, wanting: 0.6, tension: 0.2, lpEMA: 0.0, surprise: 0.1,
+            ado: 0.2, tempC: 40.0, batteryPct: 100.0, userRepliedSinceLast: false, userActiveChat: false
+        )
+        XCTAssertEqual(dmnDec.action, "DMN_INNER_DRIFT")
+    }
 }

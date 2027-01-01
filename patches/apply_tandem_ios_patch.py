@@ -58,6 +58,20 @@ def patch_llama_h(path: Path) -> None:
     LLAMA_API void llama_moe_set_apple_io_prefetch(llama_moe_apple_io_prefetch_fn fn);
     LLAMA_API void llama_moe_set_apple_purgeable_ops(const llama_moe_apple_purgeable_ops * ops);
 
+    typedef struct llama_moe_apple_stats {
+        uint64_t n_hits;
+        uint64_t n_misses;
+        uint64_t n_apple_direct_bytes;
+        uint64_t n_apple_t2_hits;
+        uint64_t n_apple_mmap_warm_hits;
+        uint64_t n_sv_batches;
+        uint64_t n_sv_dropped;
+        uint64_t n_ct_dropped;
+        uint32_t apple_mmap_warm_mib;
+    } llama_moe_apple_stats;
+
+    LLAMA_API bool llama_moe_get_apple_stats(const struct llama_context * ctx, struct llama_moe_apple_stats * out);
+
 """ + anchor
     src = replace_once(src, anchor, addition, "include/llama.h apple_io hooks")
     path.write_text(src, encoding="utf-8")
@@ -528,6 +542,14 @@ struct moe_apple_tier2_cache {
             }
             c.is_volatile = true;
         }
+    }
+
+    bool has(int32_t il, int32_t e) const {
+        if (!active || il < 0 || e < 0 || e >= n_expert) {
+            return false;
+        }
+        const size_t key = (size_t) il * (size_t) n_expert + (size_t) e;
+        return key < slot_chunk.size() && slot_chunk[key] >= 0;
     }
 
     // Write one expert blob into Tier-2; returns false if inactive or pressure guard triggered.
@@ -1360,9 +1382,11 @@ struct moe_apple_tier2_cache {
     int32_t exact_edge                = 4;     // LLAMA_MOE_EXACT_EDGE
     bool    ios_zero_slot             = false;
     bool    apple_mtlio_direct        = false; // LLAMA_MOE_MTLIO_DIRECT (default 1 on __APPLE__)
+    bool    apple_cross_layer_pf      = false; // LLAMA_MOE_CROSS_LAYER_PF (default 0 until on-device measured)
     bool    apple_keep_mmap_cache     = false; // LLAMA_MOE_KEEP_MMAP_CACHE (defaults to !apple_mtlio_direct)
     size_t  apple_mmap_warm_mib       = 0;     // LLAMA_MOE_MMAP_WARM_MIB (Tier-1.5 bounded clean mmap warm band)
     std::vector<uint8_t> apple_mmap_warm_mask;
+    std::vector<std::vector<int32_t>> last_routed_ids;
     size_t  n_apple_mmap_warm_experts = 0;
     size_t  n_apple_mmap_warm_hits    = 0;
     size_t  n_sv_dropped              = 0;
@@ -1398,6 +1422,9 @@ struct moe_apple_tier2_cache {
         ios_zero_slot = (spec_verify_cold_cap >= 0 || spec_verify_edge_cold_cap >= 0 || cold_tail_max_drop > 0);
 #ifdef __APPLE__
         apple_mtlio_direct = (getenv("LLAMA_MOE_MTLIO_DIRECT") == nullptr) || (atoi(getenv("LLAMA_MOE_MTLIO_DIRECT")) != 0);
+        if (const char * e = getenv("LLAMA_MOE_CROSS_LAYER_PF"); e && *e) {
+            apple_cross_layer_pf = (atoi(e) != 0);
+        }
         if (const char * e = getenv("LLAMA_MOE_KEEP_MMAP_CACHE"); e && *e) {
             apple_keep_mmap_cache = (atoi(e) != 0);
         } else {
@@ -1689,6 +1716,14 @@ struct moe_apple_tier2_cache {
                 bool fb_async_started = false;
                 dispatch_group_t fb_grp = nullptr;
                 mochi_fb_copy_ctx fb_ctx{ fb_srcs.data(), fb_dsts.data(), fb_lens.data(), fb_lens.size() };
+                auto batch_fn = g_llama_apple_io_batch_reader.load(std::memory_order_acquire);
+                // Build b_paths BEFORE dispatch_group_async_f to eliminate exception-unwind UAF.
+                if (!b_lens.empty() && batch_fn != nullptr) {
+                    b_paths.reserve(b_paths_own.size());
+                    for (const auto & s_p : b_paths_own) {
+                        b_paths.push_back(s_p.c_str());
+                    }
+                }
                 if (!b_lens.empty() && !fb_lens.empty()) {
                     fb_grp = dispatch_group_create();
                     if (fb_grp != nullptr) {
@@ -1703,18 +1738,24 @@ struct moe_apple_tier2_cache {
                 }
                 bool batch_ok = true;
                 if (!b_lens.empty()) {
-                    auto batch_fn = g_llama_apple_io_batch_reader.load(std::memory_order_acquire);
                     if (batch_fn != nullptr) {
-                        b_paths.reserve(b_paths_own.size());
-                        for (const auto & s_p : b_paths_own) {
-                            b_paths.push_back(s_p.c_str());
-                        }
                         batch_ok = (batch_fn(b_paths.data(), b_offs.data(), b_dsts.data(), b_lens.data(), (int32_t) b_lens.size()) == 0);
                         if (batch_ok) {
                             n_apple_direct_bytes += direct_b;
                         }
                     } else {
                         batch_ok = false;
+                    }
+                }
+                // Always join GCD worker BEFORE any GGML_ABORT fallback path.
+                if (fb_async_started) {
+                    dispatch_group_wait(fb_grp, DISPATCH_TIME_FOREVER);
+#if !__has_feature(objc_arc)
+                    dispatch_release(fb_grp);
+#endif
+                } else {
+                    for (size_t fi = 0; fi < fb_lens.size(); ++fi) {
+                        memcpy(fb_dsts[fi], fb_srcs[fi], fb_lens[fi]);
                     }
                 }
                 if (!batch_ok) {
@@ -1743,22 +1784,70 @@ struct moe_apple_tier2_cache {
                         }
                     }
                 }
-                if (fb_async_started) {
-                    dispatch_group_wait(fb_grp, DISPATCH_TIME_FOREVER);
-#if !__has_feature(objc_arc)
-                    dispatch_release(fb_grp);
-#endif
-                } else {
-                    for (size_t fi = 0; fi < fb_lens.size(); ++fi) {
-                        memcpy(fb_dsts[fi], fb_srcs[fi], fb_lens[fi]);
-                    }
-                }
                 apple_direct_done = true;
             }
         }
 #endif
         if (!apple_direct_done) {
-""" + orig_upload_block + "\n        }"
+""" + orig_upload_block + """
+        }
+#ifdef __APPLE__
+        if (apple_cross_layer_pf && apple_mtlio_direct && !pre && !shadow && il >= 0 && il < n_model_layers) {
+            if (last_routed_ids.size() < (size_t) n_model_layers) {
+                last_routed_ids.resize((size_t) n_model_layers);
+            }
+            last_routed_ids[(size_t) il] = ids;
+            const int32_t il2 = il + 1;
+            if (il2 < n_model_layers && (size_t) il2 < layers.size() && layers[(size_t) il2].ig >= 0 && !last_routed_ids[(size_t) il2].empty()) {
+                if (auto pf_fn = g_llama_apple_io_prefetch.load(std::memory_order_acquire)) {
+                    const layer & l2 = layers[(size_t) il2];
+                    const group & g2 = groups[l2.ig];
+                    const int32_t ne2 = g2.lru.n_expert;
+                    const int32_t * sm2 = g2.lru.slot_map[il2];
+                    if (sm2 != nullptr && ne2 > 0 && !l2.experts.empty()) {
+                        std::vector<int32_t> picked;
+                        picked.reserve(8);
+                        for (int32_t e2 : last_routed_ids[(size_t) il2]) {
+                            if (picked.size() >= 8) break;
+                            if (e2 < 0 || e2 >= ne2 || sm2[e2] >= 0) continue;
+                            if (apple_t2 != nullptr && apple_t2->has(il2, e2)) continue;
+                            const size_t mkey = (size_t) il2 * (size_t) ne2 + (size_t) e2;
+                            if (!apple_mmap_warm_mask.empty() && mkey < apple_mmap_warm_mask.size() && apple_mmap_warm_mask[mkey]) continue;
+                            if (std::find(picked.begin(), picked.end(), e2) != picked.end()) continue;
+                            picked.push_back(e2);
+                        }
+                        if (!picked.empty()) {
+                            std::vector<std::string> pf_paths;
+                            std::vector<const char *> pf_cpaths;
+                            std::vector<uint64_t> pf_offs;
+                            std::vector<size_t> pf_lens;
+                            pf_paths.reserve(picked.size() * l2.experts.size());
+                            pf_offs.reserve(picked.size() * l2.experts.size());
+                            pf_lens.reserve(picked.size() * l2.experts.size());
+                            for (int32_t e2 : picked) {
+                                for (const ggml_tensor * w2 : l2.experts) {
+                                    const size_t nb2 = w2->nb[2];
+                                    const uint8_t * src2 = (const uint8_t *) w2->data + (size_t) e2 * nb2;
+                                    std::string mp2;
+                                    uint64_t mo2 = 0;
+                                    if (llama_mmap_lookup_apple(src2, nb2, mp2, mo2)) {
+                                        pf_paths.push_back(std::move(mp2));
+                                        pf_offs.push_back(mo2);
+                                        pf_lens.push_back(nb2);
+                                    }
+                                }
+                            }
+                            if (!pf_paths.empty()) {
+                                pf_cpaths.reserve(pf_paths.size());
+                                for (const auto & s_p : pf_paths) pf_cpaths.push_back(s_p.c_str());
+                                (void) pf_fn(pf_cpaths.data(), pf_offs.data(), pf_lens.data(), (int32_t) pf_cpaths.size());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+#endif"""
     src = src[:u_start_idx] + direct_upload_block + src[u_end_full:]
 
     # 21. Apply ios_skipped zero-slot masking + direct shared memcpy for slot_map upload on __APPLE__
@@ -1798,6 +1887,138 @@ struct moe_apple_tier2_cache {
         }"""
     src = replace_once(src, stats_old, stats_new, "llama-moe-cache.cpp ios stats log")
 
+    src = replace_once(
+        src,
+        "void llama_moe_cache::set_lookahead_layer(int32_t il, ggml_tensor * pred) const {\n    pimpl->set_lookahead_layer(il, pred);\n}",
+        """void llama_moe_cache::set_lookahead_layer(int32_t il, ggml_tensor * pred) const {
+    pimpl->set_lookahead_layer(il, pred);
+}
+
+void llama_moe_cache::get_apple_stats(llama_moe_apple_stats * out) const {
+    if (!out) return;
+    *out = {};
+    out->n_hits = (uint64_t) (pimpl->stats_small.hits + pimpl->stats_large.hits);
+    out->n_misses = (uint64_t) (pimpl->stats_small.misses + pimpl->stats_large.misses);
+    out->n_apple_direct_bytes = (uint64_t) pimpl->n_apple_direct_bytes;
+    out->n_apple_t2_hits = (uint64_t) pimpl->n_apple_t2_hits;
+    out->n_apple_mmap_warm_hits = (uint64_t) pimpl->n_apple_mmap_warm_hits;
+    out->n_sv_batches = (uint64_t) pimpl->n_sv_batches;
+    out->n_sv_dropped = (uint64_t) pimpl->n_sv_dropped;
+    out->n_ct_dropped = (uint64_t) pimpl->n_ct_dropped;
+    out->apple_mmap_warm_mib = (uint32_t) pimpl->apple_mmap_warm_mib;
+}""",
+        "llama-moe-cache.cpp get_apple_stats impl",
+    )
+
+    path.write_text(src, encoding="utf-8")
+
+
+def patch_moe_cache_stats_api(repo: Path) -> None:
+    mh = repo / "src" / "llama-moe-cache.h"
+    src_h = mh.read_text(encoding="utf-8")
+    src_h = replace_once(
+        src_h,
+        "    void set_lookahead_layer(int32_t il, ggml_tensor * pred) const;\n",
+        "    void set_lookahead_layer(int32_t il, ggml_tensor * pred) const;\n    void get_apple_stats(struct llama_moe_apple_stats * out) const;\n",
+        "llama-moe-cache.h get_apple_stats",
+    )
+    mh.write_text(src_h, encoding="utf-8")
+
+    ch = repo / "src" / "llama-context.h"
+    src_ch = ch.read_text(encoding="utf-8")
+    src_ch = replace_once(
+        src_ch,
+        "    bool moe_shadow(bool on);\n",
+        "    bool moe_shadow(bool on);\n    bool moe_get_apple_stats(llama_moe_apple_stats * out) const;\n",
+        "llama-context.h moe_get_apple_stats",
+    )
+    ch.write_text(src_ch, encoding="utf-8")
+
+    cc = repo / "src" / "llama-context.cpp"
+    src_cc = cc.read_text(encoding="utf-8")
+    src_cc = replace_once(
+        src_cc,
+        "bool llama_moe_shadow(llama_context * ctx, bool on) {\n    return ctx->moe_shadow(on);\n}\n",
+        """bool llama_moe_shadow(llama_context * ctx, bool on) {
+    return ctx->moe_shadow(on);
+}
+
+bool llama_context::moe_get_apple_stats(llama_moe_apple_stats * out) const {
+    if (!out) return false;
+    *out = {};
+    if (!moe_cache) return false;
+    moe_cache->get_apple_stats(out);
+    return true;
+}
+
+bool llama_moe_get_apple_stats(const llama_context * ctx, llama_moe_apple_stats * out) {
+    return (ctx && out) ? ctx->moe_get_apple_stats(out) : false;
+}
+""",
+        "llama-context.cpp llama_moe_get_apple_stats",
+    )
+    cc.write_text(src_cc, encoding="utf-8")
+
+
+def patch_qwen4exp_cpp(path: Path) -> None:
+    """Port LLAMA_MTP_CHAIN_SKIP_LOGITS (default ON) for dv64k chained MTP steps."""
+    src = path.read_text(encoding="utf-8")
+    old = """    if (model.output_draft) {
+        // score the subset only, then scatter into full-width logits that are -inf elsewhere (the drafter takes the argmax)
+        ggml_tensor * sub = ggml_mul_mat(ctx0, model.output_draft, cur);                          // [n_sub, n_out]
+        ggml_tensor * full = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, sub->ne[1], model.output->ne[1]), -INFINITY);
+        full = ggml_set_rows(ctx0, full, ggml_cont(ctx0, ggml_transpose(ctx0, sub)), model.output_draft_ids); // [n_out, n_vocab]
+        cur = ggml_cont(ctx0, ggml_transpose(ctx0, full));                                        // [n_vocab, n_out]
+    } else {
+        cur = build_lora_mm(model.output, cur);
+    }
+    cb(cur, "result_output", -1);
+    res->t_logits = cur;
+
+    if (chain_write) {
+        // the next chained step reads the greedy token and this step's h; written last, after every read
+        ggml_tensor * tok = ggml_argmax(ctx0, cur);                                                   // I32 [1]
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, tok, model.mtp_chain_tok));
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, ggml_reshape_1d(ctx0, flat_out, ggml_nelements(flat_out)), model.mtp_chain_h));
+    }"""
+    new = """    const bool chain_sub_ok = chain_write && model.mtp_chain_active &&
+        model.output_draft != nullptr && model.output_draft_ids != nullptr;
+    ggml_tensor * chain_sub = nullptr;
+    if (model.output_draft) {
+        // score the subset only, then scatter into full-width logits that are -inf elsewhere (the drafter takes the argmax)
+        ggml_tensor * sub = ggml_mul_mat(ctx0, model.output_draft, cur);                          // [n_sub, n_out]
+        const bool skip_chain_logits = getenv("LLAMA_MTP_CHAIN_SKIP_LOGITS") == nullptr || atoi(getenv("LLAMA_MTP_CHAIN_SKIP_LOGITS")) != 0;
+        if (chain_sub_ok && skip_chain_logits) {
+            chain_sub = ggml_argmax(ctx0, sub);                                                   // I32 [1] in [0, n_sub)
+            cur = nullptr;
+            res->t_logits = nullptr;
+        } else {
+            ggml_tensor * full = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, sub->ne[1], model.output->ne[1]), -INFINITY);
+            full = ggml_set_rows(ctx0, full, ggml_cont(ctx0, ggml_transpose(ctx0, sub)), model.output_draft_ids); // [n_out, n_vocab]
+            cur = ggml_cont(ctx0, ggml_transpose(ctx0, full));                                    // [n_vocab, n_out]
+            cb(cur, "result_output", -1);
+            res->t_logits = cur;
+        }
+    } else {
+        cur = build_lora_mm(model.output, cur);
+        cb(cur, "result_output", -1);
+        res->t_logits = cur;
+    }
+
+    if (chain_write) {
+        // the next chained step reads the greedy token and this step's h; written last, after every read
+        ggml_tensor * tok = nullptr;
+        if (chain_sub != nullptr) {
+            ggml_tensor * ids_2d = ggml_reshape_2d(ctx0, model.output_draft_ids, 1, model.output_draft_ids->ne[0]);
+            ggml_tensor * tok_1  = ggml_get_rows(ctx0, ids_2d, chain_sub);                        // I32 [1, 1]
+            tok = ggml_reshape_1d(ctx0, tok_1, 1);                                                // I32 [1]
+        } else {
+            tok = ggml_argmax(ctx0, cur);                                                         // I32 [1]
+        }
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, tok, model.mtp_chain_tok));
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, ggml_reshape_1d(ctx0, flat_out, ggml_nelements(flat_out)), model.mtp_chain_h));
+    }"""
+    src = replace_once(src, old, new, "qwen4exp.cpp LLAMA_MTP_CHAIN_SKIP_LOGITS")
     path.write_text(src, encoding="utf-8")
 
 
@@ -2025,6 +2246,8 @@ def main() -> int:
     patch_kv_cache_cpp(repo / "src" / "llama-kv-cache.cpp")
     patch_ggml_metal(repo)
     patch_moe_cache_cpp(repo / "src" / "llama-moe-cache.cpp")
+    patch_moe_cache_stats_api(repo)
+    patch_qwen4exp_cpp(repo / "src" / "models" / "qwen4exp.cpp")
     patch_apple_mtp_runtime(repo)
     print(f"Patched tandem.cpp (8a4d3518) for iOS MTLIO-Direct/MWL1/Tier2/COLD_TAIL/SV_CAP/Tail2Q8/WS-GEMM/AppleMTP cleanly at {repo}")
     return 0

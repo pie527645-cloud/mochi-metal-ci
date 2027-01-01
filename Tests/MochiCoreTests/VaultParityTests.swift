@@ -137,4 +137,160 @@ final class VaultParityTests: XCTestCase {
             }
         }
     }
+
+    func testDesktopVaultSchemaRoundTripParity() throws {
+        var payload = MochiVault.defaultPayload()
+
+        // 1. Conversations Desktop metadata round-trip.
+        let step = ChatWorkStep(
+            kind: "tool",
+            label: "Run check",
+            detail: "ok",
+            tool: "files",
+            verb: "read",
+            target: "main.py",
+            output: "print(1)",
+            passed: true,
+            banner: "OK",
+            reasons: ["syntax"]
+        )
+        let msg = ChatMessage(
+            id: "m_desk_1",
+            role: "assistant",
+            text: "Checked.",
+            workSteps: [step],
+            turnID: "t_42",
+            imageDataURL: "data:image/png;base64,AA==",
+            workDurationS: 1.5,
+            workSummary: "1 file read",
+            outputFiles: ["out.txt"]
+        )
+        let conv = ConversationThread(id: "conv_desk_1", title: "Parity", messages: [msg])
+        MemoryStore.upsertConversation(conv, into: &payload)
+        let loadedConvs = MemoryStore.listConversations(from: payload)
+        XCTAssertEqual(loadedConvs.count, 1)
+        let loadedMsg = try XCTUnwrap(loadedConvs[0].messages.first)
+        XCTAssertEqual(loadedMsg.turnID, "t_42")
+        XCTAssertEqual(loadedMsg.imageDataURL, "data:image/png;base64,AA==")
+        XCTAssertEqual(loadedMsg.workDurationS, 1.5)
+        XCTAssertEqual(loadedMsg.workSummary, "1 file read")
+        XCTAssertEqual(loadedMsg.outputFiles, ["out.txt"])
+        let loadedStep = try XCTUnwrap(loadedMsg.workSteps.first)
+        XCTAssertEqual(loadedStep.tool, "files")
+        XCTAssertEqual(loadedStep.verb, "read")
+        XCTAssertEqual(loadedStep.target, "main.py")
+        XCTAssertEqual(loadedStep.output, "print(1)")
+        XCTAssertEqual(loadedStep.passed, true)
+        XCTAssertEqual(loadedStep.banner, "OK")
+        XCTAssertEqual(loadedStep.reasons, ["syntax"])
+
+        // 2. Journals write canonical plain String while reading legacy dict format.
+        _ = MemoryStore.manageDiary(action: "write", date: "2026-12-20", entry: "Plain diary line.", into: &payload)
+        var rawJournals = try XCTUnwrap(payload["journals"] as? [String: Any])
+        XCTAssertEqual(rawJournals["2026-12-20"] as? String, "Plain diary line.")
+        rawJournals["2026-12-19"] = ["date": "2026-12-19", "text": "Legacy dict diary."]
+        payload["journals"] = rawJournals
+        XCTAssertTrue(MemoryStore.manageDiary(action: "read", date: "2026-12-19", into: &payload).contains("Legacy dict diary."))
+
+        // 3. Mixed life_notes [Any] across list, edit, append, search, and recentSummary.
+        payload["life_notes"] = [
+            "Plain string titanium bolt",
+            ["day": "2026-12-18", "text": "Canonical note nebula telescope", "ts": "2026-12-18T10:00:00"],
+            ["note": "Legacy note sourdough starter", "ts": "2026-12-17T10:00:00"],
+        ] as [Any]
+        MemoryStore.appendNote("Fresh note geothermal turbine", into: &payload)
+        let listed = MemoryStore.manageMemory(action: "list", kind: "notes", into: &payload)
+        XCTAssertTrue(listed.contains("titanium bolt"))
+        XCTAssertTrue(listed.contains("nebula telescope"))
+        XCTAssertTrue(listed.contains("sourdough starter"))
+        XCTAssertTrue(listed.contains("geothermal turbine"))
+        if let rawNotes = payload["life_notes"] as? [Any], let last = rawNotes.last as? [String: Any] {
+            XCTAssertNotNil(last["day"] as? String)
+            XCTAssertEqual(last["text"] as? String, "Fresh note geothermal turbine")
+            XCTAssertNotNil(last["ts"] as? String)
+        } else {
+            XCTFail("Expected appended note to be canonical dict")
+        }
+        let editMsg = MemoryStore.manageMemory(action: "edit", kind: "note", query: "sourdough starter", text: "Updated sourdough levain", into: &payload)
+        XCTAssertTrue(editMsg.contains("Updated note"))
+        let searchHits = MemoryStore.searchMemories(query: "geothermal turbine", in: payload)
+        XCTAssertFalse(searchHits.isEmpty)
+        let summaryHits = MemoryStore.recentSummary(from: payload, limit: 6)
+        XCTAssertTrue(summaryHits.contains(where: { $0.source == "note" }))
+
+        // 4. conatus_state_v1 Desktop round-trip (7 numeric meta fields + {emb,w}) & legacy fallback.
+        let desktopJSON: [String: Any] = [
+            "schema_version": 1,
+            "max_active": 8,
+            "seq": 3,
+            "rem_cycle_idx": 1,
+            "last_update_ts": "2026-12-20T00:00:00",
+            "last_attended_id": "d_1",
+            "desires": [[
+                "desire_id": "d_1",
+                "origin": "epistemic_gap",
+                "status": "active",
+                "anchor_emb": [1.0, 0.0],
+                "wanting": 0.7,
+                "liking": 0.3,
+                "zeigarnik_tension": 0.5,
+            ]],
+            "taste_likes": [["emb": [1.0, 0.0], "w": 0.8]],
+            "taste_aversions": [["emb": [0.0, 1.0], "w": 0.4]],
+            "v_taste": [0.6, 0.8],
+            "meta": [
+                "d_1": [
+                    "err_prev": 0.65,
+                    "err_fast": 0.55,
+                    "err_slow": 0.75,
+                    "lp_ema": 0.25,
+                    "boredom": 0.1,
+                    "refractory": 0.2,
+                    "streak": 4.0,
+                ]
+            ],
+        ]
+        payload[LivingMind.conatusVaultKey] = desktopJSON
+        let engine = ConativeDesireEngine.load(from: payload)
+        XCTAssertEqual(engine.state.lastAttendedID, "d_1")
+        XCTAssertEqual(engine.state.vTaste, [0.6, 0.8])
+        XCTAssertEqual(engine.state.desires.count, 1)
+        XCTAssertEqual(engine.state.desires[0].errPrev, 0.65, accuracy: 1e-6)
+        XCTAssertEqual(engine.state.desires[0].errFast, 0.55, accuracy: 1e-6)
+        XCTAssertEqual(engine.state.desires[0].errSlow, 0.75, accuracy: 1e-6)
+        XCTAssertEqual(engine.state.desires[0].lpEMA, 0.25, accuracy: 1e-6)
+        XCTAssertEqual(engine.state.desires[0].boredom, 0.1, accuracy: 1e-6)
+        XCTAssertEqual(engine.state.desires[0].refractory, 0.2, accuracy: 1e-6)
+        XCTAssertEqual(engine.state.desires[0].streak, 4)
+        let saved = ConativeDesireEngine.save(engine.state, into: &payload)
+        XCTAssertTrue(saved.saved)
+        let outObj = try XCTUnwrap(payload[LivingMind.conatusVaultKey] as? [String: Any])
+        XCTAssertEqual(outObj["last_attended_id"] as? String, "d_1")
+        XCTAssertEqual(outObj["schema_version"] as? Int, 1)
+        let likes = try XCTUnwrap(outObj["taste_likes"] as? [[String: Any]])
+        XCTAssertNotNil(likes.first?["emb"])
+        XCTAssertNotNil(likes.first?["w"])
+        let outMeta = try XCTUnwrap((outObj["meta"] as? [String: Any])?["d_1"] as? [String: Any])
+        XCTAssertEqual(outMeta["streak"] as? Double, 4.0)
+
+        let legacyObj: [String: Any] = [
+            "desires": [Any](),
+            "taste": [
+                "likes": [["embedding": [0.0, 1.0], "weight": 0.9]],
+                "aversions": [Any](),
+            ],
+        ]
+        let legacyData = try JSONSerialization.data(withJSONObject: legacyObj)
+        let legacyDecoded = try JSONDecoder().decode(ConativeDesireState.self, from: legacyData)
+        XCTAssertEqual(legacyDecoded.taste.likes.count, 1)
+        XCTAssertEqual(legacyDecoded.taste.likes[0].weight, 0.9, accuracy: 1e-6)
+
+        // 5. knowledge_nodes writes both ts and created_ts and stays searchable.
+        _ = MemoryStore.learnFact(subject: "Antikythera", relation: "models", object: "epicyclic gears", into: &payload)
+        let nodes = try XCTUnwrap(payload["knowledge_nodes"] as? [[String: Any]])
+        let lastNode = try XCTUnwrap(nodes.last)
+        XCTAssertNotNil(lastNode["ts"] as? String)
+        XCTAssertNotNil(lastNode["created_ts"] as? String)
+        XCTAssertFalse(MemoryStore.searchMemories(query: "Antikythera epicyclic", in: payload).isEmpty)
+    }
 }

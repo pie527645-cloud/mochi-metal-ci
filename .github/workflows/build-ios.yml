@@ -230,7 +230,7 @@ jobs:
           path: |
             vendor/macos/libllama_ds4_macos.a
             vendor/macos/llama_include
-          key: tandem-q4-8a4d3518-macos-arm64-${{ hashFiles('patches/apply_tandem_ios_patch.py') }}
+          key: tandem-q4-8a4d3518-macos-arm64-${{ hashFiles('patches/apply_tandem_ios_patch.py', 'metal_kernels/ws_q4_gemm.metal', 'Resources/ws_q4_gemm.metal') }}
 
       - name: Build tandem.cpp macOS Metal library (libllama_ds4_macos.a)
         if: steps.cache-llama-macos.outputs.cache-hit != 'true'
@@ -275,7 +275,7 @@ jobs:
           path: |
             vendor/macos/libllama_ds4_macos.a
             vendor/macos/llama_include
-          key: tandem-q4-8a4d3518-macos-arm64-${{ hashFiles('patches/apply_tandem_ios_patch.py') }}
+          key: tandem-q4-8a4d3518-macos-arm64-${{ hashFiles('patches/apply_tandem_ios_patch.py', 'metal_kernels/ws_q4_gemm.metal', 'Resources/ws_q4_gemm.metal') }}
 
       - name: Run Apple Silicon Metal E2E Runtime Proof
         run: |
@@ -395,6 +395,10 @@ jobs:
           assert "fail_closed_align=1" in s6, "FAIL: TEST 6 missing fail_closed_align=1"
           assert "mtlio_deadlock_guard=1" in s6, "FAIL: TEST 6 missing mtlio_deadlock_guard=1"
           assert "mtlio_reconfig_rc=0" in s6, "FAIL: TEST 6 missing mtlio_reconfig_rc=0"
+          assert "qwen4_bench_ok=1" in s6, "FAIL: TEST 6 missing qwen4_bench_ok=1"
+          assert "cross_layer_pf_exact=1" in s6, "FAIL: TEST 6 missing cross_layer_pf_exact=1"
+          assert "skip_logits_exact=1" in s6, "FAIL: TEST 6 missing skip_logits_exact=1"
+          assert "mtp_2shape_ok=1" in s6, "FAIL: TEST 6 missing mtp_2shape_ok=1"
           m_wsd = re.search(r"ws_dispatches=([0-9]+)", s6)
           assert m_wsd and int(m_wsd.group(1)) >= 2, f"FAIL: TEST 6 expected ws_dispatches >= 2 (got {m_wsd.group(1) if m_wsd else None})"
           m_iqe = re.search(r"ws_iq4_max_err=([0-9.]+)", s6)
@@ -406,6 +410,8 @@ jobs:
           assert m_tj, "FAIL: TEST 6 missing TEST6_TELEMETRY_JSON"
           tj = json.loads(m_tj.group(1))
           assert tj.get("ws_gemm_ready") == 1 and tj.get("ring_mib") == 4 and tj.get("n_ubatch") == 256 and tj.get("ws_dispatches", 0) >= 2, f"FAIL: TEST6_TELEMETRY_JSON mismatch: {tj}"
+          for rk in ("phys_footprint_mib", "thermal_state", "avail_jetsam_mib", "mtlio_direct_gib", "cache_hits", "cache_misses", "mmap_warm_hits", "hw_machine", "gpu_max_tg_threads"):
+              assert rk in tj, f"FAIL: TEST6_TELEMETRY_JSON missing {rk}"
           print(f"OK: per-section E2E proof verified (t1b_gib={max_mtlio_gib(s1b):.4f} t1c_warm={max(mw_hits)} t1c_gib={max_mtlio_gib(s1c):.4f} t2_gib={max_mtlio_gib(s2):.4f} t2_lookups={max(ub_totals)} t2_misses={max(ub_misses)} t3_t2_new={m_t2.group(1)} t4_chain={m_t4.group(1)} t4b_chain={m_t4b.group(1)} t5_sv={max(sv_vals)} t5_gib={max_mtlio_gib(s5):.4f} t6_ws_disp={m_wsd.group(1)} t6_iq_err={m_iqe.group(1)} t6_q4_err={m_q4e.group(1)})")
           PY
           echo "PASS: Apple Silicon Metal E2E Runtime Proof passed all fail-closed checks"

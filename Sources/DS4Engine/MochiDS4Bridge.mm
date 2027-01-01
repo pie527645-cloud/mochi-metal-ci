@@ -330,6 +330,7 @@ struct NativeMTPState {
     int32_t n_draft_max = 7;
     int32_t n_draft_cur = 5;
     bool two_shape = true;
+    bool strict_two_shape = false;
     double ema_acc = 0.0;
     double ema_ms_b1 = 0.0;
     double ema_ms_b4 = 0.0;
@@ -430,6 +431,10 @@ bool kv_cache_paths(std::string &out_bin, std::string &out_tmp, const char * suf
     return true;
 }
 
+static inline double finite_d(double v) {
+    return std::isfinite(v) ? v : 0.0;
+}
+
 std::once_flag g_llama_init_once;
 std::atomic<int32_t> g_q4_ws_sessions{0};
 std::atomic<int32_t> g_open_sessions{0};
@@ -469,6 +474,8 @@ struct MochiDS4Session {
     const char *eff_kv_type_name = "q8_0";
     size_t eff_moe_cache_bytes = 0;
     uint32_t mtlio_ring_mib = 0;
+    uint32_t qwen4_bench_split_mbps_x10 = 0;
+    uint32_t qwen4_bench_contig_mbps_x10 = 0;
     bool last_kv_exact_chain = false;
     bool last_syskv_hit = false;
     double last_load_seconds = 0.0;
@@ -657,6 +664,10 @@ static bool native_mtp_init(MochiDS4Session * s) {
     mtp.recent_head = 0;
     mtp.chain_enabled = llama_mtp_chain_enabled(mtp.ctx);
     mtp.chain_stochastic_enabled = env_flag_default_true("MOCHI_MTP_CHAIN_STOCHASTIC");
+    mtp.strict_two_shape = env_flag_enabled("MOCHI_MTP_2SHAPE");
+    if (mtp.strict_two_shape && mtp.two_shape) {
+        mtp.n_draft_cur = (mtp.n_draft_max >= 7) ? 7 : mtp.n_draft_max;
+    }
     mtp.chain_calls = 0;
     mtp.draft_calls = 0;
     mtp.draft_proposed = 0;
@@ -2189,6 +2200,17 @@ MochiDS4Session *ds4_open(
     if (!s->mtp.enabled && has_dflash2) {
         (void)dflash2_init(s, dspark_path);
     }
+    if (is_qwen4 && env_flag_enabled("MOCHI_MTLIO_RUN_BENCH")) {
+        const size_t sl = s->gguf_path.find_last_of('/');
+        if (sl != std::string::npos) {
+            const std::string mdir = s->gguf_path.substr(0, sl);
+            MochiMTLIOQwen4BenchResult br{};
+            if (mochi_mtlio_bench_qwen4_io(mdir.c_str(), 16U, 8U, &br) == 0 && br.ok) {
+                s->qwen4_bench_split_mbps_x10 = br.split_mbps_x10;
+                s->qwen4_bench_contig_mbps_x10 = br.contig_mbps_x10;
+            }
+        }
+    }
 
     s->last_load_seconds = std::max(0.0, now_sec() - t0);
     if (stats_out) {
@@ -2966,7 +2988,25 @@ int32_t ds4_chat_role(
                     const double b4 = session->mtp.ema_ms_b4;
                     const double b6 = session->mtp.ema_ms_b6;
                     const double b8 = session->mtp.ema_ms_b8;
-                    if (session->mtp.n_draft_cur == 0) {
+                    if (session->mtp.strict_two_shape) {
+                        const int32_t s_lo = std::min<int32_t>(3, cap);
+                        const int32_t s_hi = std::min<int32_t>(7, cap);
+                        if (s_hi > s_lo) {
+                            if (session->mtp.n_draft_cur <= s_lo) {
+                                if (b8 <= 0.0 || reprobe || (b4 > 0.0 && b8 <= b4 * 1.05)) {
+                                    if (reprobe) session->mtp.ema_ms_b8 = 0.0;
+                                    session->mtp.n_draft_cur = s_hi;
+                                }
+                            } else {
+                                if (b4 <= 0.0 || reprobe || (b8 > 0.0 && b4 * 1.05 < b8)) {
+                                    if (reprobe) session->mtp.ema_ms_b4 = 0.0;
+                                    session->mtp.n_draft_cur = s_lo;
+                                }
+                            }
+                        } else {
+                            session->mtp.n_draft_cur = s_hi;
+                        }
+                    } else if (session->mtp.n_draft_cur == 0) {
                         if (cap >= 3 && (b4 <= 0.0 || reprobe || (b1 > 0.0 && b4 < b1 * 0.98))) {
                             if (reprobe) session->mtp.ema_ms_b4 = 0.0;
                             session->mtp.n_draft_cur = std::min<int32_t>(3, cap);
@@ -3114,9 +3154,25 @@ int32_t ds4_chat_role(
 int32_t ds4_get_telemetry_json(MochiDS4Session *session, char *buf, size_t buf_cap) {
     if (!session || !buf || buf_cap == 0) return -1;
     std::string gpu_name_esc = "unknown";
+    std::string hw_machine_esc = "unknown";
     int gpu_apple7 = 0;
     int gpu_apple9 = 0;
+    uint32_t gpu_max_tg_threads = 0;
     double gpu_rec_max_ws_mib = 0.0;
+#if defined(__APPLE__)
+    {
+        char mach_buf[64]{};
+        size_t mach_len = sizeof(mach_buf) - 1;
+        if (sysctlbyname("hw.machine", mach_buf, &mach_len, nullptr, 0) == 0 && mach_buf[0] != '\0') {
+            hw_machine_esc.clear();
+            for (const char *p = mach_buf; *p != '\0'; ++p) {
+                const unsigned char c = static_cast<unsigned char>(*p);
+                if (c == '"' || c == '\\' || c < 0x20U) hw_machine_esc.push_back(' ');
+                else hw_machine_esc.push_back(static_cast<char>(c));
+            }
+        }
+    }
+#endif
 #if defined(__APPLE__) && defined(__OBJC__)
     @autoreleasepool {
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
@@ -3135,21 +3191,36 @@ int32_t ds4_get_telemetry_json(MochiDS4Session *session, char *buf, size_t buf_c
             }
             if ([dev supportsFamily:MTLGPUFamilyApple7]) gpu_apple7 = 1;
             if ([dev supportsFamily:MTLGPUFamilyApple9]) gpu_apple9 = 1;
+            gpu_max_tg_threads = static_cast<uint32_t>([dev maxThreadsPerThreadgroup].width);
             gpu_rec_max_ws_mib = static_cast<double>([dev recommendedMaxWorkingSetSize]) / (1024.0 * 1024.0);
         }
     }
 #endif
+    uint32_t avail_jetsam_mib = 0;
+    uint32_t phys_footprint_mib = 0;
+    uint8_t thermal_state = 0;
+    mochi_mtlio_snapshot_telemetry(&avail_jetsam_mib, &phys_footprint_mib, &thermal_state);
+    llama_moe_apple_stats moe_st{};
+    if (session->ctx) {
+        (void)llama_moe_get_apple_stats(session->ctx, &moe_st);
+    }
     double os_avail_mib = 0.0;
 #if defined(__APPLE__) && TARGET_OS_IPHONE
     os_avail_mib = static_cast<double>(os_proc_available_memory()) / (1024.0 * 1024.0);
 #endif
     const double moe_cache_mib = static_cast<double>(session->eff_moe_cache_bytes) / (1024.0 * 1024.0);
+    const double mtlio_direct_gib = static_cast<double>(moe_st.n_apple_direct_bytes) / 1073741824.0;
     const int n = std::snprintf(
         buf, buf_cap,
-        "{\"arch\":\"%s\",\"gpu_name\":\"%s\",\"gpu_apple7\":%d,\"gpu_apple9\":%d,"
-        "\"gpu_rec_max_ws_mib\":%.2f,\"os_proc_avail_mib\":%.2f,"
+        "{\"arch\":\"%s\",\"hw_machine\":\"%s\",\"gpu_name\":\"%s\",\"gpu_apple7\":%d,\"gpu_apple9\":%d,"
+        "\"gpu_max_tg_threads\":%u,\"gpu_rec_max_ws_mib\":%.2f,\"os_proc_avail_mib\":%.2f,"
+        "\"avail_jetsam_mib\":%u,\"phys_footprint_mib\":%u,\"thermal_state\":%u,"
         "\"n_ctx\":%d,\"n_batch\":%d,\"n_ubatch\":%d,\"kv_type\":\"%s\","
         "\"ring_mib\":%u,\"moe_cache_mib\":%.2f,"
+        "\"cache_hits\":%" PRIu64 ",\"cache_misses\":%" PRIu64 ",\"mtlio_direct_gib\":%.4f,"
+        "\"mmap_warm_mib\":%u,\"mmap_warm_hits\":%" PRIu64 ",\"t2_hits\":%" PRIu64 ","
+        "\"sv_batches\":%" PRIu64 ",\"sv_dropped\":%" PRIu64 ",\"ct_dropped\":%" PRIu64 ","
+        "\"qwen4_bench_split_mbps_x10\":%u,\"qwen4_bench_contig_mbps_x10\":%u,"
         "\"ws_gemm_enabled\":%d,\"ws_gemm_ready\":%d,\"ws_dispatches\":%" PRIu64 ","
         "\"mtp_enabled\":%d,\"mtp_chain_enabled\":%d,\"mtp_chain_stochastic\":%d,"
         "\"mtp_chain_calls\":%" PRIu64 ",\"mtp_draft_calls\":%" PRIu64 ","
@@ -3160,17 +3231,33 @@ int32_t ds4_get_telemetry_json(MochiDS4Session *session, char *buf, size_t buf_c
         "\"last_prompt_tokens\":%d,\"last_generated_tokens\":%d,"
         "\"last_prefill_tps\":%.2f,\"last_decode_tps\":%.2f}",
         session->arch_name ? session->arch_name : "unknown",
+        hw_machine_esc.c_str(),
         gpu_name_esc.c_str(),
         gpu_apple7,
         gpu_apple9,
-        gpu_rec_max_ws_mib,
-        os_avail_mib,
+        gpu_max_tg_threads,
+        finite_d(gpu_rec_max_ws_mib),
+        finite_d(os_avail_mib),
+        avail_jetsam_mib,
+        phys_footprint_mib,
+        static_cast<unsigned>(thermal_state),
         session->n_ctx,
         session->n_batch,
         session->n_ubatch,
         session->eff_kv_type_name ? session->eff_kv_type_name : "q8_0",
         session->mtlio_ring_mib,
-        moe_cache_mib,
+        finite_d(moe_cache_mib),
+        moe_st.n_hits,
+        moe_st.n_misses,
+        finite_d(mtlio_direct_gib),
+        moe_st.apple_mmap_warm_mib,
+        moe_st.n_apple_mmap_warm_hits,
+        moe_st.n_apple_t2_hits,
+        moe_st.n_sv_batches,
+        moe_st.n_sv_dropped,
+        moe_st.n_ct_dropped,
+        session->qwen4_bench_split_mbps_x10,
+        session->qwen4_bench_contig_mbps_x10,
         session->ws_gemm_enabled ? 1 : 0,
         mochi_q4_ws_is_ready(),
         mochi_q4_ws_dispatch_count(),
@@ -3185,13 +3272,13 @@ int32_t ds4_get_telemetry_json(MochiDS4Session *session, char *buf, size_t buf_c
         session->last_kv_exact_chain ? 1 : 0,
         session->last_syskv_hit ? 1 : 0,
         session->kv_tokens.size(),
-        session->last_load_seconds,
-        session->last_prefill_seconds,
-        session->last_decode_seconds,
+        finite_d(session->last_load_seconds),
+        finite_d(session->last_prefill_seconds),
+        finite_d(session->last_decode_seconds),
         session->last_prompt_tokens,
         session->last_generated_tokens,
-        session->last_prefill_tps,
-        session->last_decode_tps
+        finite_d(session->last_prefill_tps),
+        finite_d(session->last_decode_tps)
     );
     if (n < 0 || static_cast<size_t>(n) >= buf_cap) return -2;
     return n;

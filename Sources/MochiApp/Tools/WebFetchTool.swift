@@ -1,10 +1,11 @@
 import Darwin
 import Foundation
+import MochiCore
 import Network
 import os
 
 /// Optional user-toggled web lookup and webpage reader with NWPathMonitor offline detection,
-/// proper URLQueryItem encoding, and streaming 256 KB memory-safe downloads.
+/// proper URLQueryItem encoding, and streaming 1 MB memory-safe downloads.
 public enum WebFetchTool {
     private static let maxDownloadBytes = 1024 * 1024
 
@@ -110,7 +111,8 @@ public enum WebFetchTool {
         guard !lines.isEmpty else {
             return "Web search returned no hits for '\(trimmed)'. Fall back to search_knowledge (offline ZIM library) or recall_memories."
         }
-        return "<<<UNTRUSTED_DATA_WEB_SEARCH>>>\n\(lines.joined(separator: "\n"))\n<<<END_UNTRUSTED_DATA_WEB_SEARCH>>>"
+        let safeJoined = Sanitizer.sanitizeUntrustedExternal(lines.joined(separator: "\n"))
+        return "<<<UNTRUSTED_DATA_WEB_SEARCH>>>\n\(safeJoined)\n<<<END_UNTRUSTED_DATA_WEB_SEARCH>>>"
     }
 
     private final class SSRFRedirectGuardDelegate: NSObject, URLSessionTaskDelegate {
@@ -198,7 +200,9 @@ public enum WebFetchTool {
         if clipped.isEmpty {
             return "Webpage returned no readable text."
         }
-        return "<<<UNTRUSTED_DATA_WEBPAGE url=\"\(trimmed)\">>>\n\(clipped)\n<<<END_UNTRUSTED_DATA_WEBPAGE>>>"
+        let safeURL = Sanitizer.sanitizeAttributeValue(trimmed)
+        let safeClipped = Sanitizer.sanitizeUntrustedExternal(clipped)
+        return "<<<UNTRUSTED_DATA_WEBPAGE url=\"\(safeURL)\">>>\n\(safeClipped)\n<<<END_UNTRUSTED_DATA_WEBPAGE>>>"
     }
 
     private static func buildURL(base: String, items: [URLQueryItem]) -> URL? {
@@ -211,7 +215,7 @@ public enum WebFetchTool {
     private static func fetchBytesCapped(url: URL, timeout: TimeInterval) async -> (Data, String?)? {
         var req = URLRequest(url: url)
         req.timeoutInterval = timeout
-        req.setValue("Mochi-iOS/1.0", forHTTPHeaderField: "User-Agent")
+        req.setValue("Mochi-iOS/1.0 (https://github.com/pie527645-cloud/mochi-metal-ci; local-personal-client)", forHTTPHeaderField: "User-Agent")
         do {
             let ssrfDelegate = SSRFRedirectGuardDelegate()
             let session = URLSession(configuration: .ephemeral, delegate: ssrfDelegate, delegateQueue: nil)

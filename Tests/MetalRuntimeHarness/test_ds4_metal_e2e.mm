@@ -69,6 +69,10 @@ static void reset_e2e_env() {
     unsetenv("LLAMA_MOE_SPEC_VERIFY_EDGE_COLD_CAP");
     unsetenv("LLAMA_MOE_COLD_TAIL_MAX_DROP");
     unsetenv("LLAMA_MOE_EXACT_EDGE");
+    unsetenv("LLAMA_MOE_CROSS_LAYER_PF");
+    unsetenv("LLAMA_MTP_CHAIN_SKIP_LOGITS");
+    unsetenv("MOCHI_MTP_2SHAPE");
+    unsetenv("MOCHI_MTLIO_RUN_BENCH");
 }
 
 static bool json_get_i64(const std::string & json, const char * key, long long & out) {
@@ -604,6 +608,7 @@ int main(int argc, char ** argv) {
     setenv("MOCHI_NO_SYSKV", "1", 1);
     setenv("MOCHI_NO_SUFFIX", "1", 1);
     std::fprintf(stderr, "\n=== TEST 6: WS-GEMM direct GPU parity + defaults + telemetry JSON ===\n");
+    mochi_mtlio_drain_prefetch();
     MochiDS4Stats st6{};
     MochiDS4Session * s6 = ds4_open(gguf_path, 512, 8, &st6);
     require_or_fail(s6 != nullptr, "test6 ds4_open failed");
@@ -620,11 +625,21 @@ int main(int argc, char ** argv) {
     require_or_fail(json_get_i64(tel6, "ring_mib", t6_ring) && t6_ring == 4, "test6 ring_mib != 4");
     require_or_fail(json_get_i64(tel6, "n_ubatch", t6_ub) && t6_ub == 256, "test6 n_ubatch != 256");
     require_or_fail(json_get_i64(tel6, "ws_dispatches", t6_disp) && t6_disp >= 2, "test6 ws_dispatches < 2");
+    for (const char * k : {"phys_footprint_mib", "thermal_state", "avail_jetsam_mib", "mtlio_direct_gib",
+                           "cache_hits", "cache_misses", "mmap_warm_hits", "hw_machine", "gpu_max_tg_threads"}) {
+        require_or_fail(tel6.find(std::string("\"") + k + "\":") != std::string::npos, "test6 telemetry missing key");
+    }
     std::fprintf(stderr, "test6 ws_ready=%lld ring_mib=%lld ubatch=%lld exact=%d\n",
                  t6_ws_ready, t6_ring, t6_ub, (out_ws == out_base) ? 1 : 0);
     std::fprintf(stderr, "TEST6_TELEMETRY_JSON=%s\n", tel6.c_str());
 
     const std::string gguf_s(gguf_path);
+    const size_t sl_fix = gguf_s.find_last_of('/');
+    const std::string fix_dir = (sl_fix == std::string::npos) ? "." : gguf_s.substr(0, sl_fix);
+    MochiMTLIOQwen4BenchResult qr{};
+    const int32_t qrc = mochi_mtlio_bench_qwen4_io(fix_dir.c_str(), 8U, 4U, &qr);
+    require_or_fail(qrc == 0 && qr.ok == 1 && qr.experts_done == 8U, "test6 mochi_mtlio_bench_qwen4_io failed");
+    std::fprintf(stderr, "test6 qwen4_bench_ok=1 split_mbps_x10=%u contig_mbps_x10=%u\n", qr.split_mbps_x10, qr.contig_mbps_x10);
     require_or_fail(file_size(gguf_s) >= 1048576LL, "test6 fixture < 1 MiB for MTLIO test");
     const uint64_t pf_offs[2] = {0ULL, 131072ULL};
     const size_t pf_lens[2] = {4096U, 4096U};
@@ -671,6 +686,43 @@ int main(int argc, char ** argv) {
     const int32_t rc_reconf = mochi_mtlio_configure_ring_ex(4U, 2U, 1024U * 1024U);
     require_or_fail(rc_reconf == 0, "test6 expected configure_ring_ex == 0 after ds4_close drain");
     std::fprintf(stderr, "test6 mtlio_deadlock_guard=1 mtlio_reconfig_rc=%d\n", rc_reconf);
+
+    // Cross-layer prefetch parity (LLAMA_MOE_CROSS_LAYER_PF=1).
+    reset_e2e_env();
+    setenv("MOCHI_Q4_NO_MTP", "0", 1);
+    setenv("LLAMA_MOE_MTLIO_DIRECT", "1", 1);
+    setenv("LLAMA_MOE_CROSS_LAYER_PF", "1", 1);
+    setenv("LLAMA_MOE_ARENA_MIB", "0", 1);
+    setenv("MOCHI_NO_SYSKV", "1", 1);
+    setenv("MOCHI_NO_SUFFIX", "1", 1);
+    MochiDS4Stats st_pf{};
+    MochiDS4Session * s_pf = ds4_open(gguf_path, 512, 8, &st_pf);
+    require_or_fail(s_pf != nullptr, "test6 cross_layer_pf ds4_open failed");
+    require_or_fail(ds4_set_thinking(s_pf, 0) == 0 && ds4_set_sampling(s_pf, 0.95f, 0.0f) == 0, "test6 cross_layer_pf cfg failed");
+    std::string out_pf;
+    require_or_fail(ds4_chat_role(s_pf, "user", 4, prompt, std::strlen(prompt), 12, 0.0f, collect_piece, &out_pf, &st_pf) == 0 &&
+                    st_pf.generated == st1.generated && out_pf == out_base, "test6 cross_layer_pf diverged");
+    ds4_close(s_pf);
+    std::fprintf(stderr, "test6 cross_layer_pf_exact=1\n");
+
+    // SKIP_LOGITS=0 vs default 1 greedy parity + MOCHI_MTP_2SHAPE=1 smoke.
+    reset_e2e_env();
+    setenv("MOCHI_Q4_NO_MTP", "0", 1);
+    setenv("LLAMA_MTP_CHAIN_SKIP_LOGITS", "0", 1);
+    setenv("MOCHI_MTP_2SHAPE", "1", 1);
+    setenv("LLAMA_MOE_MTLIO_DIRECT", "1", 1);
+    setenv("LLAMA_MOE_ARENA_MIB", "0", 1);
+    setenv("MOCHI_NO_SYSKV", "1", 1);
+    setenv("MOCHI_NO_SUFFIX", "1", 1);
+    MochiDS4Stats st_sl{};
+    MochiDS4Session * s_sl = ds4_open(gguf_path, 512, 8, &st_sl);
+    require_or_fail(s_sl != nullptr, "test6 skip_logits=0 ds4_open failed");
+    require_or_fail(ds4_set_thinking(s_sl, 0) == 0 && ds4_set_sampling(s_sl, 0.95f, 0.0f) == 0, "test6 skip_logits=0 cfg failed");
+    std::string out_sl;
+    require_or_fail(ds4_chat_role(s_sl, "user", 4, prompt, std::strlen(prompt), 12, 0.0f, collect_piece, &out_sl, &st_sl) == 0 &&
+                    st_sl.generated == st1.generated && out_sl == out_base, "test6 skip_logits=0/2shape diverged");
+    ds4_close(s_sl);
+    std::fprintf(stderr, "test6 skip_logits_exact=1 mtp_2shape_ok=1\n");
 
     mochi_mtlio_shutdown();
     std::fprintf(stderr, "\nMETAL_E2E_ALL_PASS=1\n");

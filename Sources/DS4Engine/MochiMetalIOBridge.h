@@ -18,6 +18,19 @@ typedef struct MochiMTLIOBenchResult {
     uint8_t  reserved[2];
 } MochiMTLIOBenchResult;
 
+typedef struct MochiMTLIOQwen4BenchResult {
+    uint32_t experts_done;
+    uint32_t split_elapsed_us;
+    uint32_t split_mbps_x10;
+    uint32_t contig_elapsed_us;
+    uint32_t contig_mbps_x10;
+    uint32_t avail_jetsam_mib;
+    uint32_t phys_footprint_mib;
+    uint8_t  thermal_state;
+    uint8_t  ok;
+    uint8_t  reserved[2];
+} MochiMTLIOQwen4BenchResult;
+
 // Marker: MOCHI_MTLIO_STAGED_FIX_WAVE23
 #define MOCHI_MTLIO_STAGED_FIX_WAVE23 1
 
@@ -88,6 +101,14 @@ int32_t mochi_mtlio_bench_random_237m(
     uint32_t n_reads,
     uint32_t queue_depth,
     MochiMTLIOBenchResult * out
+);
+
+// Qwen4-sized random NVMe micro-bench comparing 3 x {557056,557056,589824} B vs 1 x 1,703,936 B loads.
+int32_t mochi_mtlio_bench_qwen4_io(
+    const char * model_dir,
+    uint32_t n_experts,
+    uint32_t queue_depth,
+    MochiMTLIOQwen4BenchResult * out
 );
 
 // Query live iOS Jetsam headroom, footprint, and ProcessInfo thermal state.

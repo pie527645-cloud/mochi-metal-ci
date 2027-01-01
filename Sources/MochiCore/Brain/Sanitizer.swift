@@ -520,6 +520,26 @@ public enum Sanitizer {
         return masked
     }
 
+    public static func sanitizeUntrustedExternal(_ input: String) -> String {
+        var out = input
+        for pattern in ["<<<\\s*END_UNTRUSTED_DATA_", "<<<\\s*UNTRUSTED_DATA_"] {
+            if let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) {
+                let range = NSRange(out.startIndex..<out.endIndex, in: out)
+                out = re.stringByReplacingMatches(in: out, options: [], range: range, withTemplate: "[[FILTERED_MARKER_")
+            }
+        }
+        return out.replacingOccurrences(of: ">>>", with: "]]]")
+    }
+
+    public static func sanitizeAttributeValue(_ input: String) -> String {
+        input
+            .replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+            .replacingOccurrences(of: "\"", with: "")
+            .replacingOccurrences(of: "<<<", with: "[[")
+            .replacingOccurrences(of: ">>>", with: "]]")
+    }
+
     private static func regexReplace(_ input: String, pattern: String, with template: String) -> String {
         guard let re = try? NSRegularExpression(pattern: pattern, options: []) else {
             return input
