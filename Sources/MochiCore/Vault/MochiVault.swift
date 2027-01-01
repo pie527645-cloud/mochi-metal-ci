@@ -245,6 +245,10 @@ public final class MochiVault {
             throw VaultError.invalidKeyFile("Unreadable JSON")
         }
 
+        guard meta.version == 1 else {
+            throw VaultError.invalidKeyFile("Unsupported vault key version: \(meta.version)")
+        }
+
         guard meta.mode == "passphrase" else {
             throw VaultError.invalidKeyFile(
                 meta.mode == "dpapi"
@@ -270,6 +274,13 @@ public final class MochiVault {
         let n = meta.scrypt_n ?? Self.defaultScryptN
         let r = meta.scrypt_r ?? Self.defaultScryptR
         let p = meta.scrypt_p ?? Self.defaultScryptP
+        let scryptMemBytes = Int64(n) * 128 * Int64(r)
+        guard n >= 1024, Scrypt.allowedN.contains(n),
+              r >= 1, r <= 16,
+              p >= 1, p <= 16,
+              scryptMemBytes > 0, scryptMemBytes <= Scrypt.maxMemoryBytes else {
+            throw VaultError.invalidKeyFile("Unsupported scrypt parameters in vault key file.")
+        }
         let kek = try Scrypt.deriveKey(password: Data(passphrase.utf8), salt: salt, n: n, r: r, p: p, dkLen: 32)
         let symmetricKEK = SymmetricKey(data: kek)
         let nonce = try AES.GCM.Nonce(data: nonceData)

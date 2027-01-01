@@ -18,6 +18,7 @@ public enum ScryptError: Error, LocalizedError {
 /// RFC 7914 scrypt implementation compatible with PyCryptodome `Crypto.Protocol.KDF.scrypt`.
 public enum Scrypt {
     public static let allowedN: Set<Int> = [16, 1024, 16384, 32768, 65536, 131072, 262144]
+    public static let maxMemoryBytes: Int64 = 128 * 1024 * 1024
 
     public static func deriveKey(
         password: Data,
@@ -31,6 +32,10 @@ public enum Scrypt {
               r >= 1, r <= 16,
               p >= 1, p <= 16,
               dkLen >= 1, dkLen <= 4096 else {
+            throw ScryptError.invalidParameters
+        }
+        let memBytes = Int64(n) * 128 * Int64(r)
+        guard memBytes > 0, memBytes <= maxMemoryBytes else {
             throw ScryptError.invalidParameters
         }
 

@@ -11,6 +11,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -34,6 +35,9 @@ struct EP2ServerState {
     std::thread worker;
     uint8_t peerHotBitset[kCacheBitsetBytes]{};
     uint32_t lastMtlioMbpsX10 = 0;
+    uint8_t seenNonces[64][32]{};
+    size_t seenNonceHead = 0;
+    size_t seenNonceCount = 0;
 };
 
 EP2ServerState & g_ep2() {
@@ -145,11 +149,18 @@ void handle_client(int fd) {
             }
 
             std::vector<uint8_t> keyCopy;
+            bool nonceReplay = false;
             {
                 std::lock_guard<std::mutex> lk(g_ep2().mu);
                 keyCopy = g_ep2().secret;
+                for (size_t ni = 0; ni < g_ep2().seenNonceCount; ++ni) {
+                    if (ct_equal_32(g_ep2().seenNonces[ni], req.nonce)) {
+                        nonceReplay = true;
+                        break;
+                    }
+                }
             }
-            if (keyCopy.size() < 32) {
+            if (keyCopy.size() < 32 || nonceReplay) {
                 send_frame(fd, EP2_OP_ERROR, hdr.seq, nullptr, 0);
                 break;
             }
@@ -167,6 +178,14 @@ void handle_client(int fd) {
                 break;
             }
 
+            {
+                std::lock_guard<std::mutex> lk(g_ep2().mu);
+                std::memcpy(g_ep2().seenNonces[g_ep2().seenNonceHead], req.nonce, 32);
+                g_ep2().seenNonceHead = (g_ep2().seenNonceHead + 1) % 64;
+                if (g_ep2().seenNonceCount < 64) {
+                    ++g_ep2().seenNonceCount;
+                }
+            }
             authed = true;
             g_ep2().connected.store(true);
 
@@ -306,9 +325,10 @@ void server_loop() {
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(s.port);
-    // Bind INADDR_ANY so both usbmux (127.0.0.1) and USB-C NCM (172.20.10.x) / private Wi-Fi LAN can connect;
-    // is_private_or_loopback_ipv4() strictly enforces local/private RFC1918 peer IPs fail-closed at accept().
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    // Default to loopback (usbmux); allow private LAN / USB-C NCM only when MOCHI_EP2_ALLOW_LAN=1 is set explicitly.
+    const char * allowLanEnv = std::getenv("MOCHI_EP2_ALLOW_LAN");
+    const bool allowLan = (allowLanEnv && allowLanEnv[0] == '1' && allowLanEnv[1] == '\0');
+    addr.sin_addr.s_addr = htonl(allowLan ? INADDR_ANY : INADDR_LOOPBACK);
     if (bind(lfd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0 || listen(lfd, 2) != 0) {
         close(lfd);
         s.running.store(false);

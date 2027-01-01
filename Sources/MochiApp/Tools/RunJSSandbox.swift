@@ -3,7 +3,7 @@ import WebKit
 
 /// Isolated out-of-process JavaScript runner backed by an ephemeral hidden WKWebView.
 /// Uses a one-shot continuation + DispatchWorkItem timer so infinite loops or huge allocations in WebContent
-/// are terminated and the caller resumes cleanly after 3 seconds without blocking MainActor.
+/// are terminated and the caller resumes cleanly after 15 seconds without blocking MainActor.
 @MainActor
 public enum RunJSSandbox {
     public static let timeoutSeconds: TimeInterval = 15.0
@@ -33,34 +33,45 @@ public enum RunJSSandbox {
                 cfg.websiteDataStore = .nonPersistent()
                 cfg.defaultWebpagePreferences.allowsContentJavaScript = true
                 let blockRules = #"[{"trigger":{"url-filter":"^(https?|wss?|ftp|file):"},"action":{"type":"block"}}]"#
-                WKContentRuleListStore.default()?.compileContentRuleList(
+                guard let ruleStore = WKContentRuleListStore.default() else {
+                    self.complete(with: "Error: Failed to initialize sandbox content blocker.")
+                    return
+                }
+                ruleStore.compileContentRuleList(
                     forIdentifier: "mochi-runjs-block-net",
                     encodedContentRuleList: blockRules
-                ) { list, _ in
-                    if let list { cfg.userContentController.add(list) }
+                ) { [weak self] list, _ in
+                    DispatchQueue.main.async {
+                        guard let self, !self.finished else { return }
+                        guard let list else {
+                            self.complete(with: "Error: Failed to compile sandbox content blocker rules.")
+                            return
+                        }
+                        cfg.userContentController.add(list)
+
+                        let wv = WKWebView(frame: .zero, configuration: cfg)
+                        wv.navigationDelegate = self
+                        self.webView = wv
+
+                        let timeoutWork = DispatchWorkItem { [weak self] in
+                            self?.complete(with: "Error: JavaScript execution timed out after \(Int(RunJSSandbox.timeoutSeconds))s and was terminated.")
+                        }
+                        self.timer = timeoutWork
+                        DispatchQueue.main.asyncAfter(deadline: .now() + RunJSSandbox.timeoutSeconds, execute: timeoutWork)
+
+                        let sandboxHTML = """
+                        <!DOCTYPE html>
+                        <html>
+                        <head>
+                        <meta charset="utf-8">
+                        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval';">
+                        </head>
+                        <body></body>
+                        </html>
+                        """
+                        wv.loadHTMLString(sandboxHTML, baseURL: nil)
+                    }
                 }
-
-                let wv = WKWebView(frame: .zero, configuration: cfg)
-                wv.navigationDelegate = self
-                self.webView = wv
-
-                let timeoutWork = DispatchWorkItem { [weak self] in
-                    self?.complete(with: "Error: JavaScript execution timed out after \(Int(RunJSSandbox.timeoutSeconds))s and was terminated.")
-                }
-                self.timer = timeoutWork
-                DispatchQueue.main.asyncAfter(deadline: .now() + RunJSSandbox.timeoutSeconds, execute: timeoutWork)
-
-                let sandboxHTML = """
-                <!DOCTYPE html>
-                <html>
-                <head>
-                <meta charset="utf-8">
-                <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval';">
-                </head>
-                <body></body>
-                </html>
-                """
-                wv.loadHTMLString(sandboxHTML, baseURL: nil)
             }
         }
 

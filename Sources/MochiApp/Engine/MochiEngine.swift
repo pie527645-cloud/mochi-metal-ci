@@ -842,23 +842,19 @@ public final class MochiEngine: @unchecked Sendable {
         return totalRAM >= 10_000_000_000 ? 3584 : 1536
     }
 
-    /// Adaptive speculative draft step budget g mapped fail-closed from ProcessInfo.ThermalState (S12 parity).
+    /// Adaptive speculative draft step budget g mapped fail-closed strictly for critical hardware distress.
     public static func adaptiveDraftG(for state: ProcessInfo.ThermalState) -> Int {
         switch state {
-        case .nominal: return 3
-        case .fair: return 2
-        case .serious: return 1
+        case .nominal, .fair, .serious: return 3
         case .critical: return 0
         @unknown default: return 0
         }
     }
 
-    /// Thermal cache eviction fraction matching S12 MochiSolo763BMetalStreamer.
+    /// Thermal cache eviction fraction; zero soft throttling below critical hardware distress.
     public static func thermalEvictPct(for state: ProcessInfo.ThermalState) -> Int {
         switch state {
-        case .nominal: return 0
-        case .fair: return 25
-        case .serious: return 50
+        case .nominal, .fair, .serious: return 0
         case .critical: return 100
         @unknown default: return 100
         }
@@ -1102,7 +1098,7 @@ public final class MochiEngine: @unchecked Sendable {
 
     public func load(
         modelDir: URL,
-        cacheMB: Int = 1536,
+        cacheMB: Int = 0,
         systemPrompt: String? = nil,
         reasoningEffort: Int = 1
     ) async throws -> EngineTelemetry {

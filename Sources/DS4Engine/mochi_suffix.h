@@ -59,6 +59,7 @@ static int32_t sfx_lookup_ext(const struct mochi_suffix_ctx * sx, const int32_t 
                               int32_t max_out, int32_t * out) {
     if (!sx || !out || sx->total < 8U || max_out <= 0) return 0;
     if (ext_n < 0) ext_n = 0;
+    if (!ext && ext_n > 0) return 0;
     int32_t tail[MOCHI_SFX_MAX_MATCH];
     int32_t tlen = 0;
     int32_t nh = MOCHI_SFX_MAX_MATCH - ext_n;

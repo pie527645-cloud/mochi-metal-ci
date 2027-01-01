@@ -466,15 +466,32 @@ struct MochiDS4Session {
     std::string system_prompt;
     std::vector<TurnMsg> history;
     std::vector<llama_token> kv_tokens;
+    bool kv_exact_chain = false;
+    bool kv_pending_ended_eog = false;
+    bool kv_pending_ended_im_end = false;
+    llama_token kv_pending_last_tok = -1;
+    size_t kv_hist_count = 0;
+    std::string kv_system_prompt;
+    int32_t kv_thinking_effort = 1;
     std::vector<llama_logit_bias> logit_bias;
     DFlash2State dflash2;
     NativeMTPState mtp;
     mochi_suffix_ctx suffix_ctx{};
 };
 
+static void reset_exact_chain(MochiDS4Session * s) {
+    if (!s) return;
+    s->kv_exact_chain = false;
+    s->kv_pending_ended_eog = false;
+    s->kv_pending_ended_im_end = false;
+    s->kv_pending_last_tok = -1;
+    s->kv_hist_count = 0;
+}
+
 static void native_mtp_record_h(NativeMTPState & mtp, int32_t pos, const float * h) {
     if (!h || mtp.n_embd_out <= 0 ||
-        mtp.recent_pos.size() != static_cast<size_t>(NativeMTPState::kMtpRecentHCap)) {
+        mtp.recent_pos.size() != static_cast<size_t>(NativeMTPState::kMtpRecentHCap) ||
+        mtp.recent_h.size() != static_cast<size_t>(NativeMTPState::kMtpRecentHCap) * static_cast<size_t>(mtp.n_embd_out)) {
         return;
     }
     const size_t d = static_cast<size_t>(mtp.n_embd_out);
@@ -485,7 +502,8 @@ static void native_mtp_record_h(NativeMTPState & mtp, int32_t pos, const float *
 
 static bool native_mtp_lookup_h(const NativeMTPState & mtp, int32_t want_pos, float * dst) {
     if (!dst || mtp.n_embd_out <= 0 ||
-        mtp.recent_pos.size() != static_cast<size_t>(NativeMTPState::kMtpRecentHCap)) {
+        mtp.recent_pos.size() != static_cast<size_t>(NativeMTPState::kMtpRecentHCap) ||
+        mtp.recent_h.size() != static_cast<size_t>(NativeMTPState::kMtpRecentHCap) * static_cast<size_t>(mtp.n_embd_out)) {
         return false;
     }
     const size_t d = static_cast<size_t>(mtp.n_embd_out);
@@ -1292,8 +1310,9 @@ static bool session_kv_try_load_one(MochiDS4Session *s, llama_context *target_ct
 
 static bool session_kv_try_load_mtph(MochiDS4Session *s, const llama_token *toks, int32_t pfx) {
     std::string path, tmp;
-    if (!s || !s->mtp.enabled || !kv_cache_paths(path, tmp, "_mtph")) return false;
+    if (!s || !s->mtp.enabled || !toks || pfx <= 0 || !kv_cache_paths(path, tmp, "_mtph")) return false;
     const size_t want_bytes = static_cast<size_t>(s->mtp.n_embd_out) * sizeof(float);
+    if (want_bytes == 0 || s->mtp.pending_h.size() * sizeof(float) != want_bytes) return false;
     int fd = open(path.c_str(), O_RDONLY);
     if (fd < 0) return false;
     bool ok = false, drop_stale = false;
@@ -1320,6 +1339,8 @@ static bool session_kv_try_load_mtph(MochiDS4Session *s, const llama_token *toks
             } else {
                 drop_stale = true;
             }
+        } else {
+            drop_stale = true;
         }
     } else {
         drop_stale = true;
@@ -1733,8 +1754,9 @@ MochiDS4Session *ds4_open(
                              std::getenv("MOCHI_NO_DSPARK") == nullptr &&
                              std::getenv("MOCHI_Q4_NO_DSPARK") == nullptr;
 
+    const bool q4_kv_q8_pre = is_qwen4 && (std::getenv("MOCHI_Q4_KV_Q8") != nullptr);
     setenv("LLAMA_MOE_ARENA_MIB", "auto", 0);
-    setenv("LLAMA_MOE_ARENA_RESERVE_MIB", is_qwen4 ? (want_native_mtp ? "610" : (has_dflash2 ? "853" : "588")) : "1800", is_qwen4 ? 1 : 0);
+    setenv("LLAMA_MOE_ARENA_RESERVE_MIB", is_qwen4 ? (want_native_mtp ? (q4_kv_q8_pre ? "700" : "610") : (has_dflash2 ? "853" : "588")) : "1800", is_qwen4 ? 1 : 0);
     // Default Tier-2 purgeable pool to 0 MiB: Cloud Mac XNU probe (#9) showed drop=0.0 under zero pressure,
     // so opt in via LLAMA_MOE_TIER2_MIB only after on-device iPhone Jetsam measurement.
     setenv("LLAMA_MOE_TIER2_MIB", "0", 0);
@@ -2086,13 +2108,20 @@ MochiDS4Session *ds4_open(
 
 int32_t ds4_set_system(MochiDS4Session *session, const char *text, size_t len) {
     if (!session) return -1;
-    session->system_prompt.assign(text ? text : "", text ? len : 0);
+    std::string next_sys(text ? text : "", text ? len : 0);
+    if (next_sys != session->system_prompt) {
+        session->system_prompt = std::move(next_sys);
+        reset_exact_chain(session);
+    }
     return 0;
 }
 
 int32_t ds4_set_thinking(MochiDS4Session *session, int32_t effort) {
     if (!session) return -1;
-    session->thinking_effort = effort;
+    if (effort != session->thinking_effort) {
+        session->thinking_effort = effort;
+        reset_exact_chain(session);
+    }
     return 0;
 }
 
@@ -2233,6 +2262,7 @@ int32_t ds4_seed_turn(
     msg.role.assign(role, role_len);
     msg.content.assign(text ? text : "", text ? text_len : 0);
     session->history.push_back(std::move(msg));
+    reset_exact_chain(session);
     return 0;
 }
 
@@ -2240,6 +2270,7 @@ int32_t ds4_reset(MochiDS4Session *session) {
     if (!session) return -1;
     session->history.clear();
     session->kv_tokens.clear();
+    reset_exact_chain(session);
     std::memset(&session->suffix_ctx, 0, sizeof(session->suffix_ctx));
     if (session->ctx) {
         llama_memory_clear(llama_get_memory(session->ctx), true);
@@ -2279,6 +2310,7 @@ int32_t ds4_prime(MochiDS4Session *session, MochiDS4Stats *stats_out) {
         session->dflash2.kv_pos = 0;
     }
     session->kv_tokens.clear();
+    reset_exact_chain(session);
     int32_t rc = decode_token_span(session, toks.data(), static_cast<int32_t>(toks.size()), 0);
     if (rc != 0) {
         set_err(stats_out, "PrimeDecodeFailed");
@@ -2318,12 +2350,58 @@ int32_t ds4_chat_role(
     user_msg.content.assign(text ? text : "", text ? text_len : 0);
     session->history.push_back(user_msg);
 
-    std::string prompt = render_chat_prompt(session, session->history, true);
     std::vector<llama_token> prompt_toks;
-    if (!tokenize_text(session->vocab, prompt, true, prompt_toks) || prompt_toks.empty()) {
-        session->history.pop_back();
-        set_err(stats_out, "TokenizeFailed");
-        return -2;
+    bool used_exact_chain = false;
+    if (session->is_qwen4 &&
+        session->kv_exact_chain &&
+        !session->kv_tokens.empty() &&
+        session->kv_hist_count + 1 == session->history.size() &&
+        session->kv_system_prompt == session->system_prompt &&
+        session->kv_thinking_effort == session->thinking_effort &&
+        session->kv_pending_last_tok >= 0) {
+        std::string delta_str;
+        if (session->kv_pending_ended_im_end) {
+            delta_str = "\n";
+        } else if (session->kv_in_think != 0) {
+            delta_str = "</think><|im_end|>\n";
+        } else {
+            delta_str = "<|im_end|>\n";
+        }
+        if (user_msg.role == "system" || user_msg.role == "developer") {
+            delta_str += "<|im_start|>system\n";
+            delta_str += user_msg.content;
+            delta_str += "<|im_end|>\n";
+        } else if (user_msg.role == "tool") {
+            delta_str += "<|im_start|>tool\n";
+            delta_str += user_msg.content;
+            delta_str += "\n<|im_end|>\n";
+        } else {
+            delta_str += "<|im_start|>user\n";
+            delta_str += user_msg.content;
+            delta_str += "<|im_end|>\n";
+        }
+        delta_str += "<|im_start|>assistant\n<think>";
+        if (session->thinking_effort == 0) {
+            delta_str += "</think>";
+        }
+        std::vector<llama_token> delta_toks;
+        if (tokenize_text(session->vocab, delta_str, false, delta_toks) && !delta_toks.empty()) {
+            prompt_toks = session->kv_tokens;
+            if (!session->kv_pending_ended_eog || session->kv_pending_ended_im_end) {
+                prompt_toks.push_back(session->kv_pending_last_tok);
+            }
+            prompt_toks.insert(prompt_toks.end(), delta_toks.begin(), delta_toks.end());
+            used_exact_chain = true;
+        }
+    }
+    if (!used_exact_chain) {
+        reset_exact_chain(session);
+        std::string prompt = render_chat_prompt(session, session->history, true);
+        if (!tokenize_text(session->vocab, prompt, true, prompt_toks) || prompt_toks.empty()) {
+            session->history.pop_back();
+            set_err(stats_out, "TokenizeFailed");
+            return -2;
+        }
     }
 
     if (static_cast<int32_t>(prompt_toks.size()) >= session->n_ctx - 32) {
@@ -2344,19 +2422,21 @@ int32_t ds4_chat_role(
     }
     if (common < prev_kv_size) {
         bool rolled_back = false;
+        bool mtp_h_ok = true;
+        bool main_ok = false;
+        bool aux_ok = true;
         if (common > 0 && common < prompt_toks.size()) {
             const llama_pos target_pos = static_cast<llama_pos>(common);
             std::vector<float> restored_h;
-            bool mtp_h_ok = true;
             if (session->mtp.enabled) {
                 restored_h.resize(static_cast<size_t>(session->mtp.n_embd_out));
                 mtp_h_ok = native_mtp_lookup_h(session->mtp, static_cast<int32_t>(common) - 1, restored_h.data());
             }
             llama_memory_t mem = llama_get_memory(session->ctx);
-            if (mtp_h_ok && mem &&
-                llama_memory_seq_rm(mem, 0, target_pos, -1) &&
-                llama_memory_seq_pos_max(mem, 0) == target_pos - 1) {
-                bool aux_ok = true;
+            main_ok = mtp_h_ok && mem &&
+                      llama_memory_seq_rm(mem, 0, target_pos, -1) &&
+                      llama_memory_seq_pos_max(mem, 0) == target_pos - 1;
+            if (main_ok) {
                 if (session->mtp.enabled && session->mtp.ctx) {
                     llama_memory_t mmem = llama_get_memory(session->mtp.ctx);
                     aux_ok = mmem &&
@@ -2385,8 +2465,9 @@ int32_t ds4_chat_role(
                 }
             }
         }
-        std::fprintf(stderr, "[mochi-kv] prev=%zu common=%zu prompt=%zu rolled_back=%d\n",
-                     prev_kv_size, common, prompt_toks.size(), rolled_back ? 1 : 0);
+        std::fprintf(stderr, "[mochi-kv] prev=%zu common=%zu prompt=%zu rolled_back=%d mtp_h_ok=%d main_ok=%d aux_ok=%d\n",
+                     prev_kv_size, common, prompt_toks.size(), rolled_back ? 1 : 0,
+                     mtp_h_ok ? 1 : 0, main_ok ? 1 : 0, aux_ok ? 1 : 0);
         if (!rolled_back) {
             llama_memory_clear(llama_get_memory(session->ctx), true);
             native_mtp_clear(session->mtp);
@@ -2452,6 +2533,7 @@ int32_t ds4_chat_role(
             session->dflash2.kv_pos = 0;
         }
         session->kv_tokens.clear();
+        reset_exact_chain(session);
         set_err(stats_out, "PrefillFailed");
         return rc;
     }
@@ -2510,6 +2592,9 @@ int32_t ds4_chat_role(
     int32_t generated = 0;
     bool hit_limit = false;
     bool cancelled = false;
+    llama_token chain_last_tok = -1;
+    bool chain_ended_eog = false;
+    bool chain_ended_im_end = false;
     std::string assistant_reply;
     assistant_reply.reserve(1024);
 
@@ -2520,9 +2605,13 @@ int32_t ds4_chat_role(
         out_tok = tok;
         out_rewritten = (tok != raw_tok);
         llama_sampler_accept(smpl, tok);
-        if (llama_vocab_is_eog(session->vocab, tok) ||
-            (session->tok_eos >= 0 && tok == session->tok_eos) ||
-            (session->tok_im_end >= 0 && tok == session->tok_im_end)) {
+        const bool is_im_end = (session->tok_im_end >= 0 && tok == session->tok_im_end);
+        const bool is_eog = llama_vocab_is_eog(session->vocab, tok) ||
+            (session->tok_eos >= 0 && tok == session->tok_eos);
+        chain_last_tok = tok;
+        chain_ended_im_end = is_im_end;
+        chain_ended_eog = is_eog;
+        if (is_eog || is_im_end) {
             out_stop = true;
             return true;
         }
@@ -2657,6 +2746,7 @@ int32_t ds4_chat_role(
                 native_mtp_free(session->mtp);
                 dflash2_free(session->dflash2);
                 session->kv_tokens.clear();
+                reset_exact_chain(session);
                 llama_sampler_free(smpl);
                 set_err(stats_out, "DecodeFailed");
                 return vrc;
@@ -2731,6 +2821,7 @@ int32_t ds4_chat_role(
                 if (!llama_memory_seq_rm(llama_get_memory(session->ctx), 0, pos_next + n_keep, -1)) {
                     native_mtp_free(session->mtp);
                     dflash2_free(session->dflash2);
+                    reset_exact_chain(session);
                     llama_sampler_free(smpl);
                     set_err(stats_out, "KVRollbackFailed");
                     return -4;
@@ -2798,9 +2889,13 @@ int32_t ds4_chat_role(
             llama_token tok = llama_sampler_sample(smpl, session->ctx, -1);
             tok = apply_loop_guard(session, tok);
             llama_sampler_accept(smpl, tok);
-            if (llama_vocab_is_eog(session->vocab, tok) ||
-                (session->tok_eos >= 0 && tok == session->tok_eos) ||
-                (session->tok_im_end >= 0 && tok == session->tok_im_end)) {
+            const bool is_im_end = (session->tok_im_end >= 0 && tok == session->tok_im_end);
+            const bool is_eog = llama_vocab_is_eog(session->vocab, tok) ||
+                (session->tok_eos >= 0 && tok == session->tok_eos);
+            chain_last_tok = tok;
+            chain_ended_im_end = is_im_end;
+            chain_ended_eog = is_eog;
+            if (is_eog || is_im_end) {
                 break;
             }
             int32_t plen = llama_token_to_piece(session->vocab, tok, piece_buf, sizeof(piece_buf), 0, true);
@@ -2818,6 +2913,7 @@ int32_t ds4_chat_role(
                 int32_t pos = static_cast<int32_t>(session->kv_tokens.size());
                 int32_t drc = decode_token_span(session, &tok, 1, pos);
                 if (drc != 0) {
+                    reset_exact_chain(session);
                     llama_sampler_free(smpl);
                     set_err(stats_out, "DecodeFailed");
                     return drc;
@@ -2833,6 +2929,19 @@ int32_t ds4_chat_role(
 
     if (!cancelled) {
         session->history.push_back({"assistant", std::move(assistant_reply)});
+        if (session->is_qwen4 && chain_last_tok >= 0 && (!chain_ended_eog || chain_ended_im_end)) {
+            session->kv_exact_chain = true;
+            session->kv_pending_last_tok = chain_last_tok;
+            session->kv_pending_ended_eog = chain_ended_eog;
+            session->kv_pending_ended_im_end = chain_ended_im_end;
+            session->kv_hist_count = session->history.size();
+            session->kv_system_prompt = session->system_prompt;
+            session->kv_thinking_effort = session->thinking_effort;
+        } else {
+            reset_exact_chain(session);
+        }
+    } else {
+        reset_exact_chain(session);
     }
     if (stats_out) {
         stats_out->prefill_seconds = t_pre;

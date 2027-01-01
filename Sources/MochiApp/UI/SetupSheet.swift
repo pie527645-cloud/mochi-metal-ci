@@ -53,8 +53,8 @@ public struct SetupSheet: View {
                     }()
                     let brainSubtitle: String = {
                         if isQwen4 {
-                            let gb = Double(state.modelStatus?.totalBytes ?? 32_280_000_000) / 1e9
-                            let dfTag = qwen4HasDF2 ? " + DFlash2" : ""
+                            let gb = Double(state.modelStatus?.totalBytes ?? 32_036_829_612) / 1e9
+                            let dfTag = qwen4HasMTP ? " + MTP" : (qwen4HasDF2 ? " + DFlash2" : "")
                             return String(format: "%.1f GB | 35B-A3B MoE (UD-IQ4_XS)%@ | 16K ctx", gb, dfTag)
                         }
                         if isDS4 {

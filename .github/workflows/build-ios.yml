@@ -314,7 +314,46 @@ jobs:
           grep -Fq "[mochi-mtp] ready" "${GITHUB_WORKSPACE}/dist/metal_e2e_proof.log"
           grep -Eq "hot list \(global rank\): [1-9][0-9]* experts" "${GITHUB_WORKSPACE}/dist/metal_e2e_proof.log"
           grep -Fq "mtlio_direct=1" "${GITHUB_WORKSPACE}/dist/metal_e2e_proof.log"
-          grep -Eq "mtlio_direct_gib=0\.[0-9]*[1-9]|mtlio_direct_gib=[1-9]" "${GITHUB_WORKSPACE}/dist/metal_e2e_proof.log"
+          python3 - "${GITHUB_WORKSPACE}/dist/metal_e2e_proof.log" <<'PY'
+          import re, sys
+          log = open(sys.argv[1], "r", encoding="utf-8", errors="replace").read()
+          parts = re.split(r"(?m)^=== (TEST [^=]+) ===$", log)
+          sections = {}
+          for i in range(1, len(parts), 2):
+              sections[parts[i].strip()] = parts[i + 1]
+
+          def req_sec(prefix):
+              for k, v in sections.items():
+                  if k.startswith(prefix):
+                      return v
+              raise SystemExit(f"FAIL: missing section {prefix}")
+
+          def max_mtlio_gib(txt):
+              vals = [float(x) for x in re.findall(r"mtlio_direct_gib=([0-9]+(?:\.[0-9]+)?)", txt)]
+              return max(vals) if vals else 0.0
+
+          s1b = req_sec("TEST 1b:")
+          assert "exact=1" in s1b, "FAIL: TEST 1b missing exact=1"
+          assert max_mtlio_gib(s1b) > 0.0, f"FAIL: TEST 1b mtlio_direct_gib must be > 0 (got {max_mtlio_gib(s1b)})"
+
+          s2 = req_sec("TEST 2:")
+          assert "exact=1" in s2, "FAIL: TEST 2 missing exact=1"
+          assert max_mtlio_gib(s2) > 0.0, f"FAIL: TEST 2 mtlio_direct_gib must be > 0 (got {max_mtlio_gib(s2)})"
+          ub_misses = [int(x) for x in re.findall(r"ubatch\s*<=\s*8[^\n]*?misses\s*=\s*([0-9]+)", s2)]
+          assert len(ub_misses) >= 1 and max(ub_misses) > 32, f"FAIL: TEST 2 expected ubatch <= 8 misses > 32 via llama_moe_cache (got {ub_misses})"
+
+          s3 = req_sec("TEST 3:")
+          assert "rolled_back=0" not in s3, "FAIL: TEST 3 hit KV rollback wipe (rolled_back=0)"
+          m_t2 = re.search(r"t2_prompt_new=([0-9]+)", s3)
+          assert m_t2 and 0 < int(m_t2.group(1)) <= 45, f"FAIL: TEST 3 expected 0 < t2_prompt_new <= 45 (got {m_t2.group(1) if m_t2 else None})"
+          assert "reload" in s3 and "exact=1" in s3, "FAIL: TEST 3 reload missing exact=1"
+
+          s5 = req_sec("TEST 5:")
+          assert max_mtlio_gib(s5) > 0.0, f"FAIL: TEST 5 mtlio_direct_gib must be > 0 (got {max_mtlio_gib(s5)})"
+          sv_vals = [int(x) for x in re.findall(r"sv_batches=([0-9]+)", s5)]
+          assert max(sv_vals or [0]) >= 1, f"FAIL: TEST 5 expected sv_batches >= 1 (got {sv_vals})"
+          print(f"OK: per-section E2E proof verified (t1b_gib={max_mtlio_gib(s1b):.4f} t2_gib={max_mtlio_gib(s2):.4f} t2_misses={max(ub_misses)} t3_t2_new={m_t2.group(1)} t5_sv={max(sv_vals)} t5_gib={max_mtlio_gib(s5):.4f})")
+          PY
           echo "PASS: Apple Silicon Metal E2E Runtime Proof passed all fail-closed checks"
 
       - name: Verify MochiCore unit tests & Python MCHV1 vault compatibility

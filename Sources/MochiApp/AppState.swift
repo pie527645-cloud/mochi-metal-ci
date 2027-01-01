@@ -586,13 +586,19 @@ public final class AppState: ObservableObject {
             return found.first(where: { $0.family != "deepseek_v41" && isInstalledModelReady($0) })
         }()
 
+        let cacheMigKey = "mochi.cache.migrated.for"
         if let active = preferred {
-            if active.family == "qwen4_moe" && (expertCacheMB == MochiEngine.soloMaxExpertCacheMiB || UserDefaults.standard.object(forKey: "mochi.cache.mb") == nil) {
+            if active.family == "qwen4_moe" && (
+                UserDefaults.standard.string(forKey: cacheMigKey) != "qwen4_moe"
+                || expertCacheMB == MochiEngine.soloMaxExpertCacheMiB
+                || UserDefaults.standard.object(forKey: "mochi.cache.mb") == nil
+            ) {
                 expertCacheMB = MochiEngine.defaultExpertCacheMB(
                     qwen4Active: true,
                     hasDFlash2: !MochiEngine.hasNativeMTP(in: active.folderURL) && MochiEngine.hasDFlash2(in: active.folderURL),
                     hasNativeMTP: MochiEngine.hasNativeMTP(in: active.folderURL)
                 )
+                UserDefaults.standard.set("qwen4_moe", forKey: cacheMigKey)
             }
             modelStatus = StoredModelStatus(
                 family: active.family,
@@ -605,6 +611,16 @@ public final class AppState: ObservableObject {
             return
         }
         if let q4 = detectLocalQwen4Dir() {
+            if UserDefaults.standard.string(forKey: cacheMigKey) != "qwen4_moe"
+                || expertCacheMB == MochiEngine.soloMaxExpertCacheMiB
+                || UserDefaults.standard.object(forKey: "mochi.cache.mb") == nil {
+                expertCacheMB = MochiEngine.defaultExpertCacheMB(
+                    qwen4Active: true,
+                    hasDFlash2: !MochiEngine.hasNativeMTP(in: q4.folder) && MochiEngine.hasDFlash2(in: q4.folder),
+                    hasNativeMTP: MochiEngine.hasNativeMTP(in: q4.folder)
+                )
+                UserDefaults.standard.set("qwen4_moe", forKey: cacheMigKey)
+            }
             modelStatus = StoredModelStatus(
                 family: "qwen4_moe",
                 title: "Qwen4-35B-A3B (4-bit Dynamic)",

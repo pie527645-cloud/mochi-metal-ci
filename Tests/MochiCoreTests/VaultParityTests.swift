@@ -86,4 +86,55 @@ final class VaultParityTests: XCTestCase {
         MemoryStore.upsertConversation(conv, into: &payload)
         try vault.savePayload(payload)
     }
+
+    func testScryptMemoryCapAndVaultVersionGuards() throws {
+        // 512 MiB (N=262144, r=16) exceeds Scrypt.maxMemoryBytes (128 MiB) and must be rejected.
+        XCTAssertThrowsError(
+            try Scrypt.deriveKey(
+                password: Data("pw".utf8),
+                salt: Data("0123456789abcdef".utf8),
+                n: 262_144, r: 16, p: 1, dkLen: 32
+            )
+        ) { err in
+            guard case ScryptError.invalidParameters = err else {
+                return XCTFail("Expected ScryptError.invalidParameters, got \(err)")
+            }
+        }
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("mochi_vault_guard_\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        let baseFields: [String: Any] = [
+            "mode": "passphrase",
+            "salt_b64": Data(repeating: 1, count: 16).base64EncodedString(),
+            "nonce_b64": Data(repeating: 2, count: 12).base64EncodedString(),
+            "tag_b64": Data(repeating: 3, count: 16).base64EncodedString(),
+            "wrapped_b64": Data(repeating: 4, count: 32).base64EncodedString(),
+            "scrypt_r": 8,
+            "scrypt_p": 1,
+        ]
+
+        // Unsupported version 2 must fail closed.
+        var badVer = baseFields
+        badVer["version"] = 2
+        badVer["scrypt_n"] = 1024
+        try JSONSerialization.data(withJSONObject: badVer).write(to: dir.appendingPathComponent("mochi.key"))
+        XCTAssertThrowsError(try MochiVault(directoryURL: dir).unlock(passphrase: "hunter2secure")) { err in
+            guard case VaultError.invalidKeyFile = err else {
+                return XCTFail("Expected VaultError.invalidKeyFile for version 2, got \(err)")
+            }
+        }
+
+        // Weak scrypt_n = 16 must fail closed on vault unlock (while RFC 7914 vector still passes in Scrypt directly).
+        var weakN = baseFields
+        weakN["version"] = 1
+        weakN["scrypt_n"] = 16
+        try JSONSerialization.data(withJSONObject: weakN).write(to: dir.appendingPathComponent("mochi.key"))
+        XCTAssertThrowsError(try MochiVault(directoryURL: dir).unlock(passphrase: "hunter2secure")) { err in
+            guard case VaultError.invalidKeyFile = err else {
+                return XCTFail("Expected VaultError.invalidKeyFile for weak scrypt_n=16, got \(err)")
+            }
+        }
+    }
 }

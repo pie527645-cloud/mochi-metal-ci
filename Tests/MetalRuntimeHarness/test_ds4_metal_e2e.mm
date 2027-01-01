@@ -68,7 +68,7 @@ int main(int argc, char ** argv) {
     setenv("MOCHI_NO_SYSKV", "1", 1);
     std::fprintf(stderr, "\n=== TEST 1: Reference exact non-speculative ===\n");
     MochiDS4Stats st1{};
-    MochiDS4Session * s1 = ds4_open(gguf_path, 512, 2, &st1);
+    MochiDS4Session * s1 = ds4_open(gguf_path, 512, 8, &st1);
     require_or_fail(s1 != nullptr, "test1 ds4_open failed");
     require_or_fail(ds4_set_thinking(s1, 0) == 0, "test1 set_thinking failed");
     require_or_fail(ds4_set_sampling(s1, 0.95f, 0.0f) == 0, "test1 set_sampling failed");
@@ -86,7 +86,7 @@ int main(int argc, char ** argv) {
     setenv("MOCHI_NO_SYSKV", "1", 1);
     std::fprintf(stderr, "\n=== TEST 1b: Non-speculative MTLIO_DIRECT=1 bit-exact parity ===\n");
     MochiDS4Stats st1b{};
-    MochiDS4Session * s1b = ds4_open(gguf_path, 512, 2, &st1b);
+    MochiDS4Session * s1b = ds4_open(gguf_path, 512, 8, &st1b);
     require_or_fail(s1b != nullptr, "test1b ds4_open failed");
     require_or_fail(ds4_set_thinking(s1b, 0) == 0, "test1b set_thinking failed");
     require_or_fail(ds4_set_sampling(s1b, 0.95f, 0.0f) == 0, "test1b set_sampling failed");
@@ -107,7 +107,7 @@ int main(int argc, char ** argv) {
     setenv("MOCHI_NO_SYSKV", "1", 1);
     std::fprintf(stderr, "\n=== TEST 2: Native MTP + MTLIO_DIRECT bit-exact greedy parity ===\n");
     MochiDS4Stats st2{};
-    MochiDS4Session * s2 = ds4_open(gguf_path, 512, 2, &st2);
+    MochiDS4Session * s2 = ds4_open(gguf_path, 512, 8, &st2);
     require_or_fail(s2 != nullptr, "test2 ds4_open failed");
     require_or_fail(ds4_set_thinking(s2, 0) == 0, "test2 set_thinking failed");
     require_or_fail(ds4_set_sampling(s2, 0.95f, 0.0f) == 0, "test2 set_sampling failed");
@@ -140,7 +140,7 @@ int main(int argc, char ** argv) {
     setenv("MOCHI_NO_SUFFIX", "1", 1);
     std::fprintf(stderr, "\n=== TEST 3: Multi-turn + MKV1/_mtp/_mtph save & reload ===\n");
     MochiDS4Stats st3a{}, st3b{}, st3r{};
-    MochiDS4Session * s3 = ds4_open(gguf_path, 512, 2, &st3a);
+    MochiDS4Session * s3 = ds4_open(gguf_path, 512, 8, &st3a);
     require_or_fail(s3 != nullptr, "test3 ds4_open failed");
     require_or_fail(ds4_set_system(s3, sys_prompt.c_str(), sys_prompt.size()) == 0, "test3 set_system failed");
     require_or_fail(ds4_set_thinking(s3, 0) == 0, "test3 set_thinking failed");
@@ -155,7 +155,7 @@ int main(int argc, char ** argv) {
     std::fprintf(stderr, "test3 t1_ctx=%d t2_rc=%d t2_gen=%d t2_prompt_new=%d t2_ctx=%d\n",
                  full_ctx_t1, rc3b, st3b.generated, st3b.prompt_tokens, st3b.context_tokens);
     require_or_fail(rc3b == 0 && st3b.generated >= 2, "test3 turn2 failed");
-    require_or_fail(st3b.prompt_tokens > 0 && st3b.prompt_tokens < full_ctx_t1, "test3 turn2 did not reuse in-memory KV");
+    require_or_fail(st3b.prompt_tokens > 0 && st3b.prompt_tokens <= 45, "test3 turn2 did not reuse exact delta KV (expected <= 45 new tokens)");
     ds4_close(s3);
 
     const long long sz_main = file_size(kv_main);
@@ -166,7 +166,7 @@ int main(int argc, char ** argv) {
     require_or_fail(sz_mtp > 0, "test3 missing mochi_syskv_native_mtp.bin");
     require_or_fail(sz_mtph > 0, "test3 missing mochi_syskv_native_mtph.bin");
 
-    MochiDS4Session * s3r = ds4_open(gguf_path, 512, 2, &st3r);
+    MochiDS4Session * s3r = ds4_open(gguf_path, 512, 8, &st3r);
     require_or_fail(s3r != nullptr, "test3 reload ds4_open failed");
     require_or_fail(ds4_set_system(s3r, sys_prompt.c_str(), sys_prompt.size()) == 0, "test3 reload set_system failed");
     require_or_fail(ds4_set_thinking(s3r, 0) == 0, "test3 reload set_thinking failed");
@@ -188,7 +188,7 @@ int main(int argc, char ** argv) {
     setenv("MOCHI_SEED", "12345", 1);
     std::fprintf(stderr, "\n=== TEST 4: Sampled temp=0.72 rejection sampling + suffix ===\n");
     MochiDS4Stats st4{};
-    MochiDS4Session * s4 = ds4_open(gguf_path, 512, 2, &st4);
+    MochiDS4Session * s4 = ds4_open(gguf_path, 512, 8, &st4);
     require_or_fail(s4 != nullptr, "test4 ds4_open failed");
     require_or_fail(ds4_set_thinking(s4, 0) == 0, "test4 set_thinking failed");
     require_or_fail(ds4_set_sampling(s4, 0.95f, 0.0f) == 0, "test4 set_sampling failed");
@@ -208,7 +208,7 @@ int main(int argc, char ** argv) {
     setenv("LLAMA_MOE_EXACT_EDGE", "0", 1);
     std::fprintf(stderr, "\n=== TEST 5: Opt-in SV_CAP=1 ios_zero_slot smoke ===\n");
     MochiDS4Stats st5{};
-    MochiDS4Session * s5 = ds4_open(gguf_path, 512, 2, &st5);
+    MochiDS4Session * s5 = ds4_open(gguf_path, 512, 8, &st5);
     require_or_fail(s5 != nullptr, "test5 ds4_open failed");
     require_or_fail(ds4_set_thinking(s5, 0) == 0, "test5 set_thinking failed");
     require_or_fail(ds4_set_sampling(s5, 0.95f, 0.0f) == 0, "test5 set_sampling failed");

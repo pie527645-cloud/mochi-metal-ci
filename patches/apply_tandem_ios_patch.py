@@ -283,6 +283,7 @@ def patch_moe_cache_cpp(path: Path) -> None:
 #ifdef __APPLE__
 #include "llama-mmap.h"
 #include <TargetConditionals.h>
+#include <cerrno>
 #include <fcntl.h>
 #include <pthread.h>
 #include <sys/mman.h>
@@ -1553,6 +1554,7 @@ struct moe_apple_tier2_cache {
                 std::vector<const uint8_t *> fb_srcs;
                 std::vector<void *> fb_dsts;
                 std::vector<size_t> fb_lens;
+                size_t direct_b = 0;
                 b_paths_own.reserve(fills.size() * l.experts.size());
                 b_offs.reserve(fills.size() * l.experts.size());
                 b_dsts.reserve(fills.size() * l.experts.size());
@@ -1589,6 +1591,7 @@ struct moe_apple_tier2_cache {
                             b_offs.push_back(mo);
                             b_dsts.push_back(dst_p);
                             b_lens.push_back(nb2);
+                            direct_b += nb2;
                         } else {
                             fb_srcs.push_back(src_p);
                             fb_dsts.push_back(dst_p);
@@ -1607,29 +1610,35 @@ struct moe_apple_tier2_cache {
                         }
                         batch_ok = (batch_fn(b_paths.data(), b_offs.data(), b_dsts.data(), b_lens.data(), (int32_t) b_lens.size()) == 0);
                         if (batch_ok) {
-                            n_apple_direct_bytes += bytes;
+                            n_apple_direct_bytes += direct_b;
                         }
                     } else {
                         batch_ok = false;
                     }
                 }
                 if (!batch_ok) {
-                    // Fallback strictly for failed slices using unified shared memcpy.
-                    static const uintptr_t pg = (uintptr_t) sysconf(_SC_PAGE_SIZE);
+                    // Fallback strictly for failed slices using unified shared memcpy; fail closed on any short read.
                     for (size_t bi = 0; bi < b_lens.size(); ++bi) {
-                        const uint8_t * src_p = nullptr;
                         int fd_fb = open(b_paths_own[bi].c_str(), O_RDONLY);
-                        if (fd_fb >= 0) {
-                            fcntl(fd_fb, F_NOCACHE, 1);
-                            size_t got = 0;
-                            while (got < b_lens[bi]) {
-                                const ssize_t r = pread(fd_fb, (uint8_t *) b_dsts[bi] + got, b_lens[bi] - got, (off_t) (b_offs[bi] + got));
-                                if (r <= 0) break;
-                                got += (size_t) r;
+                        if (fd_fb < 0) {
+                            GGML_ABORT("llama_moe_cache: apple direct fallback open failed for %s (errno=%d)",
+                                       b_paths_own[bi].c_str(), errno);
+                        }
+                        fcntl(fd_fb, F_NOCACHE, 1);
+                        size_t got = 0;
+                        while (got < b_lens[bi]) {
+                            const ssize_t r = pread(fd_fb, (uint8_t *) b_dsts[bi] + got, b_lens[bi] - got, (off_t) (b_offs[bi] + got));
+                            if (r <= 0) {
+                                if (r < 0 && errno == EINTR) continue;
+                                break;
                             }
-                            close(fd_fb);
-                            (void) src_p;
-                            (void) pg;
+                            got += (size_t) r;
+                        }
+                        const int saved_err = errno;
+                        close(fd_fb);
+                        if (got != b_lens[bi]) {
+                            GGML_ABORT("llama_moe_cache: apple direct fallback short read for %s off=%llu got=%zu want=%zu (errno=%d)",
+                                       b_paths_own[bi].c_str(), (unsigned long long) b_offs[bi], got, b_lens[bi], saved_err);
                         }
                     }
                 }
@@ -1676,7 +1685,7 @@ struct moe_apple_tier2_cache {
             LLAMA_LOG_INFO("llama_moe_cache: cold: %zu uploaded expert tensors marked cold\\n", n_cold);
         }
         if (ios_zero_slot || apple_mtlio_direct) {
-            LLAMA_LOG_INFO("llama_moe_cache: iOS fast paths: sv_batches=%zu sv_dropped=%zu ct_dropped=%zu mtlio_direct_gib=%.2f t2_hits=%zu\\n",
+            LLAMA_LOG_INFO("llama_moe_cache: iOS fast paths: sv_batches=%zu sv_dropped=%zu ct_dropped=%zu mtlio_direct_gib=%.4f t2_hits=%zu\\n",
                 n_sv_batches, n_sv_dropped, n_ct_dropped, n_apple_direct_bytes/1073741824.0, n_apple_t2_hits);
         }"""
     src = replace_once(src, stats_old, stats_new, "llama-moe-cache.cpp ios stats log")
