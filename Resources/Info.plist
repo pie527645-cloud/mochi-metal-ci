@@ -41,6 +41,8 @@
 	<string>Mochi inspects photos you choose offline using Apple Vision.</string>
 	<key>NSFaceIDUsageDescription</key>
 	<string>Unlock your encrypted Mochi vault with Face ID.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Mochi connects over your local USB or private network to pair with your PC for faster offline inference.</string>
 	<key>UIRequiredDeviceCapabilities</key>
 	<array>
 		<string>arm64</string>

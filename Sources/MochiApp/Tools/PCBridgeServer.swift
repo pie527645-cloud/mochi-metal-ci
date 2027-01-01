@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 import Network
 import os
@@ -9,26 +10,30 @@ public struct PCBridgeResponse: Sendable {
     public let imageData: Data?
 }
 
-/// Loopback-only TCP listener on `127.0.0.1:48731` bridged over physical USB via `usbmux` from Windows `mochi_pc_bridge.py`.
-/// Zero Wi-Fi/LAN ports are exposed; accepts only local USB-tunneled connections while Mochi is unlocked.
+/// Loopback-only TCP listener on `127.0.0.1:48731` bridged over physical USB via `usbmux` from Windows `mochi_pc_bridge.py`,
+/// plus Qwen4 EP=2 worker lifecycle controls (loopback by default; explicit opt-in for private USB-C NCM / RFC1918 LAN).
 @MainActor
 public final class PCBridgeServer: ObservableObject {
     public static let defaultPort: UInt16 = 48731
     public static let mtpRingMagic = "3MTP"
     public static let mtpRingMTU = 65_536
     public static let mtpLanes: Set<String> = ["CONTROL", "KV_STREAM", "VOICE_PCM"]
-    public static let unifiedModelID = "DeepSeek-V4.1-Flash-1214"
-    public static let unifiedVocabSize = 129_280
-    public static let unifiedExpertsPerLayer = 512
+    public static let unifiedModelID = "Qwen4-35B-A3B"
+    public static let unifiedVocabSize = 248_320
+    public static let unifiedExpertsPerLayer = 256
     public static let soloStreamerCore = "S12_MochiSolo763BMetalStreamer"
 
     @Published public private(set) var isListening = false
     @Published public private(set) var isConnected = false
+    @Published public private(set) var isEP2WorkerActive = false
+    @Published public private(set) var ep2AllowLAN = false
     @Published public private(set) var connectedHost = ""
     @Published public private(set) var screenResolution = ""
     @Published public private(set) var lastBridgeEvent = ""
 
     private let netQueue = DispatchQueue(label: "mochi.pc.usb.bridge", qos: .userInitiated)
+    private let packQueue = DispatchQueue(label: "mochi.ep2.pack.load", qos: .userInitiated)
+    private let workerEpochLock = OSAllocatedUnfairLock(initialState: UInt64(0))
     private let maxBufferBytes = 4 * 1024 * 1024
     private var listener: NWListener?
     private var activeConnection: NWConnection?
@@ -39,19 +44,132 @@ public final class PCBridgeServer: ObservableObject {
     private var isAuthenticated = false
     private var lastVerifiedSeq: UInt64 = 0
     private var activeMtpFrames: UInt64 = 0
+    private var workerEpoch: UInt64 = 0
+
+    private static func zeroize(_ data: inout Data) {
+        if !data.isEmpty {
+            data.withUnsafeMutableBytes { raw in
+                if let base = raw.baseAddress {
+                    _ = memset_s(base, raw.count, 0, raw.count)
+                }
+            }
+            data.removeAll(keepingCapacity: false)
+        }
+    }
 
     public func configureSharedSecret(_ secret: Data) {
         guard secret.count >= 32 else { return }
+        Self.zeroize(&sessionSecret)
         sessionSecret = secret
-        secret.withUnsafeBytes { raw in
+        sessionSecret.withUnsafeBytes { raw in
             if let base = raw.bindMemory(to: UInt8.self).baseAddress {
-                _ = mochi_ep2_set_secret(base, secret.count)
+                _ = mochi_ep2_set_secret(base, sessionSecret.count)
             }
         }
     }
 
+    @discardableResult
+    public func configureSharedSecret(passphrase: String) -> Bool {
+        let raw = Data(passphrase.utf8)
+        guard raw.count >= 32 else { return false }
+        configureSharedSecret(raw)
+        return true
+    }
+
+    public func clearSharedSecret() {
+        Self.zeroize(&sessionSecret)
+        mochi_ep2_clear_secret()
+    }
+
+    public func ensureSessionSecret() {
+        guard sessionSecret.count < 32 else { return }
+        let key = SymmetricKey(size: .bits256)
+        var secretBytes = key.withUnsafeBytes { bytes -> Data in
+            let hex = bytes.map { String(format: "%02x", $0) }.joined()
+            return Data(hex.utf8)
+        }
+        configureSharedSecret(secretBytes)
+        Self.zeroize(&secretBytes)
+    }
+
+    public func setEP2AllowLAN(_ allow: Bool) {
+        ep2AllowLAN = allow
+        _ = mochi_ep2_set_bind_mode(allow ? 1 : 0)
+    }
+
+    private func bumpWorkerEpoch() -> UInt64 {
+        workerEpoch += 1
+        let ep = workerEpoch
+        workerEpochLock.withLock { $0 = ep }
+        return ep
+    }
+
+    @discardableResult
+    public func startEP2WorkerAsync(packDirectory: URL? = nil, allowLAN: Bool? = nil) async -> Bool {
+        let myEpoch = bumpWorkerEpoch()
+        if let allowLAN {
+            setEP2AllowLAN(allowLAN)
+        } else {
+            _ = mochi_ep2_set_bind_mode(ep2AllowLAN ? 1 : 0)
+        }
+        ensureSessionSecret()
+        if let packDirectory {
+            let manifestURL = packDirectory.appendingPathComponent("q4ep_manifest.bin")
+            if FileManager.default.fileExists(atPath: manifestURL.path) {
+                let packPath = packDirectory.path
+                let epochLock = self.workerEpochLock
+                let loadRC: Int32 = await withCheckedContinuation { cont in
+                    packQueue.async {
+                        if epochLock.withLock({ $0 != myEpoch }) {
+                            cont.resume(returning: -125)
+                            return
+                        }
+                        let rc = packPath.withCString { cPath in
+                            mochi_ep2_load_q4_pack(cPath, 1)
+                        }
+                        if rc == 0 && epochLock.withLock({ $0 != myEpoch }) {
+                            mochi_ep2_unload_q4_pack()
+                            cont.resume(returning: -125)
+                            return
+                        }
+                        cont.resume(returning: rc)
+                    }
+                }
+                guard isEnabled, workerEpoch == myEpoch else {
+                    return false
+                }
+                if loadRC != 0 {
+                    lastBridgeEvent = "Failed to load paired EP=2 expert pack (rc=\(loadRC))."
+                    isEP2WorkerActive = false
+                    return false
+                }
+            }
+        }
+        guard isEnabled, workerEpoch == myEpoch else {
+            return false
+        }
+        let rc = mochi_ep2_server_start(MOCHI_EP2_DEFAULT_PORT)
+        isEP2WorkerActive = (rc == 0)
+        if rc != 0 {
+            mochi_ep2_unload_q4_pack()
+            lastBridgeEvent = "Unable to bind paired EP=2 worker ports."
+            return false
+        }
+        return true
+    }
+
+    public func stopEP2Worker(clearSecret: Bool = false) {
+        _ = bumpWorkerEpoch()
+        mochi_ep2_server_stop()
+        mochi_ep2_unload_q4_pack()
+        isEP2WorkerActive = false
+        if clearSecret {
+            clearSharedSecret()
+        }
+    }
+
     private func verifyBridgeMAC(payload: String, hexTag: String) -> Bool {
-        guard sessionSecret.count >= 32, hexTag.count == 64 else { return false }
+        guard sessionSecret.count >= 32, hexTag.utf8.count == 64 else { return false }
         let key = SymmetricKey(data: sessionSecret)
         let mac = HMAC<SHA256>.authenticationCode(for: Data(payload.utf8), using: key)
         let expected = mac.map { String(format: "%02x", $0) }.joined()
@@ -63,13 +181,38 @@ public final class PCBridgeServer: ObservableObject {
     public init() {}
 
     public func setEnabled(_ enabled: Bool) {
+        _ = bumpWorkerEpoch()
         isEnabled = enabled
         if enabled {
+            ensureSessionSecret()
             start()
-            _ = mochi_ep2_server_start(MOCHI_EP2_DEFAULT_PORT)
+            _ = mochi_ep2_set_bind_mode(ep2AllowLAN ? 1 : 0)
+            let rc = mochi_ep2_server_start(MOCHI_EP2_DEFAULT_PORT)
+            isEP2WorkerActive = (rc == 0)
         } else {
-            mochi_ep2_server_stop()
             stop()
+        }
+    }
+
+    @discardableResult
+    public func setEnabledAsync(_ enabled: Bool, packDirectory: URL?) async -> Bool {
+        isEnabled = enabled
+        if enabled {
+            let expectedEpoch = workerEpoch &+ 1
+            let ok = await startEP2WorkerAsync(packDirectory: packDirectory)
+            guard workerEpoch == expectedEpoch else {
+                return false
+            }
+            guard ok, isEnabled else {
+                isEnabled = false
+                stop()
+                return false
+            }
+            start()
+            return true
+        } else {
+            stop()
+            return true
         }
     }
 
@@ -119,7 +262,7 @@ public final class PCBridgeServer: ObservableObject {
     }
 
     public func stop() {
-        mochi_ep2_server_stop()
+        stopEP2Worker(clearSecret: true)
         listener?.cancel()
         listener = nil
         disconnectActive(reason: "Bridge paused.")
@@ -217,7 +360,7 @@ public final class PCBridgeServer: ObservableObject {
                 let h = (obj["screen_h"] as? Int) ?? 0
                 if let rawVocab = obj["vocab_size"] {
                     guard let peerVocab = rawVocab as? Int, peerVocab == Self.unifiedVocabSize else {
-                        disconnectActive(reason: "VOCAB_MISMATCH: expected 129280 for unified DeepSeek-V4.1-Flash-1214 Dual-Device Turbo.")
+                        disconnectActive(reason: "VOCAB_MISMATCH: expected \(Self.unifiedVocabSize) for unified \(Self.unifiedModelID) EP=2 pairing.")
                         return
                     }
                 }
@@ -225,13 +368,13 @@ public final class PCBridgeServer: ObservableObject {
                 isConnected = true
                 connectedHost = host
                 screenResolution = (w > 0 && h > 0) ? "\(w)x\(h)" : ""
-                lastBridgeEvent = "Authenticated USB Dual-Device Turbo 763B bridge to \(host)"
+                lastBridgeEvent = "Authenticated USB paired \(Self.unifiedModelID) bridge to \(host)"
                 sendJSON([
                     "type": "ready",
                     "version": 2,
                     "protocol": Self.mtpRingMagic,
                     "mtu": Self.mtpRingMTU,
-                    "dual_turbo_763b": true,
+                    "ep2_qwen4": true,
                     "model_id": Self.unifiedModelID,
                     "vocab_size": Self.unifiedVocabSize,
                     "experts_per_layer": Self.unifiedExpertsPerLayer,

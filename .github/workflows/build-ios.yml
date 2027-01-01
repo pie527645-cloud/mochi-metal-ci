@@ -303,12 +303,18 @@ jobs:
           xcrun -sdk macosx metal -std=metal3.0 -O2 -Wall -Werror -c "$WS_SRC" -o /tmp/ws_q4_gemm_mac.air
           xcrun -sdk macosx metallib /tmp/ws_q4_gemm_mac.air -o /tmp/q4_e2e_fixture/ws_q4_gemm.metallib
 
+          EP2_POST_SRC="${GITHUB_WORKSPACE}/metal_kernels/ep2_q4_post.metal"
+          test -f "$EP2_POST_SRC"
+          xcrun -sdk macosx metal -std=metal3.0 -O2 -Wall -Werror -c "$EP2_POST_SRC" -o /tmp/ep2_q4_post_mac.air
+          xcrun -sdk macosx metallib /tmp/ep2_q4_post_mac.air -o /tmp/q4_e2e_fixture/ep2_q4_post.metallib
+
           xcrun clang++ -fobjc-arc -ObjC++ -std=c++17 -O2 \
             -Wall -Wextra -Wno-unused-parameter \
             -I Sources/DS4Engine \
             -I vendor/macos/llama_include \
             Tests/MetalRuntimeHarness/test_ds4_metal_e2e.mm \
             Sources/DS4Engine/MochiDS4Bridge.mm \
+            Sources/DS4Engine/MochiEP2Server.mm \
             Sources/DS4Engine/MochiMetalIOBridge.mm \
             Sources/DS4Engine/MochiWSGemm.mm \
             vendor/macos/libllama_ds4_macos.a \
@@ -320,6 +326,7 @@ jobs:
             exit 1
           fi
 
+          MOCHI_EP2_POST_METALLIB_PATH=/tmp/q4_e2e_fixture/ep2_q4_post.metallib \
           /tmp/test_ds4_metal_e2e \
             /tmp/q4_e2e_fixture/Qwen4-35B-A3B-TestFixture-UD-IQ4_XS.gguf \
             /tmp/q4_e2e_fixture/ws_q4_gemm.metallib \
@@ -426,7 +433,14 @@ jobs:
           assert tj.get("ws_gemm_ready") == 1 and tj.get("ring_mib") == 4 and tj.get("n_ubatch") == 256 and tj.get("ws_dispatches", 0) >= 2, f"FAIL: TEST6_TELEMETRY_JSON mismatch: {tj}"
           for rk in ("phys_footprint_mib", "thermal_state", "avail_jetsam_mib", "mtlio_direct_gib", "cache_hits", "cache_misses", "mmap_warm_hits", "hw_machine", "gpu_max_tg_threads"):
               assert rk in tj, f"FAIL: TEST6_TELEMETRY_JSON missing {rk}"
-          print(f"OK: per-section E2E proof verified (t1b_gib={max_mtlio_gib(s1b):.4f} t1c_warm={max(mw_hits)} t1c_gib={max_mtlio_gib(s1c):.4f} t2_gib={max_mtlio_gib(s2):.4f} t2_lookups={max(ub_totals)} t2_misses={max(ub_misses)} t3_t2_new={m_t2.group(1)} t4_chain={m_t4.group(1)} t4b_chain={m_t4b.group(1)} t5_sv={max(sv_vals)} t5_gib={max_mtlio_gib(s5):.4f} t6_ws_disp={m_wsd.group(1)} t6_iq_err={m_iqe.group(1)} t6_q4_err={m_q4e.group(1)})")
+
+          s7 = req_sec("TEST 7:")
+          assert "ep2_gpu_parity_ok=1" in s7, "FAIL: TEST 7 missing ep2_gpu_parity_ok=1"
+          assert "ep2_wire_smoke_ok=1" in s7, "FAIL: TEST 7 missing ep2_wire_smoke_ok=1"
+          assert "ep2_frag_dedup_ok=1" in s7, "FAIL: TEST 7 missing ep2_frag_dedup_ok=1"
+          assert "ep2_codecs_ok=1" in s7, "FAIL: TEST 7 missing ep2_codecs_ok=1"
+
+          print(f"OK: per-section E2E proof verified (t1b_gib={max_mtlio_gib(s1b):.4f} t1c_warm={max(mw_hits)} t1c_gib={max_mtlio_gib(s1c):.4f} t2_gib={max_mtlio_gib(s2):.4f} t2_lookups={max(ub_totals)} t2_misses={max(ub_misses)} t3_t2_new={m_t2.group(1)} t4_chain={m_t4.group(1)} t4b_chain={m_t4b.group(1)} t5_sv={max(sv_vals)} t5_gib={max_mtlio_gib(s5):.4f} t6_ws_disp={m_wsd.group(1)} t6_iq_err={m_iqe.group(1)} t6_q4_err={m_q4e.group(1)} t7_ep2=PASS)")
           PY
           echo "PASS: Apple Silicon Metal E2E Runtime Proof passed all fail-closed checks"
 
@@ -482,6 +496,13 @@ jobs:
           cp "$WS_SRC" "$APP_PATH/ws_q4_gemm.metal"
           test -s "$APP_PATH/ws_q4_gemm.metallib"
 
+          EP2_POST_SRC="${GITHUB_WORKSPACE}/metal_kernels/ep2_q4_post.metal"
+          test -f "$EP2_POST_SRC"
+          xcrun -sdk iphoneos metal -std=metal3.0 -O2 -mtargetos=ios17.0 -Wall -Werror -c "$EP2_POST_SRC" -o /tmp/ep2_q4_post.air
+          xcrun -sdk iphoneos metallib /tmp/ep2_q4_post.air -o "$APP_PATH/ep2_q4_post.metallib"
+          cp "$EP2_POST_SRC" "$APP_PATH/ep2_q4_post.metal"
+          test -s "$APP_PATH/ep2_q4_post.metallib"
+
           # Audit compiled Mochi binary for native Qwen4 discovery, DFlash2 & fast-path wiring (fail closed).
           ls -lh "$APP_PATH/ws_q4_gemm.metallib"
           strings "$APP_PATH/Mochi" > /tmp/mochi_strings.txt
@@ -508,6 +529,14 @@ jobs:
           ls -la "$APP_PATH/Frameworks" 2>/dev/null || true
 
           plutil -lint Resources/Info.plist
+          python3 - <<'PY'
+          import plistlib
+          with open("Resources/Info.plist", "rb") as f:
+              pl = plistlib.load(f)
+          desc = pl.get("NSLocalNetworkUsageDescription", "")
+          assert isinstance(desc, str) and desc.strip(), "FAIL: missing NSLocalNetworkUsageDescription"
+          print("OK: Info.plist NSLocalNetworkUsageDescription present")
+          PY
           tr -d '\r' < Resources/Mochi.entitlements > /tmp/Mochi.entitlements
           plutil -lint /tmp/Mochi.entitlements
           codesign --force --sign - --entitlements /tmp/Mochi.entitlements "$APP_PATH"

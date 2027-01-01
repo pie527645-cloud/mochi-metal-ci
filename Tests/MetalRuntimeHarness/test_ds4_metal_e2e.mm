@@ -1,15 +1,24 @@
 #include "MochiDS4Bridge.h"
+#include "MochiEP2Protocol.h"
+#include "MochiEP2Server.h"
 #include "MochiMetalIOBridge.h"
 #include "MochiWSGemm.h"
 
+#import <CommonCrypto/CommonDigest.h>
+#import <CommonCrypto/CommonHMAC.h>
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
+#include <arpa/inet.h>
 #include <fcntl.h>
 #include <mach/mach.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
@@ -337,6 +346,791 @@ static void test_q4_ws_direct_gpu_parity() {
     require_or_fail(max_err_iq < 1e-2f, "test6 IQ4_XS GPU output diverged from CPU reference");
     require_or_fail(max_err_q4 < 1e-2f, "test6 Q4_K GPU output diverged from CPU reference");
     require_or_fail(ws_nonident_exact == 1, "test6 non-identity locs==nullptr GPU output diverged from CPU reference");
+}
+
+static uint16_t e2e_f32_to_f16(float x) {
+    uint32_t bits = 0u;
+    std::memcpy(&bits, &x, 4u);
+    const uint32_t sign = (bits >> 16) & 0x8000u;
+    const uint32_t exp = (bits >> 23) & 0xFFu;
+    uint32_t mant = bits & 0x007FFFFFu;
+    if (exp == 0xFFu) return static_cast<uint16_t>(sign | 0x7C00u | (mant ? ((mant >> 13) | 1u) : 0u));
+    const int32_t exp16 = static_cast<int32_t>(exp) - 127 + 15;
+    if (exp16 >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+    if (exp16 <= 0) {
+        if (exp16 < -10) return static_cast<uint16_t>(sign);
+        mant |= 0x00800000u;
+        const uint32_t shift = static_cast<uint32_t>(14 - exp16);
+        uint32_t half = mant >> shift;
+        const uint32_t rem = mant & ((1u << shift) - 1u);
+        const uint32_t mid = 1u << (shift - 1u);
+        if (rem > mid || (rem == mid && (half & 1u))) half += 1u;
+        return static_cast<uint16_t>(sign | half);
+    }
+    uint32_t half = (static_cast<uint32_t>(exp16) << 10) | (mant >> 13);
+    const uint32_t rem = mant & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (half & 1u))) {
+        half += 1u;
+        if (half >= 0x7C00u) return static_cast<uint16_t>(sign | 0x7C00u);
+    }
+    return static_cast<uint16_t>(sign | half);
+}
+
+static float e2e_f16_to_f32(uint16_t h) {
+    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+    const uint32_t exp = static_cast<uint32_t>((h >> 10) & 0x1Fu);
+    uint32_t mant = static_cast<uint32_t>(h & 0x03FFu);
+    uint32_t out = 0u;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            out = sign;
+        } else {
+            int32_t e = -14;
+            while ((mant & 0x0400u) == 0u) { mant <<= 1; --e; }
+            mant &= 0x03FFu;
+            out = sign | (static_cast<uint32_t>(e + 127) << 23) | (mant << 13);
+        }
+    } else if (exp == 31u) {
+        out = sign | 0x7F800000u | (mant << 13);
+    } else {
+        out = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float f = 0.0f;
+    std::memcpy(&f, &out, 4u);
+    return f;
+}
+
+static bool e2e_write_all_fd(int fd, const void * src, size_t n) {
+    const uint8_t * p = static_cast<const uint8_t *>(src);
+    size_t off = 0;
+    while (off < n) {
+        const ssize_t w = write(fd, p + off, n - off);
+        if (w > 0) off += static_cast<size_t>(w);
+        else if (w < 0 && errno == EINTR) continue;
+        else return false;
+    }
+    return true;
+}
+
+static bool e2e_send_exact(int fd, const void * src, size_t n) {
+    const uint8_t * p = static_cast<const uint8_t *>(src);
+    size_t sent = 0;
+    while (sent < n) {
+        const ssize_t w = send(fd, p + sent, n - sent, 0);
+        if (w > 0) sent += static_cast<size_t>(w);
+        else if (w < 0 && errno == EINTR) continue;
+        else return false;
+    }
+    return true;
+}
+
+static bool e2e_recv_exact(int fd, void * dst, size_t n) {
+    uint8_t * p = static_cast<uint8_t *>(dst);
+    size_t got = 0;
+    while (got < n) {
+        const ssize_t r = recv(fd, p + got, n - got, 0);
+        if (r > 0) got += static_cast<size_t>(r);
+        else if (r < 0 && errno == EINTR) continue;
+        else return false;
+    }
+    return true;
+}
+
+static bool e2e_send_frame(int fd, uint16_t op, uint32_t seq, const void * pay, uint32_t len) {
+    MochiEP2Header h = { MOCHI_EP2_MAGIC, MOCHI_EP2_VERSION, op, seq, len };
+    if (!e2e_send_exact(fd, &h, sizeof(h))) return false;
+    return (len == 0u || !pay) ? true : e2e_send_exact(fd, pay, len);
+}
+
+static bool e2e_recv_frame(int fd, MochiEP2Header & h, std::vector<uint8_t> & pay) {
+    if (!e2e_recv_exact(fd, &h, sizeof(h))) return false;
+    pay.resize(h.payload_len);
+    if (h.payload_len == 0u) return true;
+    return e2e_recv_exact(fd, pay.data(), h.payload_len);
+}
+
+static int e2e_tcp_connect_lo(uint16_t port) {
+    const int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    timeval tv = { 3, 0 };
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    sockaddr_in sa{};
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(port);
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (connect(fd, reinterpret_cast<sockaddr *>(&sa), sizeof(sa)) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static void e2e_pack_q8_256(const float * src, uint32_t h, uint8_t * dst) {
+    float amax = 0.0f;
+    for (uint32_t i = 0; i < h; ++i) {
+        const float a = std::fabs(src[i]);
+        if (a > amax) amax = a;
+    }
+    const float d = amax / 127.0f;
+    const float isc = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    for (uint32_t i = 0; i < h; ++i) {
+        const int32_t q = std::max(-127, std::min(127, static_cast<int32_t>(std::nearbyint(src[i] * isc))));
+        reinterpret_cast<int8_t *>(dst)[i] = static_cast<int8_t>(q);
+    }
+    std::memcpy(dst + h, &d, 4u);
+}
+
+static void e2e_unpack_q8_0(const uint8_t * src, uint32_t h, float * dst) {
+    for (uint32_t b = 0; b < h / 32u; ++b) {
+        uint16_t dh = 0u;
+        std::memcpy(&dh, src + b * 34u, 2u);
+        const float d = e2e_f16_to_f32(dh);
+        const int8_t * qs = reinterpret_cast<const int8_t *>(src + b * 34u + 2u);
+        for (uint32_t j = 0; j < 32u; ++j) dst[b * 32u + j] = d * static_cast<float>(qs[j]);
+    }
+}
+
+static void e2e_pack_q4_asym32(const float * src, uint32_t h, uint8_t * dst) {
+    double sum_abs = 0.0;
+    for (uint32_t i = 0; i < h; ++i) sum_abs += std::fabs(src[i]);
+    const float thr = static_cast<float>(2.2 * sum_abs / static_cast<double>(h));
+    float top_abs[32]{};
+    uint16_t top_idx[32]{};
+    uint32_t cnt = 0, min_pos = 0;
+    float min_val = 0.0f;
+    for (uint32_t i = 0; i < h; ++i) {
+        const float a = std::fabs(src[i]);
+        if (a <= thr) continue;
+        if (cnt < 32u) {
+            top_abs[cnt] = a; top_idx[cnt] = static_cast<uint16_t>(i);
+            if (cnt == 0u || a < min_val) { min_val = a; min_pos = cnt; }
+            ++cnt;
+        } else if (a > min_val) {
+            top_abs[min_pos] = a; top_idx[min_pos] = static_cast<uint16_t>(i);
+            min_val = top_abs[0]; min_pos = 0u;
+            for (uint32_t k = 1u; k < 32u; ++k) {
+                if (top_abs[k] < min_val) { min_val = top_abs[k]; min_pos = k; }
+            }
+        }
+    }
+    const uint32_t n_blk = h / 32u;
+    uint32_t mask[128]{};
+    uint8_t * ot = dst + n_blk * 20u;
+    for (uint32_t k = 0; k < 32u; ++k) {
+        uint16_t idx_k = 0xFFFFu, vh = 0u;
+        if (k < cnt) {
+            idx_k = top_idx[k];
+            vh = e2e_f32_to_f16(src[idx_k]);
+            mask[idx_k >> 5] |= (1u << (idx_k & 31u));
+        }
+        std::memcpy(ot + k * 4u, &idx_k, 2u);
+        std::memcpy(ot + k * 4u + 2u, &vh, 2u);
+    }
+    for (uint32_t b = 0; b < n_blk; ++b) {
+        float vp[32];
+        const uint32_t m = mask[b];
+        float sum = 0.0f; uint32_t n_in = 0u;
+        for (uint32_t j = 0; j < 32u; ++j) if (!(m & (1u << j))) { sum += src[b * 32u + j]; ++n_in; }
+        const float rep = (n_in > 0u) ? (sum / static_cast<float>(n_in)) : 0.0f;
+        for (uint32_t j = 0; j < 32u; ++j) vp[j] = (m & (1u << j)) ? rep : src[b * 32u + j];
+        float fmin = vp[0], fmax = vp[0];
+        for (uint32_t j = 1; j < 32u; ++j) { fmin = std::min(fmin, vp[j]); fmax = std::max(fmax, vp[j]); }
+        const uint16_t mn_h = e2e_f32_to_f16(fmin);
+        const float mn_ex = e2e_f16_to_f32(mn_h);
+        const float span = std::max(0.0f, fmax - mn_ex);
+        const uint16_t d_h = e2e_f32_to_f16(span / 15.0f);
+        const float d_ex = e2e_f16_to_f32(d_h);
+        const float id = (d_ex > 0.0f) ? (1.0f / d_ex) : 0.0f;
+        uint8_t * ob = dst + b * 20u;
+        std::memcpy(ob, &mn_h, 2u);
+        std::memcpy(ob + 2u, &d_h, 2u);
+        for (uint32_t j = 0; j < 16u; ++j) {
+            const int32_t q0 = std::max(0, std::min(15, static_cast<int32_t>(std::nearbyint((vp[2u * j] - mn_ex) * id))));
+            const int32_t q1 = std::max(0, std::min(15, static_cast<int32_t>(std::nearbyint((vp[2u * j + 1u] - mn_ex) * id))));
+            ob[4u + j] = static_cast<uint8_t>(q0 | (q1 << 4));
+        }
+    }
+}
+
+static void e2e_unpack_q4_asym32(const uint8_t * src, uint32_t h, float * dst) {
+    const uint32_t n_blk = h / 32u;
+    for (uint32_t b = 0; b < n_blk; ++b) {
+        const uint8_t * sb = src + b * 20u;
+        uint16_t mn_h = 0u, d_h = 0u;
+        std::memcpy(&mn_h, sb, 2u);
+        std::memcpy(&d_h, sb + 2u, 2u);
+        const float mn = e2e_f16_to_f32(mn_h), d = e2e_f16_to_f32(d_h);
+        for (uint32_t j = 0; j < 16u; ++j) {
+            dst[b * 32u + 2u * j] = mn + d * static_cast<float>(sb[4u + j] & 0xFu);
+            dst[b * 32u + 2u * j + 1u] = mn + d * static_cast<float>(sb[4u + j] >> 4);
+        }
+    }
+    const uint8_t * ot = src + n_blk * 20u;
+    for (uint32_t k = 0; k < 32u; ++k) {
+        uint16_t idx_k = 0u, vh = 0u;
+        std::memcpy(&idx_k, ot + k * 4u, 2u);
+        std::memcpy(&vh, ot + k * 4u + 2u, 2u);
+        if (idx_k != 0xFFFFu && idx_k < h) dst[idx_k] = e2e_f16_to_f32(vh);
+    }
+}
+
+static void test_q4_ep2_gpu_and_wire_smoke(const std::string & fix_dir) {
+    static const float kIQ4NL[16] = {
+        -127.f, -104.f, -83.f, -65.f, -49.f, -35.f, -22.f, -10.f,
+           1.f,   13.f,  25.f,  38.f,  53.f,  69.f,  89.f, 113.f
+    };
+    const uint32_t D = 256u, F = 256u, L = 2u, E = 8u;
+    const uint32_t gateBytes = F * sizeof(TestBlockIQ4XS);
+    const uint32_t upBytes = gateBytes;
+    const uint32_t downBytes = D * sizeof(TestBlockQ4K);
+    const uint32_t gateOff = 0u;
+    const uint32_t upOff = (gateBytes + 4095u) & ~4095u;
+    const uint32_t downOff = (upOff + upBytes + 4095u) & ~4095u;
+    const uint32_t dataBytes = downOff + downBytes;
+    const uint32_t fileStride = (dataBytes + 4095u) & ~4095u;
+    const uint32_t slabStride = fileStride + 4096u;
+    const float clamps[2] = { 0.0f, 7.0f };
+
+    auto fill_expert = [&](uint32_t l, uint32_t e, std::vector<uint8_t> & buf) {
+        buf.assign(fileStride, 0u);
+        auto * gp = reinterpret_cast<TestBlockIQ4XS *>(buf.data() + gateOff);
+        auto * up = reinterpret_cast<TestBlockIQ4XS *>(buf.data() + upOff);
+        auto * dp = reinterpret_cast<TestBlockQ4K *>(buf.data() + downOff);
+        for (uint32_t r = 0; r < F; ++r) {
+            gp[r].d = static_cast<__fp16>(0.0078125f * static_cast<float>(1 + ((l + e + r) % 3)));
+            gp[r].scales_h = static_cast<uint16_t>((l * 0x0924u + e * 0x1555u + r * 0x0249u) & 0xFFFFu);
+            for (int i = 0; i < 4; ++i) gp[r].scales_l[i] = static_cast<uint8_t>((40 + l * 3 + e * 5 + r * 7 + i * 11) & 0xFF);
+            for (int i = 0; i < 128; ++i) gp[r].qs[i] = static_cast<uint8_t>((l * 13 + e * 29 + r * 17 + i * 7) & 0xFF);
+            up[r].d = static_cast<__fp16>(0.0078125f * static_cast<float>(1 + ((l * 2 + e + r) % 3)));
+            up[r].scales_h = static_cast<uint16_t>((l * 0x1249u + e * 0x0B6Du + r * 0x0492u) & 0xFFFFu);
+            for (int i = 0; i < 4; ++i) up[r].scales_l[i] = static_cast<uint8_t>((48 + l * 7 + e * 3 + r * 11 + i * 5) & 0xFF);
+            for (int i = 0; i < 128; ++i) up[r].qs[i] = static_cast<uint8_t>((l * 31 + e * 19 + r * 23 + i * 13) & 0xFF);
+        }
+        for (uint32_t r = 0; r < D; ++r) {
+            dp[r].d = static_cast<__fp16>(0.00390625f * static_cast<float>(1 + ((l + e + r) % 3)));
+            dp[r].dmin = static_cast<__fp16>(0.001953125f * static_cast<float>(1 + ((l + r) & 1)));
+            for (int i = 0; i < 12; ++i) dp[r].scales[i] = static_cast<uint8_t>((3 + l * 2 + e * 5 + r * 3 + i * 7) & 0x3F);
+            for (int i = 0; i < 128; ++i) dp[r].qs[i] = static_cast<uint8_t>((l * 7 + e * 17 + r * 29 + i * 11) & 0xFF);
+        }
+    };
+
+    auto ref_dot_iq = [&](const uint8_t * exp_buf, uint32_t off, uint32_t r, const float * x) -> float {
+        const auto & b = reinterpret_cast<const TestBlockIQ4XS *>(exp_buf + off)[r];
+        float sum = 0.0f;
+        for (int ib32 = 0; ib32 < 8; ++ib32) {
+            const uint32_t sl = b.scales_l[ib32 >> 1], sh = b.scales_h;
+            const int32_t ls = static_cast<int32_t>(((sl >> (4u * (ib32 & 1))) & 0xFu) | (((sh >> (2u * ib32)) & 0x3u) << 4));
+            const float d0 = static_cast<float>(b.d) * static_cast<float>(ls - 32);
+            const uint8_t * qp = b.qs + 16 * ib32;
+            const float * xs = x + 32 * ib32;
+            float sub = 0.0f;
+            for (int j = 0; j < 16; ++j) {
+                sub += kIQ4NL[qp[j] & 0xFu] * xs[j];
+                sub += kIQ4NL[(qp[j] >> 4) & 0xFu] * xs[16 + j];
+            }
+            sum += d0 * sub;
+        }
+        return sum;
+    };
+
+    auto ref_dot_q4 = [&](const uint8_t * exp_buf, uint32_t off, uint32_t r, const float * x) -> float {
+        const auto & b = reinterpret_cast<const TestBlockQ4K *>(exp_buf + off)[r];
+        float sum = 0.0f;
+        for (int hsb = 0; hsb < 16; ++hsb) {
+            const int il = hsb & 15, is = (il >> 2) * 2, il2 = il & 3, k = il2 >> 1;
+            const uint32_t shift = (il2 < 2) ? 0u : 4u;
+            const int qs_off = (il >> 2) * 32 + 16 * (il & 1);
+            const uint8_t sc0 = (is < 4) ? (b.scales[is + k] & 63u) : ((b.scales[is + 4 + k] & 0xFu) | ((b.scales[is - 4 + k] & 0xC0u) >> 2));
+            const uint8_t sc1 = (is < 4) ? (b.scales[is + 4 + k] & 63u) : ((b.scales[is + 4 + k] >> 4) | ((b.scales[is + k] & 0xC0u) >> 2));
+            const float dl = static_cast<float>(b.d) * static_cast<float>(sc0);
+            const float ml = static_cast<float>(b.dmin) * static_cast<float>(sc1);
+            const float * xs = x + hsb * 16;
+            for (int t = 0; t < 16; ++t) {
+                const float q = static_cast<float>((b.qs[qs_off + t] >> shift) & 0xFu);
+                sum += dl * q * xs[t] - ml * xs[t];
+            }
+        }
+        return sum;
+    };
+
+    // 7a: Build 2-slab Q4EP v1 test pack (layer 0 omits expert 7 -> CSYNC mask 0x7F, layer 1 0xFF).
+    const std::string pack_dir = "/tmp/q4_ep2_test_pack";
+    (void)mkdir(pack_dir.c_str(), 0755);
+    std::vector<std::vector<uint8_t>> exp_raw(static_cast<size_t>(L) * E);
+    std::vector<MochiQ4EPPinRec> recs;
+    std::vector<uint8_t> pack_bytes[2];
+    CC_SHA256_CTX pctx[2];
+    CC_SHA256_Init(&pctx[0]);
+    CC_SHA256_Init(&pctx[1]);
+    uint32_t layer_local[2] = { 0u, 0u };
+    for (uint32_t l = 0; l < L; ++l) {
+        for (uint32_t e = 0; e < E; ++e) {
+            if (l == 0u && e == 7u) continue;
+            fill_expert(l, e, exp_raw[static_cast<size_t>(l) * E + e]);
+            const uint16_t pid = static_cast<uint16_t>(e & 1u);
+            const uint64_t foff = pack_bytes[pid].size();
+            const auto & eb = exp_raw[static_cast<size_t>(l) * E + e];
+            pack_bytes[pid].insert(pack_bytes[pid].end(), eb.begin(), eb.end());
+            CC_SHA256_Update(&pctx[pid], eb.data(), static_cast<CC_LONG>(eb.size()));
+            recs.push_back({ static_cast<uint16_t>(l), static_cast<uint16_t>(e), pid, 0u, foff });
+            ++layer_local[l];
+        }
+    }
+    MochiQ4EPPackDesc pdescs[2]{};
+    for (int p = 0; p < 2; ++p) {
+        pdescs[p].file_size = pack_bytes[p].size();
+        pdescs[p].n_records = pack_bytes[p].size() / fileStride;
+        CC_SHA256_Final(pdescs[p].sha256, &pctx[p]);
+        const std::string ppath = pack_dir + "/q4ep_pack_" + std::to_string(p) + ".bin";
+        const int fd = open(ppath.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        require_or_fail(fd >= 0 && e2e_write_all_fd(fd, pack_bytes[p].data(), pack_bytes[p].size()), "test7 write pack failed");
+        close(fd);
+    }
+    MochiQ4EPLayerDesc ldescs[2]{};
+    for (uint32_t l = 0; l < L; ++l) {
+        ldescs[l].gate_type = MOCHI_Q4EP_GGML_IQ4_XS;
+        ldescs[l].up_type = MOCHI_Q4EP_GGML_IQ4_XS;
+        ldescs[l].down_type = MOCHI_Q4EP_GGML_Q4_K;
+        ldescs[l].n_local = static_cast<uint16_t>(layer_local[l]);
+        ldescs[l].gate_bytes = gateBytes;
+        ldescs[l].up_bytes = upBytes;
+        ldescs[l].down_bytes = downBytes;
+        ldescs[l].gate_off = gateOff;
+        ldescs[l].up_off = upOff;
+        ldescs[l].down_off = downOff;
+        ldescs[l].data_bytes = dataBytes;
+        ldescs[l].file_stride = fileStride;
+        ldescs[l].slab_stride = slabStride;
+        ldescs[l].clamp_f32 = clamps[l];
+        ldescs[l].first_rec_idx = (l == 0u) ? 0u : layer_local[0];
+        ldescs[l].act_kind = (clamps[l] > 0.0f) ? 1u : 0u;
+    }
+    std::vector<uint8_t> table_buf;
+    const auto append_bytes = [&](const void * p, size_t n) {
+        const auto * b = static_cast<const uint8_t *>(p);
+        table_buf.insert(table_buf.end(), b, b + n);
+    };
+    append_bytes(ldescs, sizeof(ldescs));
+    append_bytes(recs.data(), recs.size() * sizeof(MochiQ4EPPinRec));
+    append_bytes(pdescs, sizeof(pdescs));
+    MochiQ4EPManifestHdr mh{};
+    std::memcpy(mh.magic, "Q4EP", 4u);
+    mh.ver = 1u;
+    mh.n_layers = L;
+    mh.n_experts = E;
+    mh.d_model = D;
+    mh.d_ff = F;
+    mh.top_k = 8u;
+    mh.vocab_size = MOCHI_EP2_QWEN4_VOCAB;
+    mh.n_packs = 2u;
+    mh.n_pinned_total = static_cast<uint32_t>(recs.size());
+    mh.file_align = 4096u;
+    mh.slab_guard_bytes = 64u;
+    mh.desc_off = sizeof(MochiQ4EPManifestHdr);
+    mh.rec_off = static_cast<uint32_t>(mh.desc_off + sizeof(ldescs));
+    mh.pack_tbl_off = static_cast<uint32_t>(mh.rec_off + recs.size() * sizeof(MochiQ4EPPinRec));
+    CC_SHA256(table_buf.data(), static_cast<CC_LONG>(table_buf.size()), mh.hdr_table_sha256);
+
+    const std::string mpath = pack_dir + "/q4ep_manifest.bin";
+    {
+        MochiQ4EPManifestHdr bad_mh = mh;
+        bad_mh.hdr_table_sha256[0] ^= 0xFFu;
+        const int fd = open(mpath.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        require_or_fail(fd >= 0 && e2e_write_all_fd(fd, &bad_mh, sizeof(bad_mh)) && e2e_write_all_fd(fd, table_buf.data(), table_buf.size()), "test7 write bad manifest failed");
+        close(fd);
+        require_or_fail(mochi_ep2_load_q4_pack(pack_dir.c_str(), 1) != 0, "test7 tampered manifest did not fail closed");
+    }
+    {
+        const int fd = open(mpath.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        require_or_fail(fd >= 0 && e2e_write_all_fd(fd, &mh, sizeof(mh)) && e2e_write_all_fd(fd, table_buf.data(), table_buf.size()), "test7 write valid manifest failed");
+        close(fd);
+    }
+
+    // 7b: Direct multi-slab GPU parity (clamp=0.0 and clamp=7.0, ragged tokens incl. 0-pair tok 1).
+    const uint32_t nTok = 4u;
+    const std::vector<MochiQ4EP2Pair> pairs = {
+        { 0u, 0, 0.40f }, { 0u, 1, 0.35f }, { 0u, 2, 0.25f },
+        { 2u, 0, 0.60f }, { 2u, 3, 0.40f },
+        { 3u, 5, 1.00f },
+    };
+    std::vector<float> x_in(static_cast<size_t>(nTok) * D, 0.0f);
+    for (uint32_t t = 0; t < nTok; ++t) {
+        for (uint32_t i = 0; i < D; ++i) {
+            x_in[t * D + i] = static_cast<float>(((static_cast<int>(t * 17u + i * 29u) % 25) - 12));
+        }
+    }
+    auto run_cpu_ref = [&](uint32_t l, const std::vector<float> & xin, std::vector<float> & yout) {
+        yout.assign(static_cast<size_t>(nTok) * D, 0.0f);
+        std::vector<float> mid(F, 0.0f);
+        for (const auto & pr : pairs) {
+            const auto & eraw = exp_raw[static_cast<size_t>(l) * E + static_cast<uint32_t>(pr.expert_id)];
+            const float * xt = xin.data() + static_cast<size_t>(pr.tok_idx) * D;
+            for (uint32_t r = 0; r < F; ++r) {
+                float g = ref_dot_iq(eraw.data(), gateOff, r, xt);
+                float u = ref_dot_iq(eraw.data(), upOff, r, xt);
+                if (clamps[l] > 0.0f) {
+                    if (g > clamps[l]) g = clamps[l];
+                    if (u > clamps[l]) u = clamps[l];
+                    else if (u < -clamps[l]) u = -clamps[l];
+                }
+                const float ng = std::max(-80.0f, std::min(80.0f, -g));
+                mid[r] = (g / (1.0f + std::exp(ng))) * u;
+            }
+            for (uint32_t r = 0; r < D; ++r) {
+                yout[static_cast<size_t>(pr.tok_idx) * D + r] += pr.weight * ref_dot_q4(eraw.data(), downOff, r, mid.data());
+            }
+        }
+    };
+
+    float max_err_c0 = 0.0f, max_err_c7 = 0.0f;
+    @autoreleasepool {
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        require_or_fail(dev != nil, "test7 MTLDevice nil");
+        require_or_fail(mochi_q4_ep2_post_init((__bridge void *)dev) == 0 && mochi_q4_ep2_post_is_ready() == 1,
+                        "test7 mochi_q4_ep2_post_init failed");
+        id<MTLBuffer> s0 = [dev newBufferWithLength:static_cast<size_t>(8u) * slabStride options:MTLResourceStorageModeShared];
+        id<MTLBuffer> s1 = [dev newBufferWithLength:static_cast<size_t>(8u) * slabStride options:MTLResourceStorageModeShared];
+        require_or_fail(s0 != nil && s1 != nil, "test7 slab alloc failed");
+        uint32_t cur[2] = { 0u, 0u };
+        std::vector<MochiQ4ExpLoc> elocs(static_cast<size_t>(L) * E, MochiQ4ExpLoc{ 0u, 0u });
+        for (const auto & r : recs) {
+            const uint32_t pid = r.pack_id;
+            const uint32_t off = cur[pid];
+            cur[pid] += slabStride;
+            uint8_t * dst = static_cast<uint8_t *>((pid == 0u ? s0 : s1).contents) + off;
+            const auto & eb = exp_raw[static_cast<size_t>(r.layer) * E + r.expert_id];
+            std::memcpy(dst, eb.data(), eb.size());
+            std::memset(dst + eb.size(), 0, slabStride - eb.size());
+            elocs[static_cast<size_t>(r.layer) * E + r.expert_id] = { off, pid };
+        }
+        void * slabs[2] = { (__bridge void *)s0, (__bridge void *)s1 };
+        for (uint32_t l = 0; l < L; ++l) {
+            MochiQ4EP2LayerDesc gld = { D, F, E, gateOff, upOff, downOff, gateBytes, upBytes, downBytes, clamps[l] };
+            std::vector<float> ygpu(static_cast<size_t>(nTok) * D, 123.0f), yref;
+            uint32_t gus = 0u;
+            require_or_fail(mochi_q4_ep2_exec_layer_gpu(&gld, slabs, 2u, elocs.data() + static_cast<size_t>(l) * E,
+                                                        nTok, static_cast<uint32_t>(pairs.size()), pairs.data(),
+                                                        x_in.data(), ygpu.data(), &gus) == 0,
+                            "test7 mochi_q4_ep2_exec_layer_gpu failed");
+            run_cpu_ref(l, x_in, yref);
+            float merr = 0.0f;
+            for (size_t i = 0; i < yref.size(); ++i) {
+                require_or_fail(std::isfinite(ygpu[i]), "test7 non-finite GPU output");
+                merr = std::max(merr, std::fabs(ygpu[i] - yref[i]));
+            }
+            for (uint32_t i = 0; i < D; ++i) {
+                require_or_fail(ygpu[static_cast<size_t>(D) + i] == 0.0f, "test7 zero-pair tok 1 not zero");
+            }
+            if (l == 0u) max_err_c0 = merr;
+            else max_err_c7 = merr;
+        }
+    }
+    require_or_fail(max_err_c0 < 1e-2f && max_err_c7 < 1e-2f, "test7 GPU parity diverged");
+    std::fprintf(stderr, "ep2_gpu_parity_ok=1 ep2_clamp0_err=%.6f ep2_clamp7_err=%.6f\n", max_err_c0, max_err_c7);
+
+    // 7c: Live loopback wire smoke (TCP 49732 + UDP 49733).
+    require_or_fail(mochi_ep2_load_q4_pack(pack_dir.c_str(), 1) == 0 && mochi_ep2_has_loaded_pack() == 1,
+                    "test7 mochi_ep2_load_q4_pack failed");
+    require_or_fail(mochi_ep2_set_model_dir(fix_dir.c_str()) == 0, "test7 set_model_dir failed");
+    require_or_fail(mochi_ep2_set_bind_mode(0) == 0, "test7 set_bind_mode failed");
+    mochi_ep2_clear_secret();
+    const uint16_t tcp_p = 49732u, udp_p = 49733u;
+    require_or_fail(mochi_ep2_server_start_ex(tcp_p, udp_p) == 0, "test7 server_start_ex failed");
+
+    const std::string secret_str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    auto make_hello = [&](uint8_t nonce_seed, MochiEP2HelloReq & hr) {
+        std::memset(&hr, 0, sizeof(hr));
+        for (int i = 0; i < 32; ++i) hr.nonce[i] = static_cast<uint8_t>(nonce_seed + i);
+        hr.vocab_size = MOCHI_EP2_QWEN4_VOCAB;
+        hr.n_layers = static_cast<uint16_t>(L);
+        hr.n_experts = static_cast<uint16_t>(E);
+        hr.hidden_dim = static_cast<uint16_t>(D);
+        uint8_t mac_in[5 + 32 + 4 + 2];
+        std::memcpy(mac_in, "MEP2|", 5);
+        std::memcpy(mac_in + 5, hr.nonce, 32);
+        std::memcpy(mac_in + 37, &hr.vocab_size, 4);
+        std::memcpy(mac_in + 41, &hr.n_layers, 2);
+        CCHmac(kCCHmacAlgSHA256, secret_str.data(), secret_str.size(), mac_in, sizeof(mac_in), hr.hmac_sha256);
+    };
+
+    // Empty secret must reject HELLO.
+    {
+        const int c0 = e2e_tcp_connect_lo(tcp_p);
+        require_or_fail(c0 >= 0, "test7 connect empty-secret failed");
+        MochiEP2HelloReq hr{};
+        make_hello(1u, hr);
+        require_or_fail(e2e_send_frame(c0, EP2_OP_HELLO_REQ, 1u, &hr, sizeof(hr)), "test7 send empty-secret hello failed");
+        MochiEP2Header ah{}; std::vector<uint8_t> ap;
+        require_or_fail(e2e_recv_frame(c0, ah, ap) && ah.opcode == EP2_OP_ERROR, "test7 empty secret did not return ERROR");
+        close(c0);
+    }
+
+    require_or_fail(mochi_ep2_set_secret(reinterpret_cast<const uint8_t *>(secret_str.data()), secret_str.size()) == 0,
+                    "test7 set_secret failed");
+    const int cfd = e2e_tcp_connect_lo(tcp_p);
+    require_or_fail(cfd >= 0, "test7 connect tcp failed");
+    MochiEP2HelloReq hr1{};
+    make_hello(0x20u, hr1);
+    require_or_fail(e2e_send_frame(cfd, EP2_OP_HELLO_REQ, 1u, &hr1, sizeof(hr1)), "test7 send hello failed");
+    MochiEP2Header ah{}; std::vector<uint8_t> ap;
+    require_or_fail(e2e_recv_frame(cfd, ah, ap) && ah.opcode == EP2_OP_HELLO_ACK && ap.size() == sizeof(MochiEP2HelloAck),
+                    "test7 hello ack invalid");
+    MochiEP2HelloAck hack{};
+    std::memcpy(&hack, ap.data(), sizeof(hack));
+    require_or_fail(hack.hot_cache_slots == recs.size() && hack.reserved[0] == MOCHI_EP2_CORE_CAPS &&
+                    hack.reserved[1] == (MOCHI_EP2_CAP2_RSP_FRAG | MOCHI_EP2_CAP2_SEQ_DEDUP),
+                    "test7 hello ack caps/slots mismatch");
+    uint8_t ack_in[9 + 32], exp_ack[32];
+    std::memcpy(ack_in, "MEP2_ACK|", 9);
+    std::memcpy(ack_in + 9, hr1.nonce, 32);
+    CCHmac(kCCHmacAlgSHA256, secret_str.data(), secret_str.size(), ack_in, sizeof(ack_in), exp_ack);
+    require_or_fail(std::memcmp(exp_ack, hack.hmac_sha256, 32) == 0, "test7 hello ack HMAC mismatch");
+
+    // Replayed nonce must be rejected without dropping active session.
+    {
+        const int cr = e2e_tcp_connect_lo(tcp_p);
+        require_or_fail(cr >= 0, "test7 connect replay failed");
+        require_or_fail(e2e_send_frame(cr, EP2_OP_HELLO_REQ, 1u, &hr1, sizeof(hr1)), "test7 send replay hello failed");
+        MochiEP2Header rh{}; std::vector<uint8_t> rp;
+        require_or_fail(e2e_recv_frame(cr, rh, rp) && rh.opcode == EP2_OP_ERROR, "test7 replayed nonce did not return ERROR");
+        close(cr);
+        require_or_fail(mochi_ep2_is_connected() == 1, "test7 active session dropped by failed replay");
+    }
+
+    // CSYNC echo on TCP.
+    const uint8_t cs_req[2] = { 0u, 0u };
+    require_or_fail(e2e_send_frame(cfd, EP2_OP_CACHE_SYNC, 2u, cs_req, 2u), "test7 tcp csync send failed");
+    MochiEP2Header ch{}; std::vector<uint8_t> cp;
+    require_or_fail(e2e_recv_frame(cfd, ch, cp) && ch.opcode == EP2_OP_CACHE_SYNC && cp.size() == 2u &&
+                    cp[0] == 0x7Fu && cp[1] == 0xFFu, "test7 tcp csync mismatch");
+
+    // TCP 0x0022 codecs check (FP16, Q8_ACT|Q8_OUT, Q4_ACT|Q4_OUT) on layer 1 (clamp=7.0).
+    auto build_batch_pay = [&](uint16_t flags, std::vector<uint8_t> & pay) {
+        MochiEP2BatchReqHdr bh = { 1u, static_cast<uint16_t>(nTok), static_cast<uint16_t>(pairs.size()), flags };
+        pay.clear();
+        const auto * bhp = reinterpret_cast<const uint8_t *>(&bh);
+        pay.insert(pay.end(), bhp, bhp + sizeof(bh));
+        for (const auto & pr : pairs) {
+            MochiEP2BatchPair bp = { pr.tok_idx, pr.expert_id, pr.weight };
+            const auto * bpp = reinterpret_cast<const uint8_t *>(&bp);
+            pay.insert(pay.end(), bpp, bpp + sizeof(bp));
+        }
+        for (uint32_t t = 0; t < nTok; ++t) {
+            const float * xt = x_in.data() + static_cast<size_t>(t) * D;
+            if (flags & MOCHI_EP2_FLAG_Q4_ACT) {
+                uint8_t tmp[D / 32u * 20u + 128u];
+                e2e_pack_q4_asym32(xt, D, tmp);
+                pay.insert(pay.end(), tmp, tmp + sizeof(tmp));
+            } else if (flags & MOCHI_EP2_FLAG_Q8_ACT) {
+                uint8_t tmp[D + 4u];
+                e2e_pack_q8_256(xt, D, tmp);
+                pay.insert(pay.end(), tmp, tmp + sizeof(tmp));
+            } else {
+                for (uint32_t i = 0; i < D; ++i) {
+                    const uint16_t h = e2e_f32_to_f16(xt[i]);
+                    pay.push_back(static_cast<uint8_t>(h & 0xFFu));
+                    pay.push_back(static_cast<uint8_t>(h >> 8));
+                }
+            }
+        }
+    };
+    std::vector<float> yref_l1;
+    run_cpu_ref(1u, x_in, yref_l1);
+    float max_ref = 1.0f;
+    for (float v : yref_l1) max_ref = std::max(max_ref, std::fabs(v));
+    std::vector<uint8_t> fp16_pay, fp16_tcp_rsp_frame;
+    const uint16_t base_flags = MOCHI_EP2_FLAG_HITMASK64 | MOCHI_EP2_FLAG_RSP_CPU_US | MOCHI_EP2_FLAG_RSP_FRAG;
+    float codec_errs[3] = { 0.0f, 0.0f, 0.0f };
+    for (int mode = 0; mode < 3; ++mode) {
+        const uint16_t fl = (mode == 0) ? base_flags
+                          : (mode == 1) ? static_cast<uint16_t>(base_flags | MOCHI_EP2_FLAG_Q8_ACT | MOCHI_EP2_FLAG_Q8_OUT)
+                          : static_cast<uint16_t>(base_flags | MOCHI_EP2_FLAG_Q4_ACT | MOCHI_EP2_FLAG_Q4_OUT);
+        std::vector<uint8_t> pay;
+        build_batch_pay(fl, pay);
+        if (mode == 0) fp16_pay = pay;
+        require_or_fail(e2e_send_frame(cfd, EP2_OP_EXPERT_BATCH_REQ, static_cast<uint32_t>(10 + mode), pay.data(), static_cast<uint32_t>(pay.size())),
+                        "test7 tcp batch send failed");
+        MochiEP2Header rh{}; std::vector<uint8_t> rp;
+        require_or_fail(e2e_recv_frame(cfd, rh, rp) && rh.opcode == EP2_OP_EXPERT_BATCH_RSP, "test7 tcp batch rsp opcode mismatch");
+        if (mode == 0) {
+            fp16_tcp_rsp_frame.resize(sizeof(rh) + rp.size());
+            std::memcpy(fp16_tcp_rsp_frame.data(), &rh, sizeof(rh));
+            std::memcpy(fp16_tcp_rsp_frame.data() + sizeof(rh), rp.data(), rp.size());
+        }
+        MochiEP2ExpertRsp er{};
+        MochiEP2ExecRspExt16 e16{};
+        std::memcpy(&er, rp.data(), sizeof(er));
+        std::memcpy(&e16, rp.data() + sizeof(er), sizeof(e16));
+        require_or_fail(er.status == 0u && e16.ext8.n_hits_total == 5u && e16.ext8.n_gpu_hits == 5u,
+                        "test7 tcp batch status/hits mismatch");
+        const uint8_t * yd = rp.data() + sizeof(er) + sizeof(e16);
+        const size_t ys = (mode == 0) ? (D * 2u) : (mode == 1 ? ((D / 32u) * 34u) : ((D / 32u) * 20u + 128u));
+        float merr = 0.0f;
+        for (uint32_t t = 0; t < nTok; ++t) {
+            std::vector<float> dec(D, 0.0f);
+            if (mode == 0) {
+                for (uint32_t i = 0; i < D; ++i) {
+                    uint16_t h = 0u;
+                    std::memcpy(&h, yd + t * ys + i * 2u, 2u);
+                    dec[i] = e2e_f16_to_f32(h);
+                }
+            } else if (mode == 1) {
+                e2e_unpack_q8_0(yd + t * ys, D, dec.data());
+            } else {
+                e2e_unpack_q4_asym32(yd + t * ys, D, dec.data());
+            }
+            for (uint32_t i = 0; i < D; ++i) {
+                merr = std::max(merr, std::fabs(dec[i] - yref_l1[t * D + i]));
+            }
+        }
+        codec_errs[mode] = merr;
+        const float max_rel = (mode == 0) ? 0.02f : (mode == 1 ? 0.10f : 0.30f);
+        require_or_fail(merr <= max_rel * max_ref + 0.05f, "test7 codec output diverged from ref");
+    }
+    std::fprintf(stderr, "ep2_fp16_err=%.6f ep2_q8_err=%.6f ep2_q4_err=%.6f max_ref=%.6f\n",
+                 codec_errs[0], codec_errs[1], codec_errs[2], max_ref);
+
+    // UDP 0x0026 out-of-order 3-frag RX (2, 0, 1 sharing seq=777) + TX frag + SEQ_DEDUP retry + UDP CSYNC.
+    const int ufd = socket(AF_INET, SOCK_DGRAM, 0);
+    require_or_fail(ufd >= 0, "test7 udp socket failed");
+    timeval utv = { 3, 0 };
+    (void)setsockopt(ufd, SOL_SOCKET, SO_RCVTIMEO, &utv, sizeof(utv));
+    sockaddr_in usa{};
+    usa.sin_family = AF_INET;
+    usa.sin_port = htons(udp_p);
+    usa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+    {
+        uint8_t csp[sizeof(MochiEP2Header) + 2u];
+        MochiEP2Header csh = { MOCHI_EP2_MAGIC, MOCHI_EP2_VERSION, EP2_OP_CACHE_SYNC, 700u, 2u };
+        std::memcpy(csp, &csh, sizeof(csh));
+        std::memcpy(csp + sizeof(csh), cs_req, 2u);
+        require_or_fail(sendto(ufd, csp, sizeof(csp), 0, reinterpret_cast<sockaddr *>(&usa), sizeof(usa)) == static_cast<ssize_t>(sizeof(csp)),
+                        "test7 udp csync send failed");
+        uint8_t crsp[64];
+        const ssize_t rn = recvfrom(ufd, crsp, sizeof(crsp), 0, nullptr, nullptr);
+        require_or_fail(rn == static_cast<ssize_t>(sizeof(csp)) && crsp[sizeof(csh)] == 0x7Fu && crsp[sizeof(csh) + 1u] == 0xFFu,
+                        "test7 udp csync mismatch");
+    }
+
+    auto send_udp_3frag_and_recv = [&](uint32_t seq, std::vector<uint8_t> & reasm_pay) {
+        const uint32_t full = static_cast<uint32_t>(fp16_pay.size());
+        const uint32_t c0 = full / 3u, c1 = full / 3u, c2 = full - c0 - c1;
+        const uint32_t offs[3] = { 0u, c0, c0 + c1 };
+        const uint32_t lens[3] = { c0, c1, c2 };
+        const uint16_t order[3] = { 2u, 0u, 1u };
+        for (int oi = 0; oi < 3; ++oi) {
+            const uint16_t fi = order[oi];
+            std::vector<uint8_t> pkt(sizeof(MochiEP2Header) + sizeof(MochiEP2FragHdr) + lens[fi]);
+            MochiEP2Header fh = { MOCHI_EP2_MAGIC, MOCHI_EP2_VERSION, EP2_OP_EXEC_FRAG, seq,
+                                  static_cast<uint32_t>(sizeof(MochiEP2FragHdr) + lens[fi]) };
+            MochiEP2FragHdr fm = { full, offs[fi], fi, 3u, EP2_OP_EXPERT_BATCH_REQ, 0u };
+            std::memcpy(pkt.data(), &fh, sizeof(fh));
+            std::memcpy(pkt.data() + sizeof(fh), &fm, sizeof(fm));
+            std::memcpy(pkt.data() + sizeof(fh) + sizeof(fm), fp16_pay.data() + offs[fi], lens[fi]);
+            require_or_fail(sendto(ufd, pkt.data(), pkt.size(), 0, reinterpret_cast<sockaddr *>(&usa), sizeof(usa)) == static_cast<ssize_t>(pkt.size()),
+                            "test7 udp frag send failed");
+        }
+        uint16_t nf = 0u, got = 0u;
+        uint32_t got_mask = 0u;
+        uint8_t rxp[2048];
+        for (;;) {
+            const ssize_t rn = recvfrom(ufd, rxp, sizeof(rxp), 0, nullptr, nullptr);
+            require_or_fail(rn >= static_cast<ssize_t>(sizeof(MochiEP2Header) + sizeof(MochiEP2FragHdr)),
+                            "test7 udp frag recv failed");
+            MochiEP2Header rh{}; MochiEP2FragHdr rm{};
+            std::memcpy(&rh, rxp, sizeof(rh));
+            std::memcpy(&rm, rxp + sizeof(rh), sizeof(rm));
+            require_or_fail(rh.opcode == EP2_OP_EXEC_FRAG && rh.seq == seq && rm.orig_opcode == EP2_OP_EXPERT_BATCH_RSP,
+                            "test7 udp frag rsp header mismatch");
+            if (nf == 0u) {
+                nf = rm.n_frags;
+                reasm_pay.assign(rm.full_payload_len, 0u);
+            }
+            const uint32_t flen = rh.payload_len - static_cast<uint32_t>(sizeof(MochiEP2FragHdr));
+            std::memcpy(reasm_pay.data() + rm.frag_offset, rxp + sizeof(rh) + sizeof(rm), flen);
+            if (!(got_mask & (1u << rm.frag_idx))) {
+                got_mask |= (1u << rm.frag_idx);
+                ++got;
+            }
+            if (got == nf) break;
+        }
+    };
+    std::vector<uint8_t> udp_rsp1, udp_rsp2;
+    send_udp_3frag_and_recv(777u, udp_rsp1);
+    send_udp_3frag_and_recv(777u, udp_rsp2); // SEQ_DEDUP cached retry on same seq.
+    require_or_fail(udp_rsp1.size() == fp16_tcp_rsp_frame.size() - sizeof(MochiEP2Header), "test7 udp rsp len mismatch");
+    const size_t y_off = sizeof(MochiEP2ExpertRsp) + sizeof(MochiEP2ExecRspExt16);
+    require_or_fail(std::memcmp(udp_rsp1.data() + y_off, fp16_tcp_rsp_frame.data() + sizeof(MochiEP2Header) + y_off,
+                                udp_rsp1.size() - y_off) == 0, "test7 udp vs tcp fp16 output mismatch");
+    require_or_fail(udp_rsp1 == udp_rsp2, "test7 SEQ_DEDUP cached reply mismatch");
+    require_or_fail(mochi_ep2_is_connected() == 1, "test7 TCP dropped after UDP frag/dedup");
+    close(ufd);
+
+    // TCP 0x0020 single-token request (cross-slab experts 0 & 1) + error-path ext16 check (absent l=0,e=7).
+    {
+        MochiEP2ExpertReq er0{};
+        er0.layer_id = 0u;
+        er0.n_tokens = 1u;
+        er0.n_assigned = 2u;
+        er0.flags = static_cast<uint16_t>(base_flags | MOCHI_EP2_FLAG_Q8_ACT | MOCHI_EP2_FLAG_Q8_OUT);
+        er0.expert_ids[0] = 0; er0.expert_ids[1] = 1;
+        er0.expert_weights[0] = 0.6f; er0.expert_weights[1] = 0.4f;
+        uint8_t q8x[D + 4u];
+        e2e_pack_q8_256(x_in.data(), D, q8x);
+        std::vector<uint8_t> p0(sizeof(er0) + sizeof(q8x));
+        std::memcpy(p0.data(), &er0, sizeof(er0));
+        std::memcpy(p0.data() + sizeof(er0), q8x, sizeof(q8x));
+        require_or_fail(e2e_send_frame(cfd, EP2_OP_EXPERT_EXEC_REQ, 20u, p0.data(), static_cast<uint32_t>(p0.size())),
+                        "test7 0x0020 send failed");
+        MochiEP2Header r0h{}; std::vector<uint8_t> r0p;
+        require_or_fail(e2e_recv_frame(cfd, r0h, r0p) && r0h.opcode == EP2_OP_EXPERT_EXEC_RSP &&
+                        r0p.size() == sizeof(MochiEP2ExpertRsp) + sizeof(MochiEP2ExecRspExt16) + ((D / 32u) * 34u),
+                        "test7 0x0020 rsp frame invalid");
+        MochiEP2ExpertRsp rs0{}; std::memcpy(&rs0, r0p.data(), sizeof(rs0));
+        require_or_fail(rs0.status == 0u, "test7 0x0020 status != 0");
+
+        er0.expert_ids[1] = 7; // absent on layer 0 -> expect status == 3 with full zeroed ext16
+        std::memcpy(p0.data(), &er0, sizeof(er0));
+        require_or_fail(e2e_send_frame(cfd, EP2_OP_EXPERT_EXEC_REQ, 21u, p0.data(), static_cast<uint32_t>(p0.size())),
+                        "test7 0x0020 miss send failed");
+        MochiEP2Header meh{}; std::vector<uint8_t> mep;
+        require_or_fail(e2e_recv_frame(cfd, meh, mep) && meh.opcode == EP2_OP_EXPERT_EXEC_RSP &&
+                        mep.size() == sizeof(MochiEP2ExpertRsp) + sizeof(MochiEP2ExecRspExt16),
+                        "test7 error-path ext16 length mismatch");
+        MochiEP2ExpertRsp mers{}; std::memcpy(&mers, mep.data(), sizeof(mers));
+        require_or_fail(mers.status == 3u, "test7 missing expert did not return status=3");
+    }
+
+    // PING_BENCH invoking mochi_mtlio_bench_qwen4_io + echo verification.
+    {
+        MochiEP2BenchReq breq = { 1024u, 4u, 2u, 0u };
+        std::vector<uint8_t> bpay(sizeof(breq) + 1024u, 0u);
+        std::memcpy(bpay.data(), &breq, sizeof(breq));
+        for (size_t i = 0; i < 1024u; ++i) bpay[sizeof(breq) + i] = static_cast<uint8_t>((i * 37u + 11u) & 0xFFu);
+        require_or_fail(e2e_send_frame(cfd, EP2_OP_PING_BENCH, 900u, bpay.data(), static_cast<uint32_t>(bpay.size())),
+                        "test7 ping_bench send failed");
+        MochiEP2Header ph{}; std::vector<uint8_t> pp;
+        require_or_fail(e2e_recv_frame(cfd, ph, pp) && ph.opcode == EP2_OP_PONG_BENCH &&
+                        pp.size() == sizeof(MochiEP2BenchRsp) + 1024u, "test7 pong_bench frame invalid");
+        MochiEP2BenchRsp brsp{};
+        std::memcpy(&brsp, pp.data(), sizeof(brsp));
+        require_or_fail(brsp.mtlio_reads_done == 4u &&
+                        std::memcmp(pp.data() + sizeof(brsp), bpay.data() + sizeof(breq), 1024u) == 0,
+                        "test7 pong_bench reads/echo mismatch");
+    }
+
+    close(cfd);
+    mochi_ep2_server_stop();
+    mochi_ep2_clear_secret();
+    require_or_fail(mochi_ep2_is_connected() == 0 && mochi_ep2_has_loaded_pack() == 0,
+                    "test7 stop did not clean state");
+    (void)unlink((pack_dir + "/q4ep_manifest.bin").c_str());
+    (void)unlink((pack_dir + "/q4ep_pack_0.bin").c_str());
+    (void)unlink((pack_dir + "/q4ep_pack_1.bin").c_str());
+    (void)rmdir(pack_dir.c_str());
+    std::fprintf(stderr, "test7 ep2_gpu_parity_ok=1 ep2_wire_smoke_ok=1 ep2_frag_dedup_ok=1 ep2_codecs_ok=1\n");
 }
 
 int main(int argc, char ** argv) {
@@ -851,6 +1645,9 @@ int main(int argc, char ** argv) {
     require_or_fail(rc_ok == 0 && st_cn.generated > 0 && !out_after_cn.empty(), "test6 cancel_rollback follow-up failed");
     ds4_close(s_cn);
     std::fprintf(stderr, "test6 ring_unmask_ok=1 pop_oldest_zc_ok=1 cancel_rollback_ok=1\n");
+
+    std::fprintf(stderr, "\n=== TEST 7: Qwen4 EP=2 multi-slab GPU parity + wire/frag/dedup/codecs ===\n");
+    test_q4_ep2_gpu_and_wire_smoke(fix_dir);
 
     mochi_mtlio_shutdown();
     std::fprintf(stderr, "\nMETAL_E2E_ALL_PASS=1\n");

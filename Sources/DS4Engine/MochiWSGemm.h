@@ -14,6 +14,7 @@ extern "C" {
 #define MOCHI_Q4_WS_MAX_BUCKETS 128
 #define MOCHI_Q4_WS_MAX_PAIRS   16
 #define MOCHI_Q4_WS_T1_BUFS     16
+#define MOCHI_Q4_WS_MAX_SLABS   19 // buf_id 0..18: src0_fb, stg_buf, t2_buf, t1_0..t1_15
 
 typedef struct MochiQ4ExpLoc {
     uint32_t byte_off;
@@ -48,11 +49,57 @@ typedef struct MochiQ4WSKargs {
     uint64_t dst_nb2;
 } MochiQ4WSKargs;
 
+typedef struct MochiQ4EP2SwiGLUArgs {
+    uint32_t n_elems;
+    float    clamp_f32;
+    uint32_t pad0;
+    uint32_t pad1;
+} MochiQ4EP2SwiGLUArgs;
+
+typedef struct MochiQ4EP2ReduceArgs {
+    uint32_t n_tok;
+    uint32_t ne20;
+    uint32_t d_model;
+    uint32_t accum;
+} MochiQ4EP2ReduceArgs;
+
+typedef struct MochiQ4EP2TokReduce {
+    uint32_t count;
+    uint32_t pad0;
+    uint32_t pad1;
+    uint32_t pad2;
+    float    weights[MOCHI_Q4_WS_MAX_PAIRS];
+} MochiQ4EP2TokReduce;
+
+typedef struct MochiQ4EP2Pair {
+    uint16_t tok_idx;
+    int16_t  expert_id;
+    float    weight;
+} MochiQ4EP2Pair;
+
+typedef struct MochiQ4EP2LayerDesc {
+    uint32_t d_model;
+    uint32_t d_ff;
+    uint32_t n_experts;
+    uint32_t gate_off;
+    uint32_t up_off;
+    uint32_t down_off;
+    uint32_t gate_bytes;
+    uint32_t up_bytes;
+    uint32_t down_bytes;
+    float    clamp_f32;
+} MochiQ4EP2LayerDesc;
+
 #ifdef __cplusplus
 static_assert(sizeof(MochiQ4ExpLoc) == 8, "MochiQ4ExpLoc size mismatch");
 static_assert(sizeof(MochiQ4WSBucket) == 72, "MochiQ4WSBucket size mismatch");
 static_assert(sizeof(MochiQ4WSBucketTable) == 9224, "MochiQ4WSBucketTable size mismatch");
 static_assert(sizeof(MochiQ4WSKargs) == 88, "MochiQ4WSKargs size mismatch");
+static_assert(sizeof(MochiQ4EP2SwiGLUArgs) == 16, "MochiQ4EP2SwiGLUArgs size mismatch");
+static_assert(sizeof(MochiQ4EP2ReduceArgs) == 16, "MochiQ4EP2ReduceArgs size mismatch");
+static_assert(sizeof(MochiQ4EP2TokReduce) == 80, "MochiQ4EP2TokReduce size mismatch");
+static_assert(sizeof(MochiQ4EP2Pair) == 8, "MochiQ4EP2Pair size mismatch");
+static_assert(sizeof(MochiQ4EP2LayerDesc) == 40, "MochiQ4EP2LayerDesc size mismatch");
 static_assert(offsetof(MochiQ4WSKargs, ne00) == 0, "kargs.ne00");
 static_assert(offsetof(MochiQ4WSKargs, ne01) == 4, "kargs.ne01");
 static_assert(offsetof(MochiQ4WSKargs, ne02) == 8, "kargs.ne02");
@@ -71,6 +118,11 @@ _Static_assert(sizeof(MochiQ4ExpLoc) == 8, "MochiQ4ExpLoc size mismatch");
 _Static_assert(sizeof(MochiQ4WSBucket) == 72, "MochiQ4WSBucket size mismatch");
 _Static_assert(sizeof(MochiQ4WSBucketTable) == 9224, "MochiQ4WSBucketTable size mismatch");
 _Static_assert(sizeof(MochiQ4WSKargs) == 88, "MochiQ4WSKargs size mismatch");
+_Static_assert(sizeof(MochiQ4EP2SwiGLUArgs) == 16, "MochiQ4EP2SwiGLUArgs size mismatch");
+_Static_assert(sizeof(MochiQ4EP2ReduceArgs) == 16, "MochiQ4EP2ReduceArgs size mismatch");
+_Static_assert(sizeof(MochiQ4EP2TokReduce) == 80, "MochiQ4EP2TokReduce size mismatch");
+_Static_assert(sizeof(MochiQ4EP2Pair) == 8, "MochiQ4EP2Pair size mismatch");
+_Static_assert(sizeof(MochiQ4EP2LayerDesc) == 40, "MochiQ4EP2LayerDesc size mismatch");
 #endif
 
 // CPU-prepack routed (tok, k) -> expert_id assignments into split-safe WS-GEMM buckets.
@@ -186,6 +238,46 @@ int32_t mochi_q4_ws_encode_ggml(
     const void * ids_host_ptr,
     void * dst_buf,     size_t dst_off,
     int32_t has_src3
+);
+
+// Initialize standalone ep2_q4_post.metallib pipelines (honors MOCHI_EP2_POST_METALLIB_PATH, then NSBundle).
+// Returns 0 on success, non-zero on failure.
+int32_t mochi_q4_ep2_post_init(void * mtl_device_ptr);
+
+// Returns 1 if EP=2 post-GEMM pipelines are initialized and ready, 0 otherwise.
+int32_t mochi_q4_ep2_post_is_ready(void);
+
+// Encode a Qwen4 WS-GEMM dispatch using a prebuilt ragged MochiQ4WSBucketTable (no dense ids grid required).
+// Returns 1 if dispatched, 0 on fail-closed validation rejection.
+int32_t mochi_q4_ws_encode_table(
+    void * mtl_encoder_ptr,
+    int32_t src0_type,
+    const MochiQ4WSKargs * args,
+    void * src0_fb_buf, size_t src0_fb_off,
+    void * src1_buf, size_t src1_off,
+    const MochiQ4WSBucketTable * prebuilt_tbl,
+    void * dst_buf, size_t dst_off,
+    const MochiQ4ExpLoc * locs,
+    void * stg_buf,
+    void * t2_buf,
+    void * const * t1_bufs,
+    int32_t has_src3
+);
+
+// Execute one Qwen4 EP=2 MoE layer on Metal across multi-slab MTLBuffers (buf_id 0..18).
+// Chains gate IQ4_XS + up IQ4_XS -> SwiGLU+clamp -> down Q4_K -> weighted reduce in one command buffer per wave.
+// Returns 0 on success, non-zero on validation or GPU error.
+int32_t mochi_q4_ep2_exec_layer_gpu(
+    const MochiQ4EP2LayerDesc * ld,
+    void * const * slab_bufs,
+    uint32_t n_slabs,
+    const MochiQ4ExpLoc * exp_base_locs,
+    uint32_t n_tok,
+    uint32_t n_pairs,
+    const MochiQ4EP2Pair * pairs,
+    const float * x_in,
+    float * y_out,
+    uint32_t * out_gpu_us
 );
 #endif
 

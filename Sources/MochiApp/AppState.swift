@@ -79,7 +79,17 @@ public final class AppState: ObservableObject {
         didSet {
             UserDefaults.standard.set(pcBridgeEnabled, forKey: "mochi.pcbridge.enabled")
             if isUnlocked {
-                pcBridge.setEnabled(pcBridgeEnabled)
+                if pcBridgeEnabled {
+                    Task { @MainActor [weak self] in
+                        await self?.applyPCBridgeEnabled(true)
+                    }
+                } else {
+                    pcBridgeEpoch &+= 1
+                    pcBridge.setEnabled(false)
+                    if currentScenePhase == .active {
+                        startIdleLoopIfNeeded()
+                    }
+                }
             }
         }
     }
@@ -136,6 +146,7 @@ public final class AppState: ObservableObject {
     private var isSendingMessage = false
     private var vaultEpoch: UInt64 = 0
     private var modelEpoch: UInt64 = 0
+    private var pcBridgeEpoch: UInt64 = 0
     private var activeStreamToken: UInt64 = 0
     private var lastVaultDiskSignature: VaultDiskSignature?
     private var injectedGrowthConvID: String?
@@ -205,8 +216,14 @@ public final class AppState: ObservableObject {
         switch phase {
         case .active:
             if isUnlocked {
-                pcBridge.setEnabled(pcBridgeEnabled)
-                startIdleLoopIfNeeded()
+                if pcBridgeEnabled {
+                    Task { @MainActor [weak self] in
+                        await self?.applyPCBridgeEnabled(true)
+                    }
+                } else {
+                    pcBridge.setEnabled(false)
+                    startIdleLoopIfNeeded()
+                }
                 Task {
                     await reloadVaultIfChangedOnDisk()
                     _ = maybeRunBiologicalSleepIfDue()
@@ -220,6 +237,7 @@ public final class AppState: ObservableObject {
             }
             flushPendingVaultSaveInBackground()
         case .background:
+            pcBridgeEpoch &+= 1
             stopIdleLoop()
             if isGenerating {
                 cancelGeneration()
@@ -837,14 +855,48 @@ public final class AppState: ObservableObject {
         }
         isUnlocked = true
         awakeIdleEnabled = (((payload["state"] as? [String: Any])?["life_loop"] as? [String: Any])?["enabled"] as? Bool) ?? true
-        pcBridge.setEnabled(pcBridgeEnabled)
-        startIdleLoopIfNeeded()
+        if pcBridgeEnabled {
+            Task { @MainActor [weak self] in
+                await self?.applyPCBridgeEnabled(true)
+            }
+        } else {
+            pcBridge.setEnabled(false)
+            startIdleLoopIfNeeded()
+        }
         refreshVaultAndStorageState()
+    }
+
+    private func applyPCBridgeEnabled(_ enabled: Bool) async {
+        pcBridgeEpoch &+= 1
+        let myEpoch = pcBridgeEpoch
+        if !enabled {
+            pcBridge.setEnabled(false)
+            return
+        }
+        guard isUnlocked, currentScenePhase == .active else { return }
+        stopIdleLoop()
+        if isGenerating || isIdleGenerating {
+            cancelGeneration()
+        }
+        modelEpoch &+= 1
+        isModelLoaded = false
+        isModelLoading = false
+        cacheNeedsReload = false
+        await engine.unload()
+        guard isUnlocked, currentScenePhase == .active, pcBridgeEpoch == myEpoch, pcBridgeEnabled else { return }
+        let packDir = modelsRootURL.appendingPathComponent("q4ep_pack", isDirectory: true)
+        let manifestURL = packDir.appendingPathComponent("q4ep_manifest.bin")
+        let targetPack: URL? = FileManager.default.fileExists(atPath: manifestURL.path) ? packDir : nil
+        let ok = await pcBridge.setEnabledAsync(true, packDirectory: targetPack)
+        if !ok && pcBridgeEpoch == myEpoch {
+            modelError = pcBridge.lastBridgeEvent.isEmpty ? "Unable to start paired PC worker." : pcBridge.lastBridgeEvent
+        }
     }
 
     public func lockVault() {
         vaultEpoch &+= 1
         modelEpoch &+= 1
+        pcBridgeEpoch &+= 1
         activeStreamToken &+= 1
         let lockEpoch = vaultEpoch
 
@@ -957,6 +1009,10 @@ public final class AppState: ObservableObject {
 
     public func loadModelIfReady() async {
         guard isUnlocked, !isModelLoaded, !isModelLoading else { return }
+        guard !pcBridgeEnabled, !pcBridge.isEP2WorkerActive, mochi_ep2_has_loaded_pack() == 0 else {
+            modelError = "Paired PC worker mode is active. Turn off PC Bridge before loading the local brain."
+            return
+        }
         refreshModelStatus()
         guard let status = modelStatus, status.isReady else {
             modelError = "Brain files not installed yet. Open Settings to check storage."
@@ -975,7 +1031,12 @@ public final class AppState: ObservableObject {
                 systemPrompt: sysPrompt,
                 reasoningEffort: defaultReasoningEffort
             )
-            guard isUnlocked, vaultEpoch == loadVaultEpoch, modelEpoch == loadModelEpoch else {
+            guard isUnlocked,
+                  vaultEpoch == loadVaultEpoch,
+                  modelEpoch == loadModelEpoch,
+                  !pcBridgeEnabled,
+                  !pcBridge.isEP2WorkerActive,
+                  mochi_ep2_has_loaded_pack() == 0 else {
                 if modelEpoch == loadModelEpoch {
                     isModelLoading = false
                     await engine.unload()
