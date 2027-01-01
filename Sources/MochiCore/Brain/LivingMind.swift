@@ -4869,7 +4869,7 @@ public struct TasteField: Codable, Equatable, Sendable {
         return max(-1.0, min(1.0, dot / denom))
     }
 
-    private mutating func updateBucket(_ bucket: inout [TastePrototype], emb: [Double], strength: Double, maxPrototypes: Int) {
+    private static func updateBucket(_ bucket: inout [TastePrototype], emb: [Double], strength: Double, maxPrototypes: Int) {
         guard let u = Self.unitVec(emb) else { return }
         let s = max(0.0, min(1.0, strength))
         guard s > 0.01 else { return }
@@ -4891,11 +4891,11 @@ public struct TasteField: Codable, Equatable, Sendable {
     }
 
     public mutating func reinforceLike(_ emb: [Double], strength: Double) {
-        updateBucket(&likes, emb: emb, strength: strength, maxPrototypes: Self.defaultMaxPrototypes)
+        Self.updateBucket(&likes, emb: emb, strength: strength, maxPrototypes: Self.defaultMaxPrototypes)
     }
 
     public mutating func reinforceAversion(_ emb: [Double], strength: Double) {
-        updateBucket(&aversions, emb: emb, strength: strength, maxPrototypes: Self.defaultMaxPrototypes)
+        Self.updateBucket(&aversions, emb: emb, strength: strength, maxPrototypes: Self.defaultMaxPrototypes)
     }
 
     public func affinity(_ emb: [Double]?) -> Double {
