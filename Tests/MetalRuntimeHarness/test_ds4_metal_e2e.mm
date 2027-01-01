@@ -78,6 +78,26 @@ int main(int argc, char ** argv) {
     require_or_fail(rc1 == 0 && st1.generated >= 4, "test1 expected rc=0 generated>=4");
     ds4_close(s1);
 
+    // Test 1b: Exact non-speculative with MTLIO_DIRECT=1 (bit-exact staged mod4096=1120 batch reads + >= 0.01 GiB).
+    reset_e2e_env();
+    setenv("MOCHI_Q4_NO_MTP", "1", 1);
+    setenv("LLAMA_MOE_MTLIO_DIRECT", "1", 1);
+    setenv("LLAMA_MOE_ARENA_MIB", "0", 1);
+    setenv("MOCHI_NO_SYSKV", "1", 1);
+    std::fprintf(stderr, "\n=== TEST 1b: Non-speculative MTLIO_DIRECT=1 bit-exact parity ===\n");
+    MochiDS4Stats st1b{};
+    MochiDS4Session * s1b = ds4_open(gguf_path, 512, 2, &st1b);
+    require_or_fail(s1b != nullptr, "test1b ds4_open failed");
+    require_or_fail(ds4_set_thinking(s1b, 0) == 0, "test1b set_thinking failed");
+    require_or_fail(ds4_set_sampling(s1b, 0.95f, 0.0f) == 0, "test1b set_sampling failed");
+    std::string out_mtlio;
+    int32_t rc1b = ds4_chat_role(s1b, "user", 4, prompt, std::strlen(prompt), 12, 0.0f, collect_piece, &out_mtlio, &st1b);
+    std::fprintf(stderr, "test1b rc=%d gen=%d err=%s bytes=%zu exact=%d\n",
+                 rc1b, st1b.generated, st1b.error_name, out_mtlio.size(), (out_mtlio == out_base) ? 1 : 0);
+    require_or_fail(rc1b == 0 && st1b.generated == st1.generated, "test1b expected rc=0 generated matching test1");
+    require_or_fail(out_mtlio == out_base, "test1b MTLIO_DIRECT=1 output diverged from reference");
+    ds4_close(s1b);
+
     // Test 2: Native MTP Q4_K + dv64k Q4_K + LLAMA_MTP_CHAIN=1 + MTLIO_DIRECT=1 + MWL1.
     reset_e2e_env();
     setenv("MOCHI_Q4_NO_MTP", "0", 1);
@@ -155,6 +175,7 @@ int main(int argc, char ** argv) {
                  rc3r, st3r.generated, st3r.prompt_tokens, (out_reload == out_t1) ? 1 : 0);
     require_or_fail(rc3r == 0 && st3r.generated == st3a.generated, "test3 reload chat failed");
     require_or_fail(out_reload == out_t1, "test3 disk KV reload output mismatch");
+    require_or_fail(st3r.prompt_tokens > 0 && st3r.prompt_tokens < full_ctx_t1, "test3 reload did not skip disk-loaded system KV");
     ds4_close(s3r);
 
     // Test 4: Sampled temp=0.72 lossless rejection sampling + suffix drafting enabled.

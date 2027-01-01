@@ -316,6 +316,7 @@ struct DFlash2State {
 };
 
 struct NativeMTPState {
+    static constexpr int32_t kMtpRecentHCap = 32;
     llama_context * ctx = nullptr;
     llama_batch_ext * batch = nullptr;
     int32_t n_embd_out = 0;
@@ -329,6 +330,9 @@ struct NativeMTPState {
     int32_t kv_pos = 0;
     std::vector<float> pending_h;
     std::vector<float> scratch_h;
+    std::vector<int32_t> recent_pos;
+    std::vector<float> recent_h;
+    int32_t recent_head = 0;
     bool chain_enabled = false;
     bool enabled = false;
     std::mt19937 rng{0x9E3779B9u};
@@ -468,6 +472,34 @@ struct MochiDS4Session {
     mochi_suffix_ctx suffix_ctx{};
 };
 
+static void native_mtp_record_h(NativeMTPState & mtp, int32_t pos, const float * h) {
+    if (!h || mtp.n_embd_out <= 0 ||
+        mtp.recent_pos.size() != static_cast<size_t>(NativeMTPState::kMtpRecentHCap)) {
+        return;
+    }
+    const size_t d = static_cast<size_t>(mtp.n_embd_out);
+    mtp.recent_pos[static_cast<size_t>(mtp.recent_head)] = pos;
+    std::memcpy(mtp.recent_h.data() + static_cast<size_t>(mtp.recent_head) * d, h, d * sizeof(float));
+    mtp.recent_head = (mtp.recent_head + 1) % NativeMTPState::kMtpRecentHCap;
+}
+
+static bool native_mtp_lookup_h(const NativeMTPState & mtp, int32_t want_pos, float * dst) {
+    if (!dst || mtp.n_embd_out <= 0 ||
+        mtp.recent_pos.size() != static_cast<size_t>(NativeMTPState::kMtpRecentHCap)) {
+        return false;
+    }
+    const size_t d = static_cast<size_t>(mtp.n_embd_out);
+    const int32_t cap = NativeMTPState::kMtpRecentHCap;
+    for (int32_t k = 0; k < cap; ++k) {
+        const int32_t idx = (mtp.recent_head - 1 - k + cap) % cap;
+        if (mtp.recent_pos[static_cast<size_t>(idx)] == want_pos) {
+            std::memcpy(dst, mtp.recent_h.data() + static_cast<size_t>(idx) * d, d * sizeof(float));
+            return true;
+        }
+    }
+    return false;
+}
+
 static void native_mtp_free(NativeMTPState & mtp) {
     if (mtp.batch) {
         llama_batch_ext_free(mtp.batch);
@@ -481,6 +513,11 @@ static void native_mtp_free(NativeMTPState & mtp) {
     mtp.pending_h.shrink_to_fit();
     mtp.scratch_h.clear();
     mtp.scratch_h.shrink_to_fit();
+    mtp.recent_pos.clear();
+    mtp.recent_pos.shrink_to_fit();
+    mtp.recent_h.clear();
+    mtp.recent_h.shrink_to_fit();
+    mtp.recent_head = 0;
     mtp.enabled = false;
     mtp.chain_enabled = false;
     mtp.kv_pos = 0;
@@ -491,6 +528,8 @@ static void native_mtp_clear(NativeMTPState & mtp) {
         llama_memory_clear(llama_get_memory(mtp.ctx), true);
         mtp.kv_pos = 0;
         std::fill(mtp.pending_h.begin(), mtp.pending_h.end(), 0.0f);
+        std::fill(mtp.recent_pos.begin(), mtp.recent_pos.end(), -1);
+        mtp.recent_head = 0;
     }
 }
 
@@ -550,6 +589,9 @@ static bool native_mtp_init(MochiDS4Session * s) {
 
     mtp.pending_h.assign(static_cast<size_t>(mtp.n_embd_out), 0.0f);
     mtp.scratch_h.assign(static_cast<size_t>(mtp.n_embd_out), 0.0f);
+    mtp.recent_pos.assign(static_cast<size_t>(NativeMTPState::kMtpRecentHCap), -1);
+    mtp.recent_h.assign(static_cast<size_t>(NativeMTPState::kMtpRecentHCap) * static_cast<size_t>(mtp.n_embd_out), 0.0f);
+    mtp.recent_head = 0;
     mtp.chain_enabled = llama_mtp_chain_enabled(mtp.ctx);
     mtp.kv_pos = 0;
     mtp.enabled = true;
@@ -585,6 +627,10 @@ static bool native_mtp_catchup(MochiDS4Session * s, const llama_token * toks, in
     }
     if (llama_process(mtp.ctx, LLAMA_PROCESS_TYPE_DECODE, mtp.batch) != 0) {
         return false;
+    }
+    const int32_t rec_n = std::min<int32_t>(n_rows, NativeMTPState::kMtpRecentHCap);
+    for (int32_t i = n_rows - rec_n; i < n_rows; ++i) {
+        native_mtp_record_h(mtp, pos0 + i, h_tgt + static_cast<size_t>(i) * d);
     }
     std::memcpy(mtp.pending_h.data(), h_tgt + static_cast<size_t>(n_rows - 1) * d, d * sizeof(float));
     mtp.kv_pos = pos0 + n_rows;
@@ -1267,6 +1313,9 @@ static bool session_kv_try_load_mtph(MochiDS4Session *s, const llama_token *toks
             kv_hash_init_and_compute(dh, buf.data(), want_bytes);
             if (dh[0] == hdr.data_h0 && dh[1] == hdr.data_h1) {
                 std::memcpy(s->mtp.pending_h.data(), buf.data(), want_bytes);
+                std::fill(s->mtp.recent_pos.begin(), s->mtp.recent_pos.end(), -1);
+                s->mtp.recent_head = 0;
+                native_mtp_record_h(s->mtp, pfx - 1, s->mtp.pending_h.data());
                 ok = true;
             } else {
                 drop_stale = true;
@@ -2283,24 +2332,75 @@ int32_t ds4_chat_role(
         return -3;
     }
 
-    // Reuse KV cache prefix if kv_tokens is a strict prefix of prompt_toks
+    // Reuse KV cache prefix; attempt partial rollback if kv_tokens diverged slightly (e.g. tail BPE merge)
     size_t common = 0;
-    const size_t lim = std::min(session->kv_tokens.size(), prompt_toks.size());
+    const size_t prev_kv_size = session->kv_tokens.size();
+    const size_t lim = std::min(prev_kv_size, prompt_toks.size());
     while (common < lim && session->kv_tokens[common] == prompt_toks[common]) {
         ++common;
     }
-    if (common < session->kv_tokens.size() || common == prompt_toks.size()) {
-        llama_memory_clear(llama_get_memory(session->ctx), true);
-        native_mtp_clear(session->mtp);
-        if (session->dflash2.enabled && session->dflash2.ctx) {
-            llama_memory_clear(llama_get_memory(session->dflash2.ctx), true);
-            session->dflash2.kv_pos = 0;
+    if (common == prompt_toks.size() && common > 0) {
+        --common;
+    }
+    if (common < prev_kv_size) {
+        bool rolled_back = false;
+        if (common > 0 && common < prompt_toks.size()) {
+            const llama_pos target_pos = static_cast<llama_pos>(common);
+            std::vector<float> restored_h;
+            bool mtp_h_ok = true;
+            if (session->mtp.enabled) {
+                restored_h.resize(static_cast<size_t>(session->mtp.n_embd_out));
+                mtp_h_ok = native_mtp_lookup_h(session->mtp, static_cast<int32_t>(common) - 1, restored_h.data());
+            }
+            llama_memory_t mem = llama_get_memory(session->ctx);
+            if (mtp_h_ok && mem &&
+                llama_memory_seq_rm(mem, 0, target_pos, -1) &&
+                llama_memory_seq_pos_max(mem, 0) == target_pos - 1) {
+                bool aux_ok = true;
+                if (session->mtp.enabled && session->mtp.ctx) {
+                    llama_memory_t mmem = llama_get_memory(session->mtp.ctx);
+                    aux_ok = mmem &&
+                             llama_memory_seq_rm(mmem, 0, target_pos, -1) &&
+                             llama_memory_seq_pos_max(mmem, 0) == target_pos - 1;
+                    if (aux_ok) {
+                        std::memcpy(session->mtp.pending_h.data(), restored_h.data(),
+                                    restored_h.size() * sizeof(float));
+                        session->mtp.kv_pos = static_cast<int32_t>(common);
+                        for (int32_t & rp : session->mtp.recent_pos) {
+                            if (rp >= static_cast<int32_t>(common)) rp = -1;
+                        }
+                    }
+                } else if (session->dflash2.enabled && session->dflash2.ctx) {
+                    llama_memory_t dmem = llama_get_memory(session->dflash2.ctx);
+                    aux_ok = dmem &&
+                             llama_memory_seq_rm(dmem, 0, target_pos, -1) &&
+                             llama_memory_seq_pos_max(dmem, 0) == target_pos - 1;
+                    if (aux_ok) {
+                        session->dflash2.kv_pos = static_cast<int32_t>(common);
+                    }
+                }
+                if (aux_ok) {
+                    session->kv_tokens.resize(common);
+                    rolled_back = true;
+                }
+            }
         }
-        session->kv_tokens.clear();
-        common = 0;
+        std::fprintf(stderr, "[mochi-kv] prev=%zu common=%zu prompt=%zu rolled_back=%d\n",
+                     prev_kv_size, common, prompt_toks.size(), rolled_back ? 1 : 0);
+        if (!rolled_back) {
+            llama_memory_clear(llama_get_memory(session->ctx), true);
+            native_mtp_clear(session->mtp);
+            if (session->dflash2.enabled && session->dflash2.ctx) {
+                llama_memory_clear(llama_get_memory(session->dflash2.ctx), true);
+                session->dflash2.kv_pos = 0;
+            }
+            session->kv_tokens.clear();
+            common = 0;
+        }
     }
 
     const int32_t new_prompt_count = static_cast<int32_t>(prompt_toks.size() - common);
+    int32_t actual_prompt_decoded = new_prompt_count;
     const double t_pre0 = now_sec();
     int32_t rc = 0;
     bool kv_handled = false;
@@ -2321,7 +2421,8 @@ int32_t ds4_chat_role(
         }
         if (pfx >= kKVMinPrefix && pfx < new_prompt_count && pfx <= kKVMaxPrefix) {
             if (session_kv_try_load(session, prompt_toks.data(), pfx)) {
-                rc = decode_token_span(session, prompt_toks.data() + pfx, new_prompt_count - pfx, pfx);
+                actual_prompt_decoded = new_prompt_count - pfx;
+                rc = decode_token_span(session, prompt_toks.data() + pfx, actual_prompt_decoded, pfx);
                 kv_handled = true;
             } else if (std::getenv("MOCHI_NO_SYSKV") == nullptr &&
                        (pfx >= 128 || new_prompt_count > session->n_ubatch || std::getenv("MOCHI_FORCE_SYSKV_SPLIT") != nullptr)) {
@@ -2736,10 +2837,10 @@ int32_t ds4_chat_role(
     if (stats_out) {
         stats_out->prefill_seconds = t_pre;
         stats_out->decode_seconds = t_dec;
-        stats_out->prompt_tokens = new_prompt_count;
+        stats_out->prompt_tokens = actual_prompt_decoded;
         stats_out->generated = generated;
         stats_out->context_tokens = static_cast<int32_t>(session->kv_tokens.size());
-        stats_out->prefill_tokens_per_second = static_cast<double>(new_prompt_count) / t_pre;
+        stats_out->prefill_tokens_per_second = static_cast<double>(actual_prompt_decoded) / t_pre;
         stats_out->decode_tokens_per_second = generated > 0 ? (static_cast<double>(generated) / t_dec) : 0.0;
         if (hit_limit && !cancelled) {
             set_err(stats_out, "TokenLimit");
