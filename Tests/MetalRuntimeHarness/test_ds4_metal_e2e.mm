@@ -73,6 +73,9 @@ static void reset_e2e_env() {
     unsetenv("LLAMA_MTP_CHAIN_SKIP_LOGITS");
     unsetenv("MOCHI_MTP_2SHAPE");
     unsetenv("MOCHI_MTLIO_RUN_BENCH");
+    unsetenv("MOCHI_MTLIO_RING_DEPTH");
+    unsetenv("MOCHI_MTLIO_SLOT_KIB");
+    unsetenv("MOCHI_MTLIO_RESERVE_SLOTS");
 }
 
 static bool json_get_i64(const std::string & json, const char * key, long long & out) {
@@ -750,6 +753,104 @@ int main(int argc, char ** argv) {
                     st_sl.generated == st1.generated && out_sl == out_base, "test6 skip_logits=0/2shape diverged");
     ds4_close(s_sl);
     std::fprintf(stderr, "test6 skip_logits_exact=1 mtp_2shape_ok=1\n");
+
+    // Ring unmask + fail-closed check (26 x 640 KiB -> ceil = 17 MiB; invalid 999 -> fail-closed 4 MiB).
+    reset_e2e_env();
+    setenv("MOCHI_Q4_NO_MTP", "0", 1);
+    setenv("LLAMA_MOE_MTLIO_DIRECT", "1", 1);
+    setenv("LLAMA_MOE_ARENA_MIB", "0", 1);
+    setenv("MOCHI_NO_SYSKV", "1", 1);
+    setenv("MOCHI_NO_SUFFIX", "1", 1);
+    setenv("MOCHI_MTLIO_RING_DEPTH", "26", 1);
+    setenv("MOCHI_MTLIO_SLOT_KIB", "640", 1);
+    setenv("MOCHI_MTLIO_RESERVE_SLOTS", "2", 1);
+    MochiDS4Stats st_ru{};
+    MochiDS4Session * s_ru = ds4_open(gguf_path, 512, 8, &st_ru);
+    require_or_fail(s_ru != nullptr, "test6 ring_unmask ds4_open failed");
+    const std::string tel_ru = read_telemetry(s_ru);
+    long long ru_ring = -1;
+    require_or_fail(json_get_i64(tel_ru, "ring_mib", ru_ring) && ru_ring == 17, "test6 ring_unmask expected ring_mib == 17");
+    ds4_close(s_ru);
+
+    setenv("MOCHI_MTLIO_RING_DEPTH", "999", 1);
+    MochiDS4Stats st_rf{};
+    MochiDS4Session * s_rf = ds4_open(gguf_path, 512, 8, &st_rf);
+    require_or_fail(s_rf != nullptr, "test6 ring_failclosed ds4_open failed");
+    const std::string tel_rf = read_telemetry(s_rf);
+    long long rf_ring = -1;
+    require_or_fail(json_get_i64(tel_rf, "ring_mib", rf_ring) && rf_ring == 4, "test6 ring_failclosed expected ring_mib == 4");
+    ds4_close(s_rf);
+    unsetenv("MOCHI_MTLIO_RING_DEPTH");
+    unsetenv("MOCHI_MTLIO_SLOT_KIB");
+    unsetenv("MOCHI_MTLIO_RESERVE_SLOTS");
+
+    // Multi-CB popOldestZc exercise: 18 * 64 = 1,152 16 KiB-aligned slices (> 16 CB window).
+    const size_t n_zc = 18U * 64U;
+    const size_t zc_slice = 16384U;
+    void * zc_raw = nullptr;
+    require_or_fail(posix_memalign(&zc_raw, 16384U, n_zc * zc_slice) == 0 && zc_raw != nullptr, "test6 zc posix_memalign failed");
+    std::vector<const char *> zc_paths(n_zc, gguf_path);
+    std::vector<uint64_t> zc_offs(n_zc, 0ULL);
+    std::vector<void *> zc_dsts(n_zc, nullptr);
+    std::vector<size_t> zc_lens(n_zc, zc_slice);
+    auto * zc_bytes = static_cast<unsigned char *>(zc_raw);
+    for (size_t i = 0; i < n_zc; ++i) {
+        zc_offs[i] = static_cast<uint64_t>((i % 64U) * zc_slice);
+        zc_dsts[i] = zc_bytes + i * zc_slice;
+    }
+    const int32_t zc_rc = mochi_mtlio_read_batch(zc_paths.data(), zc_offs.data(), zc_dsts.data(), zc_lens.data(), static_cast<int32_t>(n_zc));
+    if (zc_rc != 0) {
+        std::free(zc_raw);
+        require_or_fail(false, "test6 pop_oldest_zc read_batch failed");
+    }
+    const int fd_zc = open(gguf_path, O_RDONLY);
+    if (fd_zc < 0) {
+        std::free(zc_raw);
+        require_or_fail(false, "test6 zc open fixture failed");
+    }
+    const size_t check_idx[3] = {0U, n_zc / 2U, n_zc - 1U};
+    std::vector<unsigned char> zc_ref(zc_slice, 0);
+    for (size_t ci = 0; ci < 3U; ++ci) {
+        const size_t idx = check_idx[ci];
+        size_t got = 0;
+        while (got < zc_slice) {
+            const ssize_t r = pread(fd_zc, zc_ref.data() + got, zc_slice - got, static_cast<off_t>(zc_offs[idx] + got));
+            if (r > 0) {
+                got += static_cast<size_t>(r);
+            } else if (r < 0 && errno == EINTR) {
+                continue;
+            } else {
+                close(fd_zc);
+                std::free(zc_raw);
+                require_or_fail(false, "test6 zc pread failed");
+            }
+        }
+        if (std::memcmp(zc_dsts[idx], zc_ref.data(), zc_slice) != 0) {
+            close(fd_zc);
+            std::free(zc_raw);
+            require_or_fail(false, "test6 pop_oldest_zc byte mismatch");
+        }
+    }
+    close(fd_zc);
+    std::free(zc_raw);
+
+    // Cancelled ds4_chat_role rollback check (-5 / Cancelled + clean follow-up generation).
+    MochiDS4Stats st_cn{};
+    MochiDS4Session * s_cn = ds4_open(gguf_path, 512, 8, &st_cn);
+    require_or_fail(s_cn != nullptr, "test6 cancel_rollback ds4_open failed");
+    require_or_fail(ds4_set_thinking(s_cn, 0) == 0 && ds4_set_sampling(s_cn, 0.95f, 0.0f) == 0, "test6 cancel_rollback cfg failed");
+    int cancel_calls = 0;
+    auto cancel_first = [](void * ctx, const char *, size_t) -> int32_t {
+        (*static_cast<int *>(ctx))++;
+        return 1;
+    };
+    const int32_t rc_cn = ds4_chat_role(s_cn, "user", 4, prompt, std::strlen(prompt), 12, 0.0f, cancel_first, &cancel_calls, &st_cn);
+    require_or_fail(rc_cn == -5 && std::strcmp(st_cn.error_name, "Cancelled") == 0, "test6 cancel_rollback expected -5 Cancelled");
+    std::string out_after_cn;
+    const int32_t rc_ok = ds4_chat_role(s_cn, "user", 4, prompt, std::strlen(prompt), 12, 0.0f, collect_piece, &out_after_cn, &st_cn);
+    require_or_fail(rc_ok == 0 && st_cn.generated > 0 && !out_after_cn.empty(), "test6 cancel_rollback follow-up failed");
+    ds4_close(s_cn);
+    std::fprintf(stderr, "test6 ring_unmask_ok=1 pop_oldest_zc_ok=1 cancel_rollback_ok=1\n");
 
     mochi_mtlio_shutdown();
     std::fprintf(stderr, "\nMETAL_E2E_ALL_PASS=1\n");

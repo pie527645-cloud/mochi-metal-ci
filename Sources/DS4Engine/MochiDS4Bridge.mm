@@ -1807,10 +1807,31 @@ MochiDS4Session *ds4_open(
     const bool is_qwen35_path = (ginfo.arch == ModelArch::Qwen35);
     const bool use_non_ds41 = is_qwen4 || is_gemma4_path || is_minicpm5_path || is_qwen35_path;
 
-    // Wire direct NVMe-to-Metal MTLIOCommandBuffer + F_NOCACHE reader into tandem.cpp moe_arena.
+    // Wire direct NVMe-to-Metal MTLIOCommandBuffer reader into tandem.cpp moe_arena.
+    // Note: MTLIOFileHandle opens via URL without F_NOCACHE; F_NOCACHE applies only to POSIX pread fallback.
+    uint64_t q4_ring_mib = kQ4MTLIORingMiB;
     if (is_qwen4) {
-        // 4 x 1 MiB = 4 MiB staging fallback ring; aligned slices bypass it via zero-copy newBufferWithBytesNoCopy.
-        (void)mochi_mtlio_configure_ring_ex(4U, 2U, 1024U * 1024U);
+        // Default 4 x 1 MiB = 4 MiB staging fallback ring; aligned slices bypass it via zero-copy newBufferWithBytesNoCopy.
+        auto parse_u32_env = [](const char * name, uint32_t def) -> uint32_t {
+            const char * v = std::getenv(name);
+            if (!v || v[0] == '\0') return def;
+            char * endp = nullptr;
+            errno = 0;
+            const unsigned long p = std::strtoul(v, &endp, 10);
+            if (errno != 0 || endp == v || *endp != '\0' || p > UINT32_MAX) return def;
+            return static_cast<uint32_t>(p);
+        };
+        const uint32_t rd = parse_u32_env("MOCHI_MTLIO_RING_DEPTH", 4U);
+        const uint32_t rr = parse_u32_env("MOCHI_MTLIO_RESERVE_SLOTS", 2U);
+        const uint32_t sk = parse_u32_env("MOCHI_MTLIO_SLOT_KIB", 1024U);
+        const size_t sb = (sk <= (SIZE_MAX / 1024U)) ? (static_cast<size_t>(sk) * 1024U) : 0U;
+        if (mochi_mtlio_configure_ring_ex(rd, rr, sb) != 0) {
+            (void)mochi_mtlio_configure_ring_ex(4U, 2U, 1024U * 1024U); // fail closed
+        }
+        uint32_t eff_rd = 4U, eff_rr = 2U;
+        size_t eff_sb = 1024U * 1024U;
+        mochi_mtlio_get_ring_info(&eff_rd, &eff_rr, &eff_sb);
+        q4_ring_mib = (static_cast<uint64_t>(eff_rd) * static_cast<uint64_t>(eff_sb) + ((1ULL << 20) - 1ULL)) >> 20;
     }
     mochi_mtlio_init();
 
@@ -1833,7 +1854,7 @@ MochiDS4Session *ds4_open(
     const uint64_t q4_pre_comp = (pre_ubatch >= 512U) ? kQ4Compute512MiB : kQ4Compute256MiB;
     const uint64_t q4_pre_kv = q4_kv_q8_pre ? kQ4KVQ816KMiB : kQ4KV16KMiB;
     const uint64_t q4_pre_df = want_native_mtp ? kQ4NativeMTPKV16KMiB : (has_dflash2 ? kQ4DFlash2MiB : 0ULL);
-    const uint64_t q4_pre_reserve = q4_pre_kv + q4_pre_comp + q4_pre_df + kQ4MTLIORingMiB + kQ4MinSafeAvailMiB;
+    const uint64_t q4_pre_reserve = q4_pre_kv + q4_pre_comp + q4_pre_df + q4_ring_mib + kQ4MinSafeAvailMiB;
     char q4_res_buf[32]{};
     std::snprintf(q4_res_buf, sizeof(q4_res_buf), "%" PRIu64, q4_pre_reserve);
     setenv("LLAMA_MOE_ARENA_MIB", "auto", 0);
@@ -2005,7 +2026,7 @@ MochiDS4Session *ds4_open(
             : kv_16k;
         const uint64_t comp_mb = (eff_ubatch >= 512U) ? kQ4Compute512MiB : kQ4Compute256MiB;
         const uint64_t df_mb = want_native_mtp ? kQ4NativeMTPKV16KMiB : (has_dflash2 ? kQ4DFlash2MiB : 0ULL);
-        [[maybe_unused]] const uint64_t post_res_mb = kv_mb + comp_mb + df_mb + kQ4MTLIORingMiB + kQ4MinSafeAvailMiB;
+        [[maybe_unused]] const uint64_t post_res_mb = kv_mb + comp_mb + df_mb + q4_ring_mib + kQ4MinSafeAvailMiB;
 #if defined(__APPLE__) && TARGET_OS_IPHONE
         const uint64_t post_avail_mib = static_cast<uint64_t>(os_proc_available_memory() / (1024ULL * 1024ULL));
         if (post_avail_mib > post_res_mb) {
@@ -2116,7 +2137,7 @@ MochiDS4Session *ds4_open(
     s->arch_name = is_qwen4 ? "qwen4" : (is_minicpm5_path ? "minicpm5" : (is_gemma4_path ? "gemma4" : (use_non_ds41 ? "other" : "ds41")));
     s->eff_kv_type_name = (eff_kv_type == GGML_TYPE_Q4_0) ? "q4_0" : "q8_0";
     s->eff_moe_cache_bytes = eff_moe_cache_bytes;
-    s->mtlio_ring_mib = is_qwen4 ? static_cast<uint32_t>(kQ4MTLIORingMiB) : 0U;
+    s->mtlio_ring_mib = is_qwen4 ? static_cast<uint32_t>(q4_ring_mib) : 0U;
     s->is_non_ds41 = use_non_ds41;
     s->is_qwen4 = is_qwen4;
     s->is_gemma4 = is_gemma4_path;
@@ -2462,6 +2483,7 @@ int32_t ds4_chat_role(
     TurnMsg user_msg;
     user_msg.role.assign(role ? role : "user", role ? role_len : 4);
     user_msg.content.assign(text ? text : "", text ? text_len : 0);
+    const size_t hist_before_push = session->history.size();
     session->history.push_back(user_msg);
 
     std::vector<llama_token> prompt_toks;
@@ -3126,6 +3148,9 @@ int32_t ds4_chat_role(
             reset_exact_chain(session);
         }
     } else {
+        if (session->history.size() == hist_before_push + 1) {
+            session->history.pop_back();
+        }
         reset_exact_chain(session);
     }
     session->last_kv_exact_chain = used_exact_chain;
@@ -3144,11 +3169,13 @@ int32_t ds4_chat_role(
         stats_out->context_tokens = static_cast<int32_t>(session->kv_tokens.size());
         stats_out->prefill_tokens_per_second = session->last_prefill_tps;
         stats_out->decode_tokens_per_second = session->last_decode_tps;
-        if (hit_limit && !cancelled) {
+        if (cancelled) {
+            set_err(stats_out, "Cancelled");
+        } else if (hit_limit) {
             set_err(stats_out, "TokenLimit");
         }
     }
-    return 0;
+    return cancelled ? -5 : 0;
 }
 
 int32_t ds4_get_telemetry_json(MochiDS4Session *session, char *buf, size_t buf_cap) {

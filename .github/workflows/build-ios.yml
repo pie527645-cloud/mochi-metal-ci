@@ -230,7 +230,7 @@ jobs:
           path: |
             vendor/macos/libllama_ds4_macos.a
             vendor/macos/llama_include
-          key: tandem-q4-8a4d3518-macos-arm64-${{ hashFiles('patches/apply_tandem_ios_patch.py', 'metal_kernels/ws_q4_gemm.metal') }}
+          key: tandem-q4-8a4d3518-macos-arm64-ws1-${{ hashFiles('patches/apply_tandem_ios_patch.py', 'metal_kernels/ws_q4_gemm.metal') }}
 
       - name: Build tandem.cpp macOS Metal library (libllama_ds4_macos.a)
         if: steps.cache-llama-macos.outputs.cache-hit != 'true'
@@ -241,7 +241,17 @@ jobs:
           cd /tmp/llama_macos
           git fetch --depth 1 origin 8a4d3518991f087e087a18d7a988af05f3be41bc
           git checkout 8a4d3518991f087e087a18d7a988af05f3be41bc
-          python3 "${GITHUB_WORKSPACE}/patches/apply_tandem_ios_patch.py" /tmp/llama_macos
+          WS_SRC=""
+          if [ -f "${GITHUB_WORKSPACE}/metal_kernels/ws_q4_gemm.metal" ]; then
+            WS_SRC="${GITHUB_WORKSPACE}/metal_kernels/ws_q4_gemm.metal"
+          elif [ -f "${GITHUB_WORKSPACE}/Resources/ws_q4_gemm.metal" ]; then
+            WS_SRC="${GITHUB_WORKSPACE}/Resources/ws_q4_gemm.metal"
+          fi
+          if [ -n "$WS_SRC" ]; then
+            python3 "${GITHUB_WORKSPACE}/patches/apply_tandem_ios_patch.py" /tmp/llama_macos --ws-metal "$WS_SRC"
+          else
+            python3 "${GITHUB_WORKSPACE}/patches/apply_tandem_ios_patch.py" /tmp/llama_macos
+          fi
 
           cmake -B build-macos -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_OSX_ARCHITECTURES=arm64 \
@@ -275,7 +285,7 @@ jobs:
           path: |
             vendor/macos/libllama_ds4_macos.a
             vendor/macos/llama_include
-          key: tandem-q4-8a4d3518-macos-arm64-${{ hashFiles('patches/apply_tandem_ios_patch.py', 'metal_kernels/ws_q4_gemm.metal') }}
+          key: tandem-q4-8a4d3518-macos-arm64-ws1-${{ hashFiles('patches/apply_tandem_ios_patch.py', 'metal_kernels/ws_q4_gemm.metal') }}
 
       - name: Run Apple Silicon Metal E2E Runtime Proof
         run: |
@@ -400,6 +410,9 @@ jobs:
           assert "cross_layer_pf_exact=1" in s6, "FAIL: TEST 6 missing cross_layer_pf_exact=1"
           assert "skip_logits_exact=1" in s6, "FAIL: TEST 6 missing skip_logits_exact=1"
           assert "mtp_2shape_ok=1" in s6, "FAIL: TEST 6 missing mtp_2shape_ok=1"
+          assert "ring_unmask_ok=1" in s6, "FAIL: TEST 6 missing ring_unmask_ok=1"
+          assert "pop_oldest_zc_ok=1" in s6, "FAIL: TEST 6 missing pop_oldest_zc_ok=1"
+          assert "cancel_rollback_ok=1" in s6, "FAIL: TEST 6 missing cancel_rollback_ok=1"
           m_wsd = re.search(r"ws_dispatches=([0-9]+)", s6)
           assert m_wsd and int(m_wsd.group(1)) >= 2, f"FAIL: TEST 6 expected ws_dispatches >= 2 (got {m_wsd.group(1) if m_wsd else None})"
           m_iqe = re.search(r"ws_iq4_max_err=([0-9.]+)", s6)
@@ -494,6 +507,7 @@ jobs:
           ls -la "$APP_PATH"
           ls -la "$APP_PATH/Frameworks" 2>/dev/null || true
 
+          plutil -lint Resources/Info.plist
           tr -d '\r' < Resources/Mochi.entitlements > /tmp/Mochi.entitlements
           plutil -lint /tmp/Mochi.entitlements
           codesign --force --sign - --entitlements /tmp/Mochi.entitlements "$APP_PATH"

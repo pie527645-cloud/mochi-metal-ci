@@ -17,6 +17,7 @@ public struct EngineTelemetry: Sendable {
     public var availableBytes: UInt64 = 0
     public var hitTokenLimit: Bool = false
     public var hitThinkBudget: Bool = false
+    public var wasCancelled: Bool = false
     public var errorName: String = ""
 }
 
@@ -75,9 +76,19 @@ public final class MochiEngine: @unchecked Sendable {
     public static let qwen4RoutedExpertsPerLayer = 256
     private static let subFourBitTokens: [String] = ["iq1_", "iq2_", "iq3_", "q2_k", "q3_k", "tq1_", "tq2_", "1bit", "2bit", "3bit"]
 
+    private static let envLock = OSAllocatedUnfairLock()
+    private static let thermalObserverLock = OSAllocatedUnfairLock(initialState: false)
+    private static let thermalDraftGLock = OSAllocatedUnfairLock(initialState: 3)
+
+    public static var currentThermalDraftG: Int {
+        thermalDraftGLock.withLock { $0 }
+    }
+
     private static func envFlagEnabled(_ name: String) -> Bool {
-        guard let raw = getenv(name) else { return false }
-        return raw[0] != 0 && atoi(raw) != 0
+        envLock.withLock {
+            guard let raw = getenv(name) else { return false }
+            return raw[0] != 0 && atoi(raw) != 0
+        }
     }
 
     public static func qwen4FixedBudgetMiB(
@@ -137,7 +148,6 @@ public final class MochiEngine: @unchecked Sendable {
         let reserve = Double(miniCPM5NonCacheReserveMiB(ctx: ctx, ubatch: ubatch, kvMode: kvMode, implicitCausalMaskless: implicitCausalMaskless))
         return max(0, min(miniCPM5MaxExpertCacheMiB, Int((Double(miniCPM5JetsamCapMiB) - Double(miniCPM5NonRoutedMiB) - reserve - Double(miniCPM5MinSafeAvailMiB)).rounded(.down))))
     }
-    private static var thermalObserverInstalled = false
     // Un-itemized legacy Qwen4 floor (commit b23d30c); [DEVICE CAPTURE REQUIRED] for itemized breakdown.
     private static let qwen4LegacyReserveMiB = 3050
     private static let qwen4LegacyMinSafeAvailMiB = 256 // pending device verification; do not stack with legacy -256
@@ -872,11 +882,11 @@ public final class MochiEngine: @unchecked Sendable {
         }
     }
 
-    /// Live thermal env refresher wired to ProcessInfo.thermalStateDidChangeNotification.
+    /// Live thermal draft-G refresher wired to ProcessInfo.thermalStateDidChangeNotification (no POSIX setenv race).
     @discardableResult
     public static func refreshThermalStateEnv() -> Int {
         let g = Self.adaptiveDraftG(for: ProcessInfo.processInfo.thermalState)
-        setenv("TF_SOLO_763B_DRAFT_G", String(g), 1)
+        thermalDraftGLock.withLock { $0 = g }
         return g
     }
 
@@ -1016,95 +1026,106 @@ public final class MochiEngine: @unchecked Sendable {
         } else {
             clamped = Self.clampedExpertCacheMB(requested: cacheMB, miniCPM5Active: false)
         }
-        setenv("TF_QWEN4_ROUTED", "1", 1)
-        setenv("TF_QWEN4_RESIDENT_Q8", "1", 1)
-        if let cachePath = Self.residentCacheFilePath(for: modelDir) {
-            // Persist 8-bit quantized resident weights in Library/Caches (3x faster cold load)
-            // and load into non-evictable placed buffers (MAP=0) for honest RAM accounting and zero page-eviction stalls.
-            setenv("TF_QWEN4_RESIDENT_Q8_FILE", cachePath, 1)
-            setenv("TF_QWEN4_RESIDENT_Q8_MAP", "0", 1)
-        } else {
-            unsetenv("TF_QWEN4_RESIDENT_Q8_FILE")
-            unsetenv("TF_QWEN4_RESIDENT_Q8_MAP")
-        }
-        setenv("TF_QWEN4_GPU_WARM", "1", 1)
-        setenv("TF_QWEN4_GPU_WARM_GAP_US", "1000", 1)
-        setenv("TF_QWEN4_EXPERT_SPLIT", "1", 1)
-        setenv("TF_QWEN4_EXPERT_FORECAST_SRC", "1", 1)
-        setenv("TF_QWEN4_EXPERT_FORECAST", "4", 1)
-        setenv("TF_QWEN4_EXPERT_AHEAD_BATCH", "2", 1)
-        setenv("TF_QWEN4_EXPERT_AHEAD_QOS", "1", 1)
-        setenv("TF_QWEN4_EXPERT_AHEAD_JOIN", "1", 1)
-        setenv("TF_QWEN4_EXPERT_AHEAD_HOSTK", "1", 1)
-        setenv("TF_QWEN4_PREFILL_LAYER_MAJOR", "1", 1)
-        setenv("TF_QWEN4_TG32", "3", 1)
-        setenv("TF_QWEN4_MOE_SERIAL", "3", 1)
-        setenv("TF_QWEN4_MOE_SERIAL_T", "1", 1)
+        let cachePath = Self.residentCacheFilePath(for: modelDir)
         let solo763BActive = !isMiniCPM5 && !isQwen4 && Self.envFlagEnabled("TF_SOLO_763B_ACTIVE")
         let effectiveCacheMiB = solo763BActive ? min(clamped, Self.soloMaxExpertCacheMiB) : clamped
         let shedPlan = Self.jetsamSafeShedPlan(requestedIncomingMiB: 0, currentCacheMiB: effectiveCacheMiB, miniCPM5Active: isMiniCPM5, qwen4Active: isQwen4)
-        if Self.thermalObserverInstalled == false {
-            Self.thermalObserverInstalled = true
+        let shouldInstallObserver = Self.thermalObserverLock.withLock { installed -> Bool in
+            if installed { return false }
+            installed = true
+            return true
+        }
+        if shouldInstallObserver {
             NotificationCenter.default.addObserver(forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: nil) { _ in _ = Self.refreshThermalStateEnv() }
         }
-        _ = Self.refreshThermalStateEnv()
-        if isQwen4 {
-            unsetenv("TF_SOLO_763B_ACTIVE")
-            unsetenv("TF_SOLO_763B_S12_STREAMER")
-            unsetenv("TF_SOLO_763B_MODEL_ID")
-            setenv("TF_SOLO_763B_JETSAM_SAFE", shedPlan.allow ? "1" : "0", 1)
-            setenv("TF_SOLO_763B_EVICT_MIB", String(shedPlan.evictMiB), 1)
-            setenv("TF_SOLO_763B_EXPERTS_PER_LAYER", String(Self.qwen4RoutedExpertsPerLayer), 1)
-            setenv("TF_SOLO_763B_IO_ALIGN", String(Self.soloPageAlignBytes), 1)
-            setenv("MOCHI_Q4_CTX", String(Self.qwen4ContextLimit), 1)
-            setenv("MOCHI_UBATCH", "256", 0)
-            let warmPath = modelDir.appendingPathComponent("q4_warmlist.bin")
-            if FileManager.default.fileExists(atPath: warmPath.path) {
-                setenv("MOCHI_Q4_WARMLIST_PATH", warmPath.path, 1)
+        let draftG = Self.refreshThermalStateEnv()
+        let warmPath = modelDir.appendingPathComponent("q4_warmlist.bin")
+        let warmExists = isQwen4 && FileManager.default.fileExists(atPath: warmPath.path)
+        let dvPath = modelDir.appendingPathComponent("q4_mtp_dv64k_freq.bin")
+        let dvExists = isQwen4 && FileManager.default.fileExists(atPath: dvPath.path)
+        let dsparkPath = modelDir.appendingPathComponent("dspark.gguf")
+        // Wrap all POSIX setenv/unsetenv calls under envLock (non-recursive; do not call envFlagEnabled inside).
+        Self.envLock.withLock {
+            setenv("TF_QWEN4_ROUTED", "1", 1)
+            setenv("TF_QWEN4_RESIDENT_Q8", "1", 1)
+            if let cachePath {
+                // Persist 8-bit quantized resident weights in Library/Caches (3x faster cold load)
+                // and load into non-evictable placed buffers (MAP=0) for honest RAM accounting and zero page-eviction stalls.
+                setenv("TF_QWEN4_RESIDENT_Q8_FILE", cachePath, 1)
+                setenv("TF_QWEN4_RESIDENT_Q8_MAP", "0", 1)
             } else {
+                unsetenv("TF_QWEN4_RESIDENT_Q8_FILE")
+                unsetenv("TF_QWEN4_RESIDENT_Q8_MAP")
+            }
+            setenv("TF_QWEN4_GPU_WARM", "1", 1)
+            setenv("TF_QWEN4_GPU_WARM_GAP_US", "1000", 1)
+            setenv("TF_QWEN4_EXPERT_SPLIT", "1", 1)
+            setenv("TF_QWEN4_EXPERT_FORECAST_SRC", "1", 1)
+            setenv("TF_QWEN4_EXPERT_FORECAST", "4", 1)
+            setenv("TF_QWEN4_EXPERT_AHEAD_BATCH", "2", 1)
+            setenv("TF_QWEN4_EXPERT_AHEAD_QOS", "1", 1)
+            setenv("TF_QWEN4_EXPERT_AHEAD_JOIN", "1", 1)
+            setenv("TF_QWEN4_EXPERT_AHEAD_HOSTK", "1", 1)
+            setenv("TF_QWEN4_PREFILL_LAYER_MAJOR", "1", 1)
+            setenv("TF_QWEN4_TG32", "3", 1)
+            setenv("TF_QWEN4_MOE_SERIAL", "3", 1)
+            setenv("TF_QWEN4_MOE_SERIAL_T", "1", 1)
+            setenv("TF_SOLO_763B_DRAFT_G", String(draftG), 1)
+            if isQwen4 {
+                unsetenv("TF_SOLO_763B_ACTIVE")
+                unsetenv("TF_SOLO_763B_S12_STREAMER")
+                unsetenv("TF_SOLO_763B_MODEL_ID")
+                setenv("TF_SOLO_763B_JETSAM_SAFE", shedPlan.allow ? "1" : "0", 1)
+                setenv("TF_SOLO_763B_EVICT_MIB", String(shedPlan.evictMiB), 1)
+                setenv("TF_SOLO_763B_EXPERTS_PER_LAYER", String(Self.qwen4RoutedExpertsPerLayer), 1)
+                setenv("TF_SOLO_763B_IO_ALIGN", String(Self.soloPageAlignBytes), 1)
+                setenv("MOCHI_Q4_CTX", String(Self.qwen4ContextLimit), 1)
+                setenv("MOCHI_UBATCH", "256", 0)
+                if warmExists {
+                    setenv("MOCHI_Q4_WARMLIST_PATH", warmPath.path, 1)
+                } else {
+                    unsetenv("MOCHI_Q4_WARMLIST_PATH")
+                }
+                if dvExists {
+                    setenv("MOCHI_Q4_MTP_DV_PATH", dvPath.path, 1)
+                } else {
+                    unsetenv("MOCHI_Q4_MTP_DV_PATH")
+                }
+                if hasDFlash2 {
+                    setenv("MOCHI_Q4_DSPARK_PATH", dsparkPath.path, 1)
+                } else {
+                    unsetenv("MOCHI_Q4_DSPARK_PATH")
+                }
+            } else if isMiniCPM5 {
+                unsetenv("TF_SOLO_763B_ACTIVE")
+                unsetenv("TF_SOLO_763B_S12_STREAMER")
+                unsetenv("TF_SOLO_763B_MODEL_ID")
+                unsetenv("TF_SOLO_763B_EXPERTS_PER_LAYER")
+                unsetenv("MOCHI_Q4_CTX")
                 unsetenv("MOCHI_Q4_WARMLIST_PATH")
-            }
-            let dvPath = modelDir.appendingPathComponent("q4_mtp_dv64k_freq.bin")
-            if FileManager.default.fileExists(atPath: dvPath.path) {
-                setenv("MOCHI_Q4_MTP_DV_PATH", dvPath.path, 1)
-            } else {
                 unsetenv("MOCHI_Q4_MTP_DV_PATH")
-            }
-            let dsparkPath = modelDir.appendingPathComponent("dspark.gguf")
-            if hasDFlash2 {
-                setenv("MOCHI_Q4_DSPARK_PATH", dsparkPath.path, 1)
-            } else {
                 unsetenv("MOCHI_Q4_DSPARK_PATH")
+                setenv("TF_SOLO_763B_JETSAM_SAFE", shedPlan.allow ? "1" : "0", 1)
+                setenv("TF_SOLO_763B_EVICT_MIB", String(shedPlan.evictMiB), 1)
+                setenv("TF_SOLO_763B_IO_ALIGN", String(Self.soloPageAlignBytes), 1)
+            } else {
+                unsetenv("MOCHI_Q4_CTX")
+                unsetenv("MOCHI_Q4_WARMLIST_PATH")
+                unsetenv("MOCHI_Q4_MTP_DV_PATH")
+                unsetenv("MOCHI_Q4_DSPARK_PATH")
+                setenv("TF_SOLO_763B_S12_STREAMER", Self.solo763BStreamerCore, 1)
+                setenv("TF_SOLO_763B_MODEL_ID", Self.solo763BModelID, 1)
+                setenv("TF_SOLO_763B_JETSAM_SAFE", shedPlan.allow ? "1" : "0", 1)
+                setenv("TF_SOLO_763B_EVICT_MIB", String(shedPlan.evictMiB), 1)
+                setenv("TF_SOLO_763B_EXPERTS_PER_LAYER", String(Self.soloRoutedExpertsPerLayer), 1)
+                setenv("TF_SOLO_763B_IO_ALIGN", String(Self.soloPageAlignBytes), 1)
             }
-        } else if isMiniCPM5 {
-            unsetenv("TF_SOLO_763B_ACTIVE")
-            unsetenv("TF_SOLO_763B_S12_STREAMER")
-            unsetenv("TF_SOLO_763B_MODEL_ID")
-            unsetenv("TF_SOLO_763B_EXPERTS_PER_LAYER")
-            unsetenv("MOCHI_Q4_CTX")
-            unsetenv("MOCHI_Q4_WARMLIST_PATH")
-            unsetenv("MOCHI_Q4_MTP_DV_PATH")
-            unsetenv("MOCHI_Q4_DSPARK_PATH")
-            setenv("TF_SOLO_763B_JETSAM_SAFE", shedPlan.allow ? "1" : "0", 1)
-            setenv("TF_SOLO_763B_EVICT_MIB", String(shedPlan.evictMiB), 1)
-            setenv("TF_SOLO_763B_IO_ALIGN", String(Self.soloPageAlignBytes), 1)
-        } else {
-            unsetenv("MOCHI_Q4_CTX")
-            unsetenv("MOCHI_Q4_WARMLIST_PATH")
-            unsetenv("MOCHI_Q4_MTP_DV_PATH")
-            unsetenv("MOCHI_Q4_DSPARK_PATH")
-            setenv("TF_SOLO_763B_S12_STREAMER", Self.solo763BStreamerCore, 1)
-            setenv("TF_SOLO_763B_MODEL_ID", Self.solo763BModelID, 1)
-            setenv("TF_SOLO_763B_JETSAM_SAFE", shedPlan.allow ? "1" : "0", 1)
-            setenv("TF_SOLO_763B_EVICT_MIB", String(shedPlan.evictMiB), 1)
-            setenv("TF_SOLO_763B_EXPERTS_PER_LAYER", String(Self.soloRoutedExpertsPerLayer), 1)
-            setenv("TF_SOLO_763B_IO_ALIGN", String(Self.soloPageAlignBytes), 1)
-        }
-        setenv("TF_QWEN4_EXPERT_CACHE_MB", String(effectiveCacheMiB), 1)
-        if let sys = systemPrompt, !sys.isEmpty {
-            setenv("TF_QWEN4_SYSTEM", sys, 1)
-        } else {
-            unsetenv("TF_QWEN4_SYSTEM")
+            setenv("TF_QWEN4_EXPERT_CACHE_MB", String(effectiveCacheMiB), 1)
+            if let sys = systemPrompt, !sys.isEmpty {
+                setenv("TF_QWEN4_SYSTEM", sys, 1)
+            } else {
+                unsetenv("TF_QWEN4_SYSTEM")
+            }
         }
     }
 
@@ -1311,7 +1332,14 @@ public final class MochiEngine: @unchecked Sendable {
                         var dsStats = MochiDS4Stats()
                         let prc = ds4_prime(ds, &dsStats)
                         self.kvPristine = (prc == 0)
-                        self.lastKnownContextTokens = Int(dsStats.context_tokens)
+                        self.lastKnownContextTokens = (prc == 0 && (systemPrompt.isEmpty || dsStats.context_tokens > 0))
+                            ? Int(dsStats.context_tokens)
+                            : min(self.loadedContextLimit, Self.estimateSeededTokens(systemPrompt: systemPrompt, history: []))
+                    } else {
+                        self.lastKnownContextTokens = min(
+                            self.loadedContextLimit,
+                            Self.estimateSeededTokens(systemPrompt: systemPrompt, history: history)
+                        )
                     }
                     self.syncedConvID = convID
                     self.syncedLastMessageID = lastMessageID
@@ -1346,7 +1374,14 @@ public final class MochiEngine: @unchecked Sendable {
                     var stats = TFQwen4Stats()
                     let prc = tf_qwen4_prime(s, &stats)
                     self.kvPristine = (prc == 0)
-                    self.lastKnownContextTokens = Int(stats.context_tokens)
+                    self.lastKnownContextTokens = (prc == 0 && (systemPrompt.isEmpty || stats.context_tokens > 0))
+                        ? Int(stats.context_tokens)
+                        : min(self.loadedContextLimit, Self.estimateSeededTokens(systemPrompt: systemPrompt, history: []))
+                } else {
+                    self.lastKnownContextTokens = min(
+                        self.loadedContextLimit,
+                        Self.estimateSeededTokens(systemPrompt: systemPrompt, history: history)
+                    )
                 }
 
                 self.syncedConvID = convID
@@ -1354,6 +1389,16 @@ public final class MochiEngine: @unchecked Sendable {
                 cont.resume(returning: true)
             }
         }
+    }
+
+    private static func estimateSeededTokens(
+        systemPrompt: String,
+        history: [(role: String, content: String)]
+    ) -> Int {
+        // Byte-bound (~3 UTF-8 bytes/token) + chat framing until exact prefill count returns.
+        let sysBytes = systemPrompt.utf8.count
+        let histBytes = history.reduce(0) { $0 + $1.role.utf8.count + $1.content.utf8.count + 24 }
+        return max(0, (sysBytes + histBytes + 2) / 3 + 16)
     }
 
     public func currentContextTokens() async -> Int {
@@ -1480,6 +1525,7 @@ public final class MochiEngine: @unchecked Sendable {
                     let onChunk: (String) -> Void
                     var utf8Carry: [UInt8] = []
                     var thinkTracker: ThinkBudgetTracker
+                    var abortedByThermalOrCancel = false
                     init(_ shouldCancel: @escaping () -> Bool, _ onChunk: @escaping (String) -> Void, thinkBudgetTokens: Int?) {
                         self.shouldCancel = shouldCancel
                         self.onChunk = onChunk
@@ -1562,7 +1608,11 @@ public final class MochiEngine: @unchecked Sendable {
                             ctx.feedBytes(bytes, count: len)
                             ctx.thinkTracker.noteTokenCallback()
                         }
-                        if ProcessInfo.processInfo.thermalState == .critical || ctx.shouldCancel() || ctx.thinkTracker.triggered {
+                        if ProcessInfo.processInfo.thermalState == .critical || ctx.shouldCancel() {
+                            ctx.abortedByThermalOrCancel = true
+                            return 1
+                        }
+                        if ctx.thinkTracker.triggered {
                             return 1
                         }
                         return 0
@@ -1574,10 +1624,12 @@ public final class MochiEngine: @unchecked Sendable {
                     }
                     box.flushCarry()
                     let hitThink = box.thinkTracker.triggered
+                    let hitAbort = box.abortedByThermalOrCancel
                     Unmanaged<Box>.fromOpaque(opaque).release()
                     let rawErr = Self.cError(&dsStats.error_name)
+                    let wasCancelled = hitAbort || (!hitThink && rawErr == "Cancelled")
                     let hitLimit = (rc == 0 && rawErr == "TokenLimit")
-                    if rc != 0 || hitThink {
+                    if rc != 0 || hitThink || wasCancelled {
                         self.kvPristine = false
                         self.syncedConvID = nil
                         self.syncedLastMessageID = nil
@@ -1600,7 +1652,8 @@ public final class MochiEngine: @unchecked Sendable {
                     out.availableBytes = snap.available
                     out.hitTokenLimit = hitLimit
                     out.hitThinkBudget = hitThink
-                    out.errorName = (rc == 0 || hitThink) ? "" : rawErr
+                    out.wasCancelled = wasCancelled
+                    out.errorName = (rc == 0 || hitThink || wasCancelled) ? "" : rawErr
                     cont.resume(returning: out)
                     return
                 }
@@ -1619,7 +1672,11 @@ public final class MochiEngine: @unchecked Sendable {
                         ctx.feedBytes(bytes, count: len)
                         ctx.thinkTracker.noteTokenCallback()
                     }
-                    if ProcessInfo.processInfo.thermalState == .critical || ctx.shouldCancel() || ctx.thinkTracker.triggered {
+                    if ProcessInfo.processInfo.thermalState == .critical || ctx.shouldCancel() {
+                        ctx.abortedByThermalOrCancel = true
+                        return 1
+                    }
+                    if ctx.thinkTracker.triggered {
                         return 1
                     }
                     return 0
@@ -1632,12 +1689,14 @@ public final class MochiEngine: @unchecked Sendable {
                 }
                 box.flushCarry()
                 let hitThink = box.thinkTracker.triggered
+                let hitAbort = box.abortedByThermalOrCancel
                 Unmanaged<Box>.fromOpaque(opaque).release()
 
                 let rawErr = Self.cError(&stats.error_name)
+                let wasCancelled = hitAbort || (!hitThink && rawErr == "Cancelled")
                 let hitLimit = (rc == 0 && rawErr == "TokenLimit")
-                if rc != 0 || hitThink {
-                    // Force clean re-seed on next turn after ContextFull, failed turn, or budget-interrupted think.
+                if rc != 0 || hitThink || wasCancelled {
+                    // Force clean re-seed on next turn after ContextFull, failed turn, cancel, or budget-interrupted think.
                     self.kvPristine = false
                     self.syncedConvID = nil
                     self.syncedLastMessageID = nil
@@ -1660,7 +1719,8 @@ public final class MochiEngine: @unchecked Sendable {
                 out.availableBytes = snap.available
                 out.hitTokenLimit = hitLimit
                 out.hitThinkBudget = hitThink
-                out.errorName = (rc == 0 || hitThink) ? "" : rawErr
+                out.wasCancelled = wasCancelled
+                out.errorName = (rc == 0 || hitThink || wasCancelled) ? "" : rawErr
                 cont.resume(returning: out)
             }
         }

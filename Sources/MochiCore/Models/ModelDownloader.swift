@@ -38,7 +38,7 @@ public enum ModelDownloadError: Error, LocalizedError {
     }
 }
 
-/// Chunked, resumable, streaming-verified downloader for multi-shard 4-bit Qwen4 NVFP4 models.
+/// Chunked, resumable, streaming-verified downloader for multi-shard 4-bit Qwen4 GGUF models.
 public actor ModelDownloader {
     private let customSession: URLSession?
 

@@ -32,7 +32,7 @@ constexpr size_t kPageAlign = 4096;
 // Note: 83/120 are IQ1_S (2,304,000 B), 20/120 IQ2_XXS (3,041,280 B), 2/120 IQ2_S (3,778,560 B).
 constexpr size_t kBenchChunkBytes = 2580480;
 // Default 4 MiB per staging slot covers max DS-1214 expert slice (3,778,560 B + <= 8,192 B 4 KiB align pad).
-// Qwen4-35B-A3B configures 48 x 1 MiB = 48 MiB via mochi_mtlio_configure_ring_ex() so >28 cold misses/kind never overflow.
+// Qwen4-35B-A3B configures a fallback staging ring via mochi_mtlio_configure_ring_ex() (default 4 x 1 MiB; aligned slices bypass it via zero-copy).
 constexpr size_t kDefaultStagingSlotBytes = 4 * 1024 * 1024;
 constexpr size_t kMinStagingSlotBytes = 256 * 1024;
 constexpr size_t kMaxStagingSlotBytes = 4 * 1024 * 1024;
@@ -124,6 +124,7 @@ struct MTLIOState {
     size_t reserveSyncSlots = kDefaultMinSyncReserveSlots;
     id<MTLDevice> device = nil;
     id ioQueue = nil;
+    id prefetchQueue = nil;
     std::unordered_map<std::string, id> handles;
     std::unordered_map<std::string, uint64_t> fileSizes;
     std::unordered_map<std::string, int> nocacheFds;
@@ -576,6 +577,13 @@ int32_t mochi_mtlio_init(void) {
                 NSError * err = nil;
                 s.ioQueue = [s.device newIOCommandQueueWithDescriptor:desc error:&err];
                 if (s.ioQueue && err == nil) {
+                    MTLIOCommandQueueDescriptor * pdesc = [[MTLIOCommandQueueDescriptor alloc] init];
+                    pdesc.type = MTLIOCommandQueueTypeConcurrent;
+                    pdesc.priority = MTLIOPriorityNormal;
+                    pdesc.maxCommandBufferCount = 32;
+                    NSError * perr = nil;
+                    id<MTLIOCommandQueue> pq = [s.device newIOCommandQueueWithDescriptor:pdesc error:&perr];
+                    s.prefetchQueue = (pq && perr == nil) ? pq : nil;
                     rebuild_staging_pool_locked(s);
                 }
             }
@@ -921,25 +929,35 @@ int32_t mochi_mtlio_read_batch(
                         std::vector<size_t> idx;
                     };
                     std::vector<PendingZcCB> pendingZc;
+                    size_t zcHead = 0;
                     pendingZc.reserve(std::min<size_t>(16, (zcReqs.size() + kMaxZcPerCB - 1) / kMaxZcPerCB));
-                    auto drainPendingZc = [&]() {
-                        for (auto & p : pendingZc) {
-                            const bool zok = p.fence ? p.fence->wait_ok() : false;
-                            p.cb = nil;
-                            p.fence.reset();
-                            p.bufs.clear();
-                            if (!zok) {
-                                for (size_t k : p.idx) {
-                                    stagedReqs.push_back(zcReqs[k]);
-                                    stagedSizes.push_back(zcSizes[k]);
-                                }
+                    auto popOldestZc = [&]() {
+                        PendingZcCB & p = pendingZc[zcHead++];
+                        const bool zok = p.fence ? p.fence->wait_ok() : false;
+                        p.cb = nil;
+                        p.fence.reset();
+                        p.bufs.clear();
+                        if (!zok) {
+                            for (size_t k : p.idx) {
+                                stagedReqs.push_back(zcReqs[k]);
+                                stagedSizes.push_back(zcSizes[k]);
                             }
                         }
-                        pendingZc.clear();
+                        p.idx.clear();
+                        if (zcHead == pendingZc.size()) {
+                            pendingZc.clear();
+                            zcHead = 0;
+                        }
+                    };
+                    auto drainPendingZc = [&]() {
+                        while (zcHead < pendingZc.size()) {
+                            popOldestZc();
+                        }
                     };
                     for (size_t beg = 0; beg < zcReqs.size(); beg += kMaxZcPerCB) {
-                        if (pendingZc.size() >= 16 || s.inflightCBs.load(std::memory_order_acquire) >= 56) {
-                            drainPendingZc();
+                        while (zcHead < pendingZc.size() &&
+                               ((pendingZc.size() - zcHead) >= 16 || s.inflightCBs.load(std::memory_order_acquire) >= 56)) {
+                            popOldestZc();
                         }
                         const size_t end = std::min(beg + kMaxZcPerCB, zcReqs.size());
                         std::vector<id<MTLBuffer>> zcBufs;
@@ -1206,11 +1224,11 @@ int32_t mochi_mtlio_prefetch_async(const char * path, const uint64_t * offsets, 
             {
                 std::lock_guard<std::mutex> lk(s.mu);
                 const size_t reserveSlots = clamp_reserve_slots(s.stagingPool.size(), s.reserveSyncSlots);
-                if (!s.device || !s.ioQueue || s.stagingPool.size() <= reserveSlots) {
+                if (!s.device || !s.prefetchQueue || s.stagingPool.size() <= reserveSlots) {
                     return 0;
                 }
                 uint64_t fsz = 0;
-                queue = static_cast<id<MTLIOCommandQueue>>(s.ioQueue);
+                queue = static_cast<id<MTLIOCommandQueue>>(s.prefetchQueue);
                 handle = static_cast<id<MTLIOFileHandle>>(get_or_open_io_handle(s, path, &fsz));
                 if (!handle) {
                     return 0;
@@ -1940,6 +1958,7 @@ void mochi_mtlio_shutdown(void) {
     s.stagingPool.clear();
     s.slotBusy.clear();
     s.ioQueue = nil;
+    s.prefetchQueue = nil;
     s.device = nil;
     s.initialized = false;
     s.shuttingDown = false;

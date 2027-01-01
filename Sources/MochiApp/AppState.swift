@@ -132,6 +132,11 @@ public final class AppState: ObservableObject {
     private var downloadTask: Task<Void, Never>?
     private var saveDebounceTask: Task<Void, Never>?
     private var saveCommitTask: Task<Void, Never>?
+    private var lastLockSaveTask: Task<Void, Never>?
+    private var isSendingMessage = false
+    private var vaultEpoch: UInt64 = 0
+    private var modelEpoch: UInt64 = 0
+    private var activeStreamToken: UInt64 = 0
     private var lastVaultDiskSignature: VaultDiskSignature?
     private var injectedGrowthConvID: String?
     private var injectedGrowthSnap: CharacterGrowth?
@@ -236,19 +241,42 @@ public final class AppState: ObservableObject {
             commitVaultSaveNow()
         }
         guard let inFlight = saveCommitTask else { return }
-        var bgID: UIBackgroundTaskIdentifier = .invalid
-        bgID = UIApplication.shared.beginBackgroundTask(withName: "MochiVaultFlush") {
-            if bgID != .invalid {
-                UIApplication.shared.endBackgroundTask(bgID)
-                bgID = .invalid
+        struct BGTaskState: Sendable {
+            var rawID: Int = UIBackgroundTaskIdentifier.invalid.rawValue
+            var ended: Bool = false
+        }
+        let stateLock = OSAllocatedUnfairLock(initialState: BGTaskState())
+        let endOnce: @Sendable () -> Void = {
+            let raw = stateLock.withLock { st -> Int in
+                st.ended = true
+                let taken = st.rawID
+                st.rawID = UIBackgroundTaskIdentifier.invalid.rawValue
+                return taken
+            }
+            let id = UIBackgroundTaskIdentifier(rawValue: raw)
+            guard id != .invalid else { return }
+            if Thread.isMainThread {
+                MainActor.assumeIsolated { UIApplication.shared.endBackgroundTask(id) }
+            } else {
+                Task { @MainActor in UIApplication.shared.endBackgroundTask(id) }
             }
         }
-        Task {
+        let startedID = UIApplication.shared.beginBackgroundTask(withName: "MochiVaultFlush") {
+            endOnce()
+        }
+        guard startedID != .invalid else { return }
+        let expiredBeforeStore = stateLock.withLock { st -> Bool in
+            if st.ended { return true }
+            st.rawID = startedID.rawValue
+            return false
+        }
+        if expiredBeforeStore {
+            UIApplication.shared.endBackgroundTask(startedID)
+            return
+        }
+        Task { @MainActor in
             _ = await inFlight.value
-            if bgID != .invalid {
-                UIApplication.shared.endBackgroundTask(bgID)
-                bgID = .invalid
-            }
+            endOnce()
         }
     }
 
@@ -701,17 +729,22 @@ public final class AppState: ObservableObject {
     }
 
     public func unlockVault(passphrase: String) {
-        guard !isUnlocking else { return }
+        guard !isUnlocking, !isUnlocked else { return }
+        vaultEpoch &+= 1
+        let unlockEpoch = vaultEpoch
+        let priorLockSave = lastLockSaveTask
+        lastLockSaveTask = nil
         lockError = nil
         isUnlocking = true
         let activeVault = self.vault
         let box = WeakAppStateBox(self)
         Task.detached(priority: .userInitiated) {
+            _ = await priorLockSave?.value
             do {
                 let loaded = try activeVault.unlock(passphrase: passphrase)
                 let diskSig = activeVault.currentDiskSignature()
                 await MainActor.run {
-                    guard let state = box.value else { return }
+                    guard let state = box.value, state.vaultEpoch == unlockEpoch else { return }
                     state.payload = loaded
                     state.lastVaultDiskSignature = diskSig
                     state.inMemoryPassphrase = passphrase
@@ -723,9 +756,22 @@ public final class AppState: ObservableObject {
                 }
             } catch {
                 await MainActor.run {
-                    guard let state = box.value else { return }
+                    guard let state = box.value, state.vaultEpoch == unlockEpoch else { return }
                     state.isUnlocking = false
                     state.lockError = error.localizedDescription
+                    if !state.isUnlocked {
+                        activeVault.lockVault()
+                        if !state.isModelLoading && !state.isModelLoaded {
+                            Task { @MainActor [weak state] in
+                                guard let state,
+                                      state.vaultEpoch == unlockEpoch,
+                                      !state.isUnlocked,
+                                      !state.isModelLoading,
+                                      !state.isModelLoaded else { return }
+                                await state.engine.unload()
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -797,30 +843,47 @@ public final class AppState: ObservableObject {
     }
 
     public func lockVault() {
+        vaultEpoch &+= 1
+        modelEpoch &+= 1
+        activeStreamToken &+= 1
+        let lockEpoch = vaultEpoch
+
         stopIdleLoop()
         cancelGeneration()
         if saveDebounceTask != nil {
             saveDebounceTask?.cancel()
             saveDebounceTask = nil
             if vault.isUnlocked {
-                do {
-                    let snapData = try JSONSerialization.data(withJSONObject: payload, options: [])
-                    try vault.saveJSONData(snapData)
-                } catch {
-                    Self.vaultLogger.error("Vault flush on lock failed: \(error.localizedDescription, privacy: .public)")
-                }
+                commitVaultSaveNow()
             }
+        }
+        let pendingSave = saveCommitTask
+        saveCommitTask = nil
+        if let pendingSave {
+            lastLockSaveTask = pendingSave
         }
         pcBridge.stop()
         inMemoryPassphrase = nil
         lastVaultDiskSignature = nil
-        vault.lockVault()
         payload = MochiVault.defaultPayload()
+        streamingReply = ""
+        streamingThought = ""
+        activeWorkSteps = []
+        generatingConvID = nil
+        isGenerating = false
+        isIdleGenerating = false
+        isUnlocking = false
         isUnlocked = false
         isModelLoaded = false
+        isModelLoading = false
         cacheNeedsReload = false
-        Task {
-            await engine.unload()
+
+        let activeVault = self.vault
+        Task { @MainActor [weak self] in
+            _ = await pendingSave?.value
+            guard let self, self.vaultEpoch == lockEpoch else { return }
+            activeVault.lockVault()
+            await self.engine.unload()
         }
     }
 
@@ -893,12 +956,14 @@ public final class AppState: ObservableObject {
     // MARK: - Model Lifecycle
 
     public func loadModelIfReady() async {
+        guard isUnlocked, !isModelLoaded, !isModelLoading else { return }
         refreshModelStatus()
         guard let status = modelStatus, status.isReady else {
             modelError = "Brain files not installed yet. Open Settings to check storage."
             return
         }
-        guard !isModelLoaded, !isModelLoading else { return }
+        let loadVaultEpoch = vaultEpoch
+        let loadModelEpoch = modelEpoch
         isModelLoading = true
         modelError = nil
         do {
@@ -910,24 +975,36 @@ public final class AppState: ObservableObject {
                 systemPrompt: sysPrompt,
                 reasoningEffort: defaultReasoningEffort
             )
+            guard isUnlocked, vaultEpoch == loadVaultEpoch, modelEpoch == loadModelEpoch else {
+                if modelEpoch == loadModelEpoch {
+                    isModelLoading = false
+                    await engine.unload()
+                }
+                return
+            }
             loadedCacheMB = requestedCache
             cacheNeedsReload = (expertCacheMB != loadedCacheMB)
             lastTelemetry = stats
             isModelLoaded = true
         } catch {
-            modelError = error.localizedDescription
+            if vaultEpoch == loadVaultEpoch && modelEpoch == loadModelEpoch {
+                modelError = error.localizedDescription
+            }
         }
-        isModelLoading = false
+        if modelEpoch == loadModelEpoch {
+            isModelLoading = false
+        }
     }
 
     public func reloadModel() async {
-        guard !isGenerating else { return }
+        guard !isGenerating, !isSendingMessage, !isModelLoading else { return }
         await unloadModel()
         await loadModelIfReady()
     }
 
     public func unloadModel() async {
-        guard !isGenerating else { return }
+        guard !isGenerating, !isSendingMessage, !isModelLoading else { return }
+        modelEpoch &+= 1
         isModelLoaded = false
         cacheNeedsReload = false
         await engine.unload()
@@ -954,17 +1031,22 @@ public final class AppState: ObservableObject {
 
     public func sendUserMessage(_ rawInput: String) async {
         let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !isGenerating else { return }
+        guard !trimmed.isEmpty, !isGenerating, !isSendingMessage, isUnlocked else { return }
+        let startEpoch = vaultEpoch
+        isSendingMessage = true
+        defer { isSendingMessage = false }
+
         lastUserActivityAt = Date()
         userRepliedSinceLastIdle = true
 
         // If an external USB sync landed while idle, pull it before appending new turns.
         await reloadVaultIfChangedOnDisk()
+        guard isUnlocked, vaultEpoch == startEpoch else { return }
 
         if !isModelLoaded {
             await loadModelIfReady()
-            if !isModelLoaded { return }
         }
+        guard isUnlocked, vaultEpoch == startEpoch, isModelLoaded else { return }
 
         let targetConvID = activeConversation.id
         var conv = activeConversation
@@ -1202,8 +1284,12 @@ public final class AppState: ObservableObject {
         var lastToolBatchSignature = ""
         var duplicateToolBatchCount = 0
         var consecutiveUnclosedToolCalls = 0
+        var turnAborted = false
 
         while !isCancelRequested() {
+            activeStreamToken &+= 1
+            let streamToken = activeStreamToken
+            defer { activeStreamToken &+= 1 }
             let rawBufferLock = OSAllocatedUnfairLock(initialState: "")
             let parseScheduledLock = OSAllocatedUnfairLock(initialState: false)
             let roundPrefixVisible = accumulatedVisible
@@ -1258,7 +1344,10 @@ public final class AppState: ObservableObject {
                             let mergedVisible = Self.joinVisibleChunks(roundPrefixVisible, scrubbed, seamless: seamlessJoin)
                             let mergedThought = Self.joinThoughtChunks(roundPrefixThought, parsed.thinking)
                             Task { @MainActor [weak self] in
-                                guard let self, self.isGenerating else { return }
+                                guard let self,
+                                      self.isGenerating,
+                                      !self.isCancelRequested(),
+                                      self.activeStreamToken == streamToken else { return }
                                 self.streamingThought = mergedThought
                                 self.streamingReply = mergedVisible
                                 if self.voiceReplyEnabled && parsed.toolCalls.isEmpty && !parsed.hasUnclosedToolCall {
@@ -1270,6 +1359,10 @@ public final class AppState: ObservableObject {
                 )
                 lastTelemetry = stats
                 MochiEngine.recordPerfTelemetry(stats, cacheMB: loadedCacheMB, deepMode: isDeepTurn)
+                if stats.wasCancelled {
+                    turnAborted = true
+                    break
+                }
                 roundError = stats.errorName
                 hitTokenLimit = stats.hitTokenLimit
                 roundHitThinkBudget = stats.hitThinkBudget
@@ -1460,7 +1553,7 @@ public final class AppState: ObservableObject {
 
         // Finalize directly with a clean KV reset whenever thinking exhausted headroom or zero visible text was produced.
         let needsFinalization = hitThinkBudget || (accumulatedVisible.isEmpty && (!combinedThought.isEmpty || !collectedToolSteps.isEmpty))
-        if !isCancelRequested() && modelError == nil && needsFinalization {
+        if !isCancelRequested() && !turnAborted && modelError == nil && needsFinalization {
             usedFinalizationFallback = true
             var resetOK = true
             do {
@@ -1485,6 +1578,9 @@ public final class AppState: ObservableObject {
                 let finalMaxTokens = max(256, activeCtxLimit - liveFinalCtx - 256)
                 let finalLock = OSAllocatedUnfairLock(initialState: "")
                 let finalSchedLock = OSAllocatedUnfairLock(initialState: false)
+                activeStreamToken &+= 1
+                let finalStreamToken = activeStreamToken
+                defer { activeStreamToken &+= 1 }
                 do {
                     let finalStats = try await engine.generate(
                         role: "user",
@@ -1514,7 +1610,10 @@ public final class AppState: ObservableObject {
                                 let scrubbed = Sanitizer.normalizeHumanTypography(Sanitizer.stripStageActions(parsed.visibleText).text)
                                 let mergedFinal = Self.joinVisibleChunks(finalPrefixVisible, scrubbed, seamless: false)
                                 Task { @MainActor [weak self] in
-                                    guard let self, self.isGenerating else { return }
+                                    guard let self,
+                                          self.isGenerating,
+                                          !self.isCancelRequested(),
+                                          self.activeStreamToken == finalStreamToken else { return }
                                     self.streamingReply = mergedFinal
                                     if self.voiceReplyEnabled && parsed.toolCalls.isEmpty && !parsed.hasUnclosedToolCall {
                                         self.voice.feedStreamingSpeech(mergedFinal, finished: false)
@@ -1545,6 +1644,10 @@ public final class AppState: ObservableObject {
                 }
             }
             engine.invalidateSyncedConversation()
+        }
+
+        guard isUnlocked, vaultEpoch == startEpoch else {
+            return
         }
 
         if voiceReplyEnabled && !isCancelRequested() {
@@ -1578,7 +1681,7 @@ public final class AppState: ObservableObject {
             )
             saveConversationState(saveConv)
             flushVaultSaveNow()
-            if modelError == nil && !isCancelRequested() && !usedFinalizationFallback {
+            if modelError == nil && !isCancelRequested() && !usedFinalizationFallback && !turnAborted && !hitThinkBudget {
                 engine.markSynced(convID: targetConvID, lastMessageID: assistantMsg.id)
                 injectedGrowthConvID = targetConvID
                 injectedGrowthSnap = MemoryStore.characterGrowth(from: payload)
@@ -1587,6 +1690,7 @@ public final class AppState: ObservableObject {
             scheduleVaultSave()
         }
 
+        activeStreamToken &+= 1
         streamingReply = ""
         streamingThought = ""
         activeWorkSteps = []
@@ -1620,6 +1724,7 @@ public final class AppState: ObservableObject {
     }
 
     public func cancelGeneration() {
+        activeStreamToken &+= 1
         setCancelRequested(true)
         voice.stopSpeaking()
     }
@@ -1770,7 +1875,7 @@ public final class AppState: ObservableObject {
     }
 
     private func runOneAwakeIdleTick() async {
-        guard isUnlocked, vault.isUnlocked, currentScenePhase == .active, !isGenerating, isModelLoaded else {
+        guard isUnlocked, vault.isUnlocked, currentScenePhase == .active, !isGenerating, !isSendingMessage, isModelLoaded else {
             return
         }
         let effHost = LivingMind.HostInteroception(
@@ -1834,7 +1939,7 @@ public final class AppState: ObservableObject {
             scheduleVaultSave()
 
         case "INITIATE_SPEAK":
-            guard currentScenePhase == .active, !isGenerating, isModelLoaded else {
+            guard currentScenePhase == .active, !isGenerating, !isSendingMessage, isModelLoaded else {
                 act247 = prevACT
                 if replied { userRepliedSinceLastIdle = true }
                 return
@@ -1875,11 +1980,12 @@ public final class AppState: ObservableObject {
                 }
             }
 
-            guard !Task.isCancelled, currentScenePhase == .active, !isGenerating, isModelLoaded else {
+            guard !Task.isCancelled, currentScenePhase == .active, !isGenerating, !isSendingMessage, isModelLoaded else {
                 act247 = prevACT
                 if replied { userRepliedSinceLastIdle = true }
                 return
             }
+            let tickEpoch = vaultEpoch
             let targetConvID = activeConversation.id
             let priorMessages = activeConversation.messages
             let folded = MemoryStore.foldedHistory(messages: priorMessages)
@@ -1891,29 +1997,47 @@ public final class AppState: ObservableObject {
             generatingConvID = targetConvID
             setCancelRequested(false)
             defer {
-                generatingConvID = nil
-                isIdleGenerating = false
-                isGenerating = false
+                if vaultEpoch == tickEpoch {
+                    generatingConvID = nil
+                    isIdleGenerating = false
+                    isGenerating = false
+                }
             }
 
+            let preIdleCtx = await engine.currentContextTokens()
+            let preIdleLimit = await engine.currentContextLimit()
+            let idleForceReset = preIdleCtx >= Int(Double(preIdleLimit) * 0.72)
             _ = try? await engine.syncConversation(
                 convID: targetConvID,
-                lastMessageID: priorMessages.last?.id,
+                lastMessageID: idleForceReset ? nil : priorMessages.last?.id,
                 systemPrompt: staticSysPrompt,
                 reasoningEffort: defaultReasoningEffort,
                 history: seedPairs,
-                forceReset: false
+                forceReset: idleForceReset
             )
+
+            let idleCtx = await engine.currentContextTokens()
+            let idleCtxLimit = await engine.currentContextLimit()
+            let idleMaxTokens = min(512, max(128, idleCtxLimit - idleCtx - 256))
+
+            guard isUnlocked, vaultEpoch == tickEpoch, !isCancelRequested() else {
+                if vaultEpoch == tickEpoch {
+                    act247 = prevACT
+                    if replied { userRepliedSinceLastIdle = true }
+                }
+                return
+            }
 
             let contextSection = gatheredContext.isEmpty ? "" : "\n\nNotes gathered:\n\(gatheredContext)"
             let idlePrompt = "[Autonomous idle check-in] You had a quiet moment and got curious about: \(topic).\(contextSection)\nShare one brief, natural, genuine thought in your own voice (no stage directions, no status jargon, do not invoke tools or emit <tool_call> tags)."
 
             let rawLock = OSAllocatedUnfairLock(initialState: "")
+            let stats: EngineTelemetry
             do {
-                _ = try await engine.generate(
+                stats = try await engine.generate(
                     role: "user",
                     userText: idlePrompt,
-                    maxTokens: 512,
+                    maxTokens: idleMaxTokens,
                     temperature: 0.72,
                     topP: 0.95,
                     minP: 0.05,
@@ -1926,14 +2050,30 @@ public final class AppState: ObservableObject {
                         rawLock.withLock { $0 += chunk }
                     }
                 )
+                if vaultEpoch == tickEpoch {
+                    lastTelemetry = stats
+                }
             } catch {
-                act247 = prevACT
-                if replied { userRepliedSinceLastIdle = true }
+                if vaultEpoch == tickEpoch {
+                    act247 = prevACT
+                    if replied { userRepliedSinceLastIdle = true }
+                }
                 return
             }
-            guard !isCancelRequested() else {
-                act247 = prevACT
-                if replied { userRepliedSinceLastIdle = true }
+            guard isUnlocked,
+                  vaultEpoch == tickEpoch,
+                  !isCancelRequested(),
+                  ProcessInfo.processInfo.thermalState != .critical,
+                  stats.errorName.isEmpty,
+                  !stats.hitThinkBudget,
+                  !stats.wasCancelled else {
+                if vaultEpoch == tickEpoch {
+                    if !stats.errorName.isEmpty || stats.hitThinkBudget || stats.wasCancelled {
+                        engine.invalidateSyncedConversation()
+                    }
+                    act247 = prevACT
+                    if replied { userRepliedSinceLastIdle = true }
+                }
                 return
             }
 
@@ -2046,6 +2186,7 @@ public final class AppState: ObservableObject {
             modelError = "Vault serialization failed: \(error.localizedDescription)"
             return
         }
+        let saveEpoch = vaultEpoch
         let prevCommit = saveCommitTask
         let box = WeakAppStateBox(self)
         saveCommitTask = Task.detached(priority: .utility) {
@@ -2060,13 +2201,15 @@ public final class AppState: ObservableObject {
                     let reloaded = try activeVault.loadPayload()
                     let reloadedSig = activeVault.currentDiskSignature()
                     await MainActor.run {
-                        box.value?.modelError = "Vault updated externally over USB; reloaded latest copy."
-                        box.value?.applyExternalVaultReload(reloaded, newSignature: reloadedSig)
+                        guard let s = box.value, s.vaultEpoch == saveEpoch else { return }
+                        s.modelError = "Vault updated externally over USB; reloaded latest copy."
+                        s.applyExternalVaultReload(reloaded, newSignature: reloadedSig)
                     }
                 } catch {
                     Self.vaultLogger.error("External vault reload failed: \(error.localizedDescription, privacy: .public)")
                     await MainActor.run {
-                        box.value?.modelError = "Vault reload failed: \(error.localizedDescription)"
+                        guard let s = box.value, s.vaultEpoch == saveEpoch else { return }
+                        s.modelError = "Vault reload failed: \(error.localizedDescription)"
                     }
                 }
                 return
@@ -2075,12 +2218,14 @@ public final class AppState: ObservableObject {
                 try activeVault.saveJSONData(snapData)
                 let savedSig = activeVault.currentDiskSignature()
                 await MainActor.run {
-                    box.value?.lastVaultDiskSignature = savedSig
+                    guard let s = box.value, s.vaultEpoch == saveEpoch else { return }
+                    s.lastVaultDiskSignature = savedSig
                 }
             } catch {
                 Self.vaultLogger.error("Vault save failed: \(error.localizedDescription, privacy: .public)")
                 await MainActor.run {
-                    box.value?.modelError = "Vault save failed: \(error.localizedDescription)"
+                    guard let s = box.value, s.vaultEpoch == saveEpoch else { return }
+                    s.modelError = "Vault save failed: \(error.localizedDescription)"
                 }
             }
         }
