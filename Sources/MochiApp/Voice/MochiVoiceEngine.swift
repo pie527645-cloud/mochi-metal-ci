@@ -328,16 +328,19 @@ public final class MochiVoiceEngine: @unchecked Sendable {
             let w0 = 2.0 * .pi * freq / sr
             let cosW = cos(w0)
             let sinW = sin(w0)
-            let alpha = (sinW * 0.5) * sqrt((a + 1.0 / a) * (1.0 / slope - 1.0) + 2.0)
+            let invA = 1.0 / a
+            let invSlope = 1.0 / slope
+            let alpha = (sinW * 0.5) * sqrt((a + invA) * (invSlope - 1.0) + 2.0)
             let sq = 2.0 * sqrt(a) * alpha
-            let a0 = (a + 1.0) - (a - 1.0) * cosW + sq
-            return Biquad(
-                b0: (a * ((a + 1.0) + (a - 1.0) * cosW + sq)) / a0,
-                b1: (-2.0 * a * ((a - 1.0) + (a + 1.0) * cosW)) / a0,
-                b2: (a * ((a + 1.0) + (a - 1.0) * cosW - sq)) / a0,
-                a1: (2.0 * ((a - 1.0) - (a + 1.0) * cosW)) / a0,
-                a2: ((a + 1.0) - (a - 1.0) * cosW - sq) / a0
-            )
+            let aPlus = a + 1.0
+            let aMinus = a - 1.0
+            let a0 = aPlus - aMinus * cosW + sq
+            let b0 = (a * (aPlus + aMinus * cosW + sq)) / a0
+            let b1 = (-2.0 * a * (aMinus + aPlus * cosW)) / a0
+            let b2 = (a * (aPlus + aMinus * cosW - sq)) / a0
+            let a1 = (2.0 * (aMinus - aPlus * cosW)) / a0
+            let a2 = (aPlus - aMinus * cosW - sq) / a0
+            return Biquad(b0: b0, b1: b1, b2: b2, a1: a1, a2: a2)
         }
 
         static func bandPass(sr: Double, lowFreq: Double, highFreq: Double) -> [Biquad] {

@@ -88,7 +88,12 @@ public final class VoiceController: NSObject, ObservableObject {
 
         do {
             let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playAndRecord, mode: .measurement, options: [.defaultToSpeaker, .allowBluetooth])
+            #if compiler(>=6.2)
+            let catOpts: AVAudioSession.CategoryOptions = [.defaultToSpeaker, .allowBluetoothHFP]
+            #else
+            let catOpts: AVAudioSession.CategoryOptions = [.defaultToSpeaker, .allowBluetooth]
+            #endif
+            try session.setCategory(.playAndRecord, mode: .measurement, options: catOpts)
             try session.setActive(true, options: .notifyOthersOnDeactivation)
 
             let inputNode = micAudioEngine.inputNode

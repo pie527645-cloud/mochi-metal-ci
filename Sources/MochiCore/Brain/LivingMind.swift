@@ -125,10 +125,11 @@ public enum LivingMind {
                 let baseOff = layer * expertCount * 4
                 for e in 0..<expertCount {
                     let off = baseOff + e * 4
-                    let bits = UInt32(raw[off])
-                        | (UInt32(raw[off + 1]) << 8)
-                        | (UInt32(raw[off + 2]) << 16)
-                        | (UInt32(raw[off + 3]) << 24)
+                    let b0 = UInt32(raw[off])
+                    let b1 = UInt32(raw[off + 1]) << 8
+                    let b2 = UInt32(raw[off + 2]) << 16
+                    let b3 = UInt32(raw[off + 3]) << 24
+                    let bits = b0 | b1 | b2 | b3
                     let val = Float(bitPattern: bits)
                     guard val.isFinite, abs(val) <= maxAbs + 1e-6 else { return false }
                     sum += Double(val)
@@ -2123,7 +2124,7 @@ public enum LivingMind {
         let somatic = fNow.toSomaticState(now: now)
         let turnEmb = event.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? nil
-            : hashUnitEmbedding(event.text, dim: 64)
+            : hashUnitEmbedding(event.text, dim: LivingMind.latentAnchorDim)
         let conativeBias = conatus.step(
             field: fNow,
             eventKind: event.eventKind,
@@ -2537,7 +2538,7 @@ public enum LivingMind {
             }
             let turnEmb = probeText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? nil
-                : hashUnitEmbedding(probeText, dim: 64)
+                : hashUnitEmbedding(probeText, dim: LivingMind.latentAnchorDim)
             _ = conatus.step(
                 field: next,
                 eventKind: effEventKind,
@@ -2556,7 +2557,7 @@ public enum LivingMind {
             var conatus = ConativeDesireEngine.load(from: payload)
             let conEmb = probeText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? nil
-                : hashUnitEmbedding(probeText, dim: 64)
+                : hashUnitEmbedding(probeText, dim: LivingMind.latentAnchorDim)
             let errNew = clamp01(0.50 * sig.ambiguity + 0.50 * sig.dissonance)
             let before = conatus.state
             _ = conatus.updateMetaOnResponse(
@@ -3559,10 +3560,11 @@ public final class LatentInteroceptorV2: @unchecked Sendable {
     }
 
     private static func readU32LE(_ raw: UnsafeRawBufferPointer, offset: Int) -> UInt32 {
-        UInt32(raw[offset])
-            | (UInt32(raw[offset + 1]) << 8)
-            | (UInt32(raw[offset + 2]) << 16)
-            | (UInt32(raw[offset + 3]) << 24)
+        let b0 = UInt32(raw[offset])
+        let b1 = UInt32(raw[offset + 1]) << 8
+        let b2 = UInt32(raw[offset + 2]) << 16
+        let b3 = UInt32(raw[offset + 3]) << 24
+        return b0 | b1 | b2 | b3
     }
 
     private static func readU64LE(_ raw: UnsafeRawBufferPointer, offset: Int) -> UInt64 {
@@ -4217,10 +4219,11 @@ public final class LatentToMPragmaticV1: @unchecked Sendable {
     }
 
     private static func readU32LE(_ raw: UnsafeRawBufferPointer, offset: Int) -> UInt32 {
-        UInt32(raw[offset])
-            | (UInt32(raw[offset + 1]) << 8)
-            | (UInt32(raw[offset + 2]) << 16)
-            | (UInt32(raw[offset + 3]) << 24)
+        let b0 = UInt32(raw[offset])
+        let b1 = UInt32(raw[offset + 1]) << 8
+        let b2 = UInt32(raw[offset + 2]) << 16
+        let b3 = UInt32(raw[offset + 3]) << 24
+        return b0 | b1 | b2 | b3
     }
 
     private static func readU64LE(_ raw: UnsafeRawBufferPointer, offset: Int) -> UInt64 {
@@ -6068,14 +6071,16 @@ public final class TitansSTCEngram: @unchecked Sendable {
             for i in 0..<Self.magicBytes.count {
                 guard raw[i] == Self.magicBytes[i] else { return nil }
             }
-            let d = Int(UInt32(raw[8])
-                | (UInt32(raw[9]) << 8)
-                | (UInt32(raw[10]) << 16)
-                | (UInt32(raw[11]) << 24))
-            let ver = UInt32(raw[12])
-                | (UInt32(raw[13]) << 8)
-                | (UInt32(raw[14]) << 16)
-                | (UInt32(raw[15]) << 24)
+            let d0 = UInt32(raw[8])
+            let d1 = UInt32(raw[9]) << 8
+            let d2 = UInt32(raw[10]) << 16
+            let d3 = UInt32(raw[11]) << 24
+            let d = Int(d0 | d1 | d2 | d3)
+            let v0 = UInt32(raw[12])
+            let v1 = UInt32(raw[13]) << 8
+            let v2 = UInt32(raw[14]) << 16
+            let v3 = UInt32(raw[15]) << 24
+            let ver: UInt32 = v0 | v1 | v2 | v3
             guard ver == Self.formatVersion, d >= 1, d <= Self.maxDim else { return nil }
             let payloadBytes = d * d * 2
             guard payloadBytes <= Self.maxEngramBytes, raw.count == Self.headerBytes + payloadBytes else {
@@ -7591,10 +7596,11 @@ public enum LedgerIntegrity {
         for chunkOff in stride(from: 0, to: msg.count, by: 64) {
             for i in 0..<16 {
                 let o = chunkOff + i * 4
-                w[i] = (UInt32(msg[o]) << 24)
-                    | (UInt32(msg[o + 1]) << 16)
-                    | (UInt32(msg[o + 2]) << 8)
-                    | UInt32(msg[o + 3])
+                let m0 = UInt32(msg[o]) << 24
+                let m1 = UInt32(msg[o + 1]) << 16
+                let m2 = UInt32(msg[o + 2]) << 8
+                let m3 = UInt32(msg[o + 3])
+                w[i] = m0 | m1 | m2 | m3
             }
             for i in 16..<64 {
                 let s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3)

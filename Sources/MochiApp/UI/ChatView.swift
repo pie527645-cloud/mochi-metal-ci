@@ -726,7 +726,7 @@ private struct ThreadsDrawer: View {
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 12)
                         .background(MochiTheme.surface)
-                        .overlay(Rectangle().fill(MochiTheme.hairline).frame(height: 0.5), alignment: .top)
+                        .overlay(alignment: .top) { Rectangle().fill(MochiTheme.hairline).frame(height: 0.5) }
                 }
                 .buttonStyle(.plain)
             }

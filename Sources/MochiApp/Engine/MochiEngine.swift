@@ -522,7 +522,11 @@ public final class MochiEngine: @unchecked Sendable {
         defer { try? fh.close() }
         guard let hdr = try? fh.read(upToCount: 8), hdr.count == 8 else { return false }
         let magic = Data(hdr[0..<4])
-        let ver = UInt32(hdr[4]) | (UInt32(hdr[5]) << 8) | (UInt32(hdr[6]) << 16) | (UInt32(hdr[7]) << 24)
+        let v0 = UInt32(hdr[4])
+        let v1 = UInt32(hdr[5]) << 8
+        let v2 = UInt32(hdr[6]) << 16
+        let v3 = UInt32(hdr[7]) << 24
+        let ver = v0 | v1 | v2 | v3
         return magic == Data([0x47, 0x47, 0x55, 0x46]) && ver == 3
     }
 

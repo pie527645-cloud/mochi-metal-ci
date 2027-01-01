@@ -172,7 +172,11 @@ public enum WebFetchTool {
                     let isV4Map = bytes[0..<10].allSatisfy { $0 == 0 } && bytes[10] == 0xFF && bytes[11] == 0xFF
                     if isLoop || isULA || isLL { return false }
                     if isV4Map {
-                        let v4 = (UInt32(bytes[12]) << 24) | (UInt32(bytes[13]) << 16) | (UInt32(bytes[14]) << 8) | UInt32(bytes[15])
+                        let a0 = UInt32(bytes[12]) << 24
+                        let a1 = UInt32(bytes[13]) << 16
+                        let a2 = UInt32(bytes[14]) << 8
+                        let a3 = UInt32(bytes[15])
+                        let v4 = a0 | a1 | a2 | a3
                         if isBlockedIPv4(v4) { return false }
                     }
                     sawAddr = true
