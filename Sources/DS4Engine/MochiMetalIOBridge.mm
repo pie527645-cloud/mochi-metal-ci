@@ -859,6 +859,14 @@ int32_t mochi_mtlio_read_batch(
             if (!zcReqs.empty()) {
                 @autoreleasepool {
                     constexpr size_t kMaxZcPerCB = 64;
+                    struct PendingZcCB {
+                        id<MTLIOCommandBuffer> cb = nil;
+                        std::shared_ptr<CompletionFence> fence;
+                        std::vector<id<MTLBuffer>> bufs;
+                        std::vector<size_t> idx;
+                    };
+                    std::vector<PendingZcCB> pendingZc;
+                    pendingZc.reserve((zcReqs.size() + kMaxZcPerCB - 1) / kMaxZcPerCB);
                     for (size_t beg = 0; beg < zcReqs.size(); beg += kMaxZcPerCB) {
                         const size_t end = std::min(beg + kMaxZcPerCB, zcReqs.size());
                         std::vector<id<MTLBuffer>> zcBufs;
@@ -896,13 +904,18 @@ int32_t mochi_mtlio_read_batch(
                         if (!zcBufs.empty()) {
                             std::shared_ptr<CompletionFence> zf = attach_fence(zcb);
                             [zcb commit];
-                            const bool zok = zf ? zf->wait_ok() : false;
-                            zcBufs.clear();
-                            if (!zok) {
-                                for (size_t k : zcIdx) {
-                                    stagedReqs.push_back(zcReqs[k]);
-                                    stagedSizes.push_back(zcSizes[k]);
-                                }
+                            pendingZc.push_back({zcb, std::move(zf), std::move(zcBufs), std::move(zcIdx)});
+                        }
+                    }
+                    for (auto & p : pendingZc) {
+                        const bool zok = p.fence ? p.fence->wait_ok() : false;
+                        p.cb = nil;
+                        p.fence.reset();
+                        p.bufs.clear();
+                        if (!zok) {
+                            for (size_t k : p.idx) {
+                                stagedReqs.push_back(zcReqs[k]);
+                                stagedSizes.push_back(zcSizes[k]);
                             }
                         }
                     }

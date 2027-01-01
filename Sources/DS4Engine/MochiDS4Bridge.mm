@@ -323,9 +323,13 @@ struct NativeMTPState {
     int32_t n_draft_lo = 3;
     int32_t n_draft_hi = 7;
     int32_t n_draft_max = 7;
-    int32_t n_draft_cur = 7;
+    int32_t n_draft_cur = 5;
     bool two_shape = true;
-    double ema_acc = 0.65;
+    double ema_acc = 0.0;
+    double ema_ms_b4 = 0.0;
+    double ema_ms_b6 = 0.0;
+    double ema_ms_b8 = 0.0;
+    uint32_t nd_steps = 0;
     int32_t ctx_max = 16384;
     int32_t kv_pos = 0;
     std::vector<float> pending_h;
@@ -595,9 +599,13 @@ static bool native_mtp_init(MochiDS4Session * s) {
     mtp.n_draft_lo = 3;
     mtp.n_draft_hi = kDFlash2MaxBlock - 1;
     mtp.n_draft_max = kDFlash2MaxBlock - 1;
-    mtp.n_draft_cur = mtp.n_draft_hi;
+    mtp.n_draft_cur = std::min<int32_t>(5, mtp.n_draft_max);
     mtp.two_shape = true;
-    mtp.ema_acc = 0.65;
+    mtp.ema_acc = 0.0;
+    mtp.ema_ms_b4 = 0.0;
+    mtp.ema_ms_b6 = 0.0;
+    mtp.ema_ms_b8 = 0.0;
+    mtp.nd_steps = 0;
     int32_t env_nd = 0;
     if (parse_env_i32("MOCHI_Q4_NDRAFT", kDFlash2MaxBlock - 1, &env_nd) && env_nd >= 1) {
         mtp.n_draft_max = env_nd;
@@ -1756,7 +1764,7 @@ MochiDS4Session *ds4_open(
 
     const bool q4_kv_q8_pre = is_qwen4 && (std::getenv("MOCHI_Q4_KV_Q8") != nullptr);
     setenv("LLAMA_MOE_ARENA_MIB", "auto", 0);
-    setenv("LLAMA_MOE_ARENA_RESERVE_MIB", is_qwen4 ? (want_native_mtp ? (q4_kv_q8_pre ? "700" : "610") : (has_dflash2 ? "853" : "588")) : "1800", is_qwen4 ? 1 : 0);
+    setenv("LLAMA_MOE_ARENA_RESERVE_MIB", is_qwen4 ? (want_native_mtp ? (q4_kv_q8_pre ? "700" : "610") : (has_dflash2 ? (q4_kv_q8_pre ? "943" : "853") : (q4_kv_q8_pre ? "678" : "588"))) : "1800", is_qwen4 ? 1 : 0);
     // Default Tier-2 purgeable pool to 0 MiB: Cloud Mac XNU probe (#9) showed drop=0.0 under zero pressure,
     // so opt in via LLAMA_MOE_TIER2_MIB only after on-device iPhone Jetsam measurement.
     setenv("LLAMA_MOE_TIER2_MIB", "0", 0);
@@ -2681,6 +2689,7 @@ int32_t ds4_chat_role(
             std::array<DFlash2ProbDist, kDFlash2MaxBlock> qdist{};
             std::array<bool, kDFlash2MaxBlock> from_df{};
             int32_t n_d = 0;
+            const double t_step0 = now_sec();
             if (max_d > 0 && session->is_qwen4 && std::getenv("MOCHI_NO_SUFFIX") == nullptr) {
                 int32_t sfx_buf[kDFlash2MaxBlock]{};
                 const int32_t sfx_n = sfx_lookup_ext(&session->suffix_ctx, nullptr, 0, max_d, sfx_buf);
@@ -2720,7 +2729,6 @@ int32_t ds4_chat_role(
                 }
             }
 
-            const double t_step0 = now_sec();
             const int32_t n_v = 1 + n_d;
             std::array<llama_token, kDFlash2MaxBlock> vtoks{};
             vtoks[0] = last_tok;
@@ -2840,13 +2848,36 @@ int32_t ds4_chat_role(
                 }
             }
             pos_next += n_keep;
-            if (session->mtp.enabled && session->mtp.two_shape && n_d > 0) {
+            if (session->mtp.enabled && session->mtp.two_shape && n_d > 0 && n_keep > 0) {
+                const double step_ms = std::max(0.01, (now_sec() - t_step0) * 1000.0);
+                const double ms_per_tok = step_ms / static_cast<double>(n_keep);
                 const double acc_r = static_cast<double>(k_acc) / static_cast<double>(n_d);
-                session->mtp.ema_acc = 0.70 * session->mtp.ema_acc + 0.30 * acc_r;
-                if (session->mtp.ema_acc < 0.35) {
-                    session->mtp.n_draft_cur = session->mtp.n_draft_lo;
-                } else if (session->mtp.ema_acc >= 0.50) {
-                    session->mtp.n_draft_cur = session->mtp.n_draft_hi;
+                auto upd = [](double & ema, double v) { ema = (ema <= 0.0) ? v : (0.75 * ema + 0.25 * v); };
+                upd(session->mtp.ema_acc, acc_r);
+                if (draft_budget <= 3) upd(session->mtp.ema_ms_b4, ms_per_tok);
+                else if (draft_budget <= 5) upd(session->mtp.ema_ms_b6, ms_per_tok);
+                else upd(session->mtp.ema_ms_b8, ms_per_tok);
+                const uint32_t st = ++session->mtp.nd_steps;
+                const int32_t cap = session->mtp.n_draft_max;
+                if ((st % 6U) == 0U && cap > 3) {
+                    const double b4 = session->mtp.ema_ms_b4;
+                    const double b6 = session->mtp.ema_ms_b6;
+                    const double b8 = session->mtp.ema_ms_b8;
+                    if (session->mtp.n_draft_cur <= 3) {
+                        if (session->mtp.ema_acc >= 0.65 && (b6 <= 0.0 || b4 <= 0.0 || b6 < b4 * 0.98)) {
+                            session->mtp.n_draft_cur = std::min<int32_t>(5, cap);
+                        }
+                    } else if (session->mtp.n_draft_cur <= 5) {
+                        if ((b4 > 0.0 && b6 > b4 * 1.02) || (session->mtp.ema_acc < 0.48 && b4 <= 0.0)) {
+                            session->mtp.n_draft_cur = 3;
+                        } else if (cap >= 7 && session->mtp.ema_acc >= 0.78 && (b8 <= 0.0 || b8 < b6 * 0.98)) {
+                            session->mtp.n_draft_cur = 7;
+                        }
+                    } else {
+                        if ((b6 > 0.0 && b8 > b6 * 1.02) || session->mtp.ema_acc < 0.60) {
+                            session->mtp.n_draft_cur = 5;
+                        }
+                    }
                 }
             } else if (session->dflash2.enabled && session->dflash2.adaptive_ndraft && n_d > 0 && n_keep > 0) {
                 // Update ms/tok hill-climber across B=4 (n_draft=3), B=6 (5), B=8 (7).

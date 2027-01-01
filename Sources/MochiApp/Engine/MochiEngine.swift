@@ -62,6 +62,7 @@ public final class MochiEngine: @unchecked Sendable {
     public static let qwen4JetsamCapMiB = 6_144
     public static let qwen4DenseMiB: Double = 2_015.6
     public static let qwen4KV16KMiB: Double = 184.0
+    public static let qwen4KVQ816KMiB: Double = 274.0
     public static let qwen4Compute512MiB: Double = 140.0
     public static let qwen4Compute256MiB: Double = 96.0
     public static let qwen4DFlash2MiB: Double = 265.0
@@ -80,7 +81,8 @@ public final class MochiEngine: @unchecked Sendable {
         hasDFlash2: Bool = false,
         hasNativeMTP: Bool = true
     ) -> Double {
-        let kvMiB = qwen4KV16KMiB * (Double(max(1024, ctx)) / 16_384.0)
+        let baseKvMiB = (getenv("MOCHI_Q4_KV_Q8") != nil) ? qwen4KVQ816KMiB : qwen4KV16KMiB
+        let kvMiB = baseKvMiB * (Double(max(1024, ctx)) / 16_384.0)
         let computeMiB = (ubatch >= 512) ? qwen4Compute512MiB : qwen4Compute256MiB
         let draftMiB = hasNativeMTP ? qwen4NativeMTPMiB : (hasDFlash2 ? qwen4DFlash2MiB : 0.0)
         return qwen4DenseMiB + kvMiB + computeMiB + draftMiB + qwen4MTLIORingMiB + qwen4AppOverheadMiB
@@ -868,7 +870,7 @@ public final class MochiEngine: @unchecked Sendable {
         return g
     }
 
-    /// Fail-closed Jetsam watermark shedder backed by os_proc_available_memory() (DS-763B S12 parity; MiniCPM5 & Qwen4 6348 MiB FG profiles).
+    /// Fail-closed Jetsam watermark shedder backed by os_proc_available_memory() (DS-763B S12 parity; MiniCPM5 & Qwen4 6144 MiB FG profiles).
     public static func jetsamSafeShedPlan(requestedIncomingMiB: Int, currentCacheMiB: Int, thermalState: ProcessInfo.ThermalState = ProcessInfo.processInfo.thermalState, reusablePoolMiB: Int = 0, miniCPM5Active: Bool = false, qwen4Active: Bool = false) -> (allow: Bool, evictMiB: Int, availMiB: Int) {
         let capMiB = (qwen4Active || miniCPM5Active) ? qwen4JetsamCapMiB : soloJetsamCapMiB
         let maxCacheMiB = qwen4Active ? qwen4MaxExpertCacheMiB : (miniCPM5Active ? miniCPM5MaxExpertCacheMiB : soloMaxExpertCacheMiB)
