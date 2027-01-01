@@ -1806,14 +1806,21 @@ public final class AppState: ObservableObject {
             _ = maybeRunBiologicalSleepIfDue(host: effHost)
 
         case "DMN_INNER_DRIFT":
-            guard let topic = LivingMind.pickCuriosityTopic(in: payload, recentMessages: activeConversation.messages) else {
+            guard let topic = LivingMind.pickCuriosityTopic(in: payload, recentMessages: activeConversation.messages, allowSeedFallback: true) else {
                 act247 = prevACT
                 if replied { userRepliedSinceLastIdle = true }
                 return
             }
             let related = MemoryStore.searchMemories(query: topic, in: payload, limit: 2)
-                .map { String($0.text.prefix(140)) }
+                .map { String($0.text.prefix(100)) }
                 .joined(separator: " | ")
+            var driftWanderings = (payload["wanderings"] as? [[String: Any]]) ?? []
+            driftWanderings.append([
+                "ts": MemoryStore.nowUTCString(),
+                "topic": topic,
+                "spoke": false,
+            ])
+            payload["wanderings"] = Array(driftWanderings.suffix(64))
             let driftNote = related.isEmpty
                 ? "Inner drift noted open thread on: \(topic) (queued for next quiet check-in)."
                 : "Inner drift linked '\(topic)' with saved memory: \(related)"
@@ -1832,7 +1839,7 @@ public final class AppState: ObservableObject {
                 if replied { userRepliedSinceLastIdle = true }
                 return
             }
-            guard let topic = LivingMind.pickCuriosityTopic(in: payload, recentMessages: activeConversation.messages) else {
+            guard let topic = LivingMind.pickCuriosityTopic(in: payload, recentMessages: activeConversation.messages, allowSeedFallback: true) else {
                 act247 = prevACT
                 if replied { userRepliedSinceLastIdle = true }
                 return
@@ -1934,6 +1941,7 @@ public final class AppState: ObservableObject {
             let parsed = StreamParser.parse(raw, startedInsideThink: defaultReasoningEffort != 0)
             let noToolCalls = parsed.visibleText
                 .replacingOccurrences(of: "(?is)<tool_call\\b[^>]*>.*?</tool_call>", with: "", options: .regularExpression)
+                .replacingOccurrences(of: "(?is)<tool_call\\b[^>]*>.*$", with: "", options: .regularExpression)
                 .replacingOccurrences(of: "(?i)</?tool_call\\b[^>]*>", with: "", options: .regularExpression)
             let cleanReply = Sanitizer.normalizeHumanTypography(Sanitizer.stripStageActions(noToolCalls).text)
                 .trimmingCharacters(in: .whitespacesAndNewlines)

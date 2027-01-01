@@ -383,7 +383,8 @@ public enum LivingMind {
     public static func pickCuriosityTopic(
         in payload: [String: Any],
         recentMessages: [ChatMessage] = [],
-        now: Date = Date()
+        now: Date = Date(),
+        allowSeedFallback: Bool = false
     ) -> String? {
         var seenTokenSets: [Set<String>] = []
         if let wanderings = payload["wanderings"] as? [[String: Any]] {
@@ -421,7 +422,7 @@ public enum LivingMind {
             "whats up",
         ]
 
-        let greetingPattern = "^(?:hey|hi|hii+|hello|yo|sup|good\\s+(?:morning|afternoon|evening|night)|happy\\s+new\\s+year|what'?s\\s+up|how'?s\\s+it\\s+going)\\b"
+        let greetingPattern = "^(?:hey|hi|hii+|hello|yo|sup|good\\s+(?:morning|afternoon|evening|night)|happy\\s+new\\s+year|what'?s\\s+up|how'?s\\s+it\\s+going)(?:\\s+(?:there|everyone|all|mochi|pie|friend|guys))?[\\s!.?,]*$"
 
         var candidates: [String] = []
         // 1. Recent user turns (skip assistant echoes and casual banter).
@@ -514,6 +515,7 @@ public enum LivingMind {
             return query
         }
 
+        guard allowSeedFallback else { return nil }
         let seedBank = [
             "starling murmurations collective phase transitions",
             "slime mold physarum shortest path networks",

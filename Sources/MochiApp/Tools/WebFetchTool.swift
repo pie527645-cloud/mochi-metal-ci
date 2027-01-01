@@ -54,7 +54,8 @@ public enum WebFetchTool {
                 URLQueryItem(name: "skip_disambig", value: "1"),
             ]
         ),
-           let (data, _) = await fetchBytesCapped(url: ddgURL, timeout: 8),
+           let ddgRes = await fetchBytesCapped(url: ddgURL, timeout: 8),
+           let data = ddgRes.payload?.data,
            let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             if let abstract = obj["AbstractText"] as? String, !abstract.isEmpty {
                 let src = (obj["AbstractSource"] as? String) ?? "Web"
@@ -82,7 +83,8 @@ public enum WebFetchTool {
                    URLQueryItem(name: "utf8", value: "1"),
                ]
            ),
-           let (data, _) = await fetchBytesCapped(url: wikiURL, timeout: 8),
+           let wikiRes = await fetchBytesCapped(url: wikiURL, timeout: 8),
+           let data = wikiRes.payload?.data,
            let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
            let queryObj = obj["query"] as? [String: Any],
            let results = queryObj["search"] as? [[String: Any]] {
@@ -102,7 +104,8 @@ public enum WebFetchTool {
                base: "https://html.duckduckgo.com/html/",
                items: [URLQueryItem(name: "q", value: trimmed)]
            ),
-           let (data, _) = await fetchBytesCapped(url: liteURL, timeout: 5) {
+           let liteRes = await fetchBytesCapped(url: liteURL, timeout: 5),
+           let data = liteRes.payload?.data {
             let html = decodeText(data: data, encodingName: nil)
             let snippets = extractDuckDuckGoSnippets(from: html)
             lines.append(contentsOf: snippets.prefix(4))
