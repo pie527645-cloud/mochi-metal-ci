@@ -65,9 +65,11 @@ public final class MochiEngine: @unchecked Sendable {
     public static let qwen4Compute512MiB: Double = 140.0
     public static let qwen4Compute256MiB: Double = 96.0
     public static let qwen4DFlash2MiB: Double = 265.0
+    // Native blk.40 MTP (Q4_K experts 432.0 + dense 38.4 + dv64k Q4_K draft head 72.0 + Q8_0 16K KV 22.0 = 564.4 MiB)
+    public static let qwen4NativeMTPMiB: Double = 564.0
     public static let qwen4MTLIORingMiB: Double = 24.0
     public static let qwen4AppOverheadMiB: Double = 85.0
-    public static let qwen4MinSafeAvailMiB = 240 // 6144 - 2713.6 - 240 = 3190.4 -> 3136 MiB aligned Tier-1
+    public static let qwen4MinSafeAvailMiB = 240 // MTP: 6144 - 3012.6 - 240 = 2891.4 -> 2880 MiB aligned Tier-1
     public static let qwen4MaxExpertCacheMiB = 4_096
     public static let qwen4RoutedExpertsPerLayer = 256
     private static let subFourBitTokens: [String] = ["iq1_", "iq2_", "iq3_", "q2_k", "q3_k", "tq1_", "tq2_", "1bit", "2bit", "3bit"]
@@ -75,20 +77,22 @@ public final class MochiEngine: @unchecked Sendable {
     public static func qwen4FixedBudgetMiB(
         ctx: Int = qwen4ContextLimit,
         ubatch: Int = 512,
-        hasDFlash2: Bool = true
+        hasDFlash2: Bool = false,
+        hasNativeMTP: Bool = true
     ) -> Double {
         let kvMiB = qwen4KV16KMiB * (Double(max(1024, ctx)) / 16_384.0)
         let computeMiB = (ubatch >= 512) ? qwen4Compute512MiB : qwen4Compute256MiB
-        let dflash2MiB = hasDFlash2 ? qwen4DFlash2MiB : 0.0
-        return qwen4DenseMiB + kvMiB + computeMiB + dflash2MiB + qwen4MTLIORingMiB + qwen4AppOverheadMiB
+        let draftMiB = hasNativeMTP ? qwen4NativeMTPMiB : (hasDFlash2 ? qwen4DFlash2MiB : 0.0)
+        return qwen4DenseMiB + kvMiB + computeMiB + draftMiB + qwen4MTLIORingMiB + qwen4AppOverheadMiB
     }
 
     public static func qwen4DynamicMaxExpertCacheMiB(
         ctx: Int = qwen4ContextLimit,
         ubatch: Int = 512,
-        hasDFlash2: Bool = true
+        hasDFlash2: Bool = false,
+        hasNativeMTP: Bool = true
     ) -> Int {
-        let fixed = qwen4FixedBudgetMiB(ctx: ctx, ubatch: ubatch, hasDFlash2: hasDFlash2)
+        let fixed = qwen4FixedBudgetMiB(ctx: ctx, ubatch: ubatch, hasDFlash2: hasDFlash2, hasNativeMTP: hasNativeMTP)
         let raw = Int((Double(qwen4JetsamCapMiB) - fixed - Double(qwen4MinSafeAvailMiB)).rounded(.down))
         return max(512, min(qwen4MaxExpertCacheMiB, raw & ~63))
     }
@@ -163,6 +167,13 @@ public final class MochiEngine: @unchecked Sendable {
             return isQwen4Model(path: gguf.path)
         }
         return false
+    }
+
+    public static func hasNativeMTP(in modelDir: URL) -> Bool {
+        if let noMtp = getenv("MOCHI_Q4_NO_MTP"), noMtp[0] != 0 && noMtp[0] != UInt8(ascii: "0") {
+            return false
+        }
+        return isQwen4Model(in: modelDir)
     }
 
     public static func hasDFlash2(in modelDir: URL) -> Bool {
@@ -353,7 +364,8 @@ public final class MochiEngine: @unchecked Sendable {
         miniCPM5Active: Bool = false,
         ds41Active: Bool = false,
         qwen4Active: Bool = false,
-        hasDFlash2: Bool = true,
+        hasDFlash2: Bool = false,
+        hasNativeMTP: Bool = true,
         ctx: Int = contextLimit,
         ubatch: Int = 512,
         kvMode: MiniCPM5KVMode = .q8All,
@@ -361,7 +373,7 @@ public final class MochiEngine: @unchecked Sendable {
     ) -> Int {
         if qwen4Active {
             let q4Ctx = min(ctx, qwen4ContextLimit)
-            return Int(qwen4FixedBudgetMiB(ctx: q4Ctx, ubatch: ubatch, hasDFlash2: hasDFlash2).rounded(.up))
+            return Int(qwen4FixedBudgetMiB(ctx: q4Ctx, ubatch: ubatch, hasDFlash2: hasDFlash2, hasNativeMTP: hasNativeMTP).rounded(.up))
         }
         if miniCPM5Active {
             return miniCPM5NonCacheReserveMiB(ctx: ctx, ubatch: ubatch, kvMode: kvMode, implicitCausalMaskless: implicitCausalMaskless)
@@ -741,7 +753,8 @@ public final class MochiEngine: @unchecked Sendable {
         requested: Int,
         miniCPM5Active: Bool = false,
         qwen4Active: Bool = false,
-        hasDFlash2: Bool = true,
+        hasDFlash2: Bool = false,
+        hasNativeMTP: Bool = true,
         ctx: Int = qwen4ContextLimit,
         ubatch: Int = 512
     ) -> Int {
@@ -753,6 +766,7 @@ public final class MochiEngine: @unchecked Sendable {
             miniCPM5Active: miniCPM5Active,
             qwen4Active: qwen4Active,
             hasDFlash2: hasDFlash2,
+            hasNativeMTP: hasNativeMTP,
             ctx: ctx,
             ubatch: ubatch
         )
@@ -765,7 +779,8 @@ public final class MochiEngine: @unchecked Sendable {
         miniCPM5Active: Bool = false,
         ds41Active: Bool = false,
         qwen4Active: Bool = false,
-        hasDFlash2: Bool = true,
+        hasDFlash2: Bool = false,
+        hasNativeMTP: Bool = true,
         ctx: Int = qwen4ContextLimit,
         ubatch: Int = 512
     ) -> Int {
@@ -774,7 +789,7 @@ public final class MochiEngine: @unchecked Sendable {
             ? ((qwen4Active || miniCPM5Active) ? qwen4JetsamCapMiB : soloJetsamCapMiB)
             : Int(min(sumBytes / (1024 * 1024), UInt64(Int.max)))
         if qwen4Active {
-            let fixed = qwen4FixedBudgetMiB(ctx: ctx, ubatch: ubatch, hasDFlash2: hasDFlash2)
+            let fixed = qwen4FixedBudgetMiB(ctx: ctx, ubatch: ubatch, hasDFlash2: hasDFlash2, hasNativeMTP: hasNativeMTP)
             let maxRaw = Int((Double(headroomMB) - fixed - Double(qwen4MinSafeAvailMiB)).rounded(.down))
             let maxSafe = max(512, min(qwen4MaxExpertCacheMiB, maxRaw & ~63))
             guard requested > 0 else { return maxSafe }
@@ -798,7 +813,8 @@ public final class MochiEngine: @unchecked Sendable {
         solo763BActive: Bool = false,
         miniCPM5Active: Bool = false,
         qwen4Active: Bool = false,
-        hasDFlash2: Bool = true,
+        hasDFlash2: Bool = false,
+        hasNativeMTP: Bool = true,
         availableBytes: UInt64? = nil
     ) -> Int {
         let totalRAM = ProcessInfo.processInfo.physicalMemory
@@ -807,12 +823,12 @@ public final class MochiEngine: @unchecked Sendable {
         let availMB = Int(min(availBytes / (1024 * 1024), UInt64(Int.max)))
         if qwen4Active {
             // availMB is already net of baseline 85 MiB app overhead; subtract it exactly once.
-            let postAppFixed = qwen4FixedBudgetMiB(ctx: qwen4ContextLimit, ubatch: 512, hasDFlash2: hasDFlash2) - qwen4AppOverheadMiB
+            let postAppFixed = qwen4FixedBudgetMiB(ctx: qwen4ContextLimit, ubatch: 512, hasDFlash2: hasDFlash2, hasNativeMTP: hasNativeMTP) - qwen4AppOverheadMiB
             if availMB > Int(postAppFixed.rounded(.up)) + qwen4MinSafeAvailMiB {
                 let raw = Int((Double(availMB) - postAppFixed - Double(qwen4MinSafeAvailMiB)).rounded(.down))
                 return max(512, min(qwen4MaxExpertCacheMiB, raw & ~63))
             }
-            return totalRAM >= 10_000_000_000 ? qwen4DynamicMaxExpertCacheMiB(hasDFlash2: hasDFlash2) : 1536
+            return totalRAM >= 10_000_000_000 ? qwen4DynamicMaxExpertCacheMiB(hasDFlash2: hasDFlash2, hasNativeMTP: hasNativeMTP) : 1536
         }
         // availMB is already net of baseline 85 MiB app overhead; include miniCPM5NonRoutedMiB once.
         let postAppReserveMB = miniCPM5Active ? (miniCPM5NonRoutedMiB + (miniCPM5NonCacheReserveMiB - 85)) : (qwen4LegacyReserveMiB - 85)
@@ -972,7 +988,8 @@ public final class MochiEngine: @unchecked Sendable {
     private func configureEnvironment(modelDir: URL, cacheMB: Int, systemPrompt: String?) {
         let isMiniCPM5 = Self.isMiniCPM5Model(in: modelDir)
         let isQwen4 = !isMiniCPM5 && Self.isQwen4Model(in: modelDir)
-        let hasDFlash2 = isQwen4 && Self.hasDFlash2(in: modelDir)
+        let hasNativeMTP = isQwen4 && Self.hasNativeMTP(in: modelDir)
+        let hasDFlash2 = isQwen4 && !hasNativeMTP && Self.hasDFlash2(in: modelDir)
         let clamped: Int
         if isQwen4 {
             // Ignore legacy DS-1214 1920 MiB cap when loading Qwen4; let exact Qwen4 budget govern Tier-1.
@@ -982,6 +999,7 @@ public final class MochiEngine: @unchecked Sendable {
                 miniCPM5Active: false,
                 qwen4Active: true,
                 hasDFlash2: hasDFlash2,
+                hasNativeMTP: hasNativeMTP,
                 ctx: Self.qwen4ContextLimit,
                 ubatch: 512
             )
@@ -1038,6 +1056,12 @@ public final class MochiEngine: @unchecked Sendable {
             } else {
                 unsetenv("MOCHI_Q4_WARMLIST_PATH")
             }
+            let dvPath = modelDir.appendingPathComponent("q4_mtp_dv64k_freq.bin")
+            if FileManager.default.fileExists(atPath: dvPath.path) {
+                setenv("MOCHI_Q4_MTP_DV_PATH", dvPath.path, 1)
+            } else {
+                unsetenv("MOCHI_Q4_MTP_DV_PATH")
+            }
             let dsparkPath = modelDir.appendingPathComponent("dspark.gguf")
             if hasDFlash2 {
                 setenv("MOCHI_Q4_DSPARK_PATH", dsparkPath.path, 1)
@@ -1051,6 +1075,7 @@ public final class MochiEngine: @unchecked Sendable {
             unsetenv("TF_SOLO_763B_EXPERTS_PER_LAYER")
             unsetenv("MOCHI_Q4_CTX")
             unsetenv("MOCHI_Q4_WARMLIST_PATH")
+            unsetenv("MOCHI_Q4_MTP_DV_PATH")
             unsetenv("MOCHI_Q4_DSPARK_PATH")
             setenv("TF_SOLO_763B_JETSAM_SAFE", shedPlan.allow ? "1" : "0", 1)
             setenv("TF_SOLO_763B_EVICT_MIB", String(shedPlan.evictMiB), 1)
@@ -1058,6 +1083,7 @@ public final class MochiEngine: @unchecked Sendable {
         } else {
             unsetenv("MOCHI_Q4_CTX")
             unsetenv("MOCHI_Q4_WARMLIST_PATH")
+            unsetenv("MOCHI_Q4_MTP_DV_PATH")
             unsetenv("MOCHI_Q4_DSPARK_PATH")
             setenv("TF_SOLO_763B_S12_STREAMER", Self.solo763BStreamerCore, 1)
             setenv("TF_SOLO_763B_MODEL_ID", Self.solo763BModelID, 1)
@@ -1091,7 +1117,8 @@ public final class MochiEngine: @unchecked Sendable {
                 if let ggufURL = Self.resolveGGUFEntry(in: modelDir) {
                     let isMiniCPM5 = Self.isMiniCPM5Model(path: ggufURL.path) || Self.isMiniCPM5Model(path: modelDir.path)
                     let isQwen4 = !isMiniCPM5 && (Self.isQwen4Model(in: modelDir) || Self.isQwen4Model(path: ggufURL.path))
-                    let hasDFlash2 = isQwen4 && Self.hasDFlash2(in: modelDir)
+                    let hasNativeMTP = isQwen4 && Self.hasNativeMTP(in: modelDir)
+                    let hasDFlash2 = isQwen4 && !hasNativeMTP && Self.hasDFlash2(in: modelDir)
                     let effCtx = isQwen4 ? Self.qwen4ContextLimit : (isMiniCPM5 ? 32_768 : Self.contextLimit)
                     let liveThermal = MochiSolo763BMetalStreamer.pollLiveThermalState()
                     if liveThermal == .critical {
@@ -1113,6 +1140,7 @@ public final class MochiEngine: @unchecked Sendable {
                             ds41Active: false,
                             qwen4Active: true,
                             hasDFlash2: hasDFlash2,
+                            hasNativeMTP: hasNativeMTP,
                             ctx: effCtx,
                             ubatch: 512
                         )

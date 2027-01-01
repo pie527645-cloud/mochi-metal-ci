@@ -223,6 +223,100 @@ jobs:
             vendor/ios/llama_include
           key: tandem-q4-8a4d3518-ios-arm64-${{ hashFiles('patches/apply_tandem_ios_patch.py', 'metal_kernels/ws_q4_gemm.metal', 'Resources/ws_q4_gemm.metal') }}
 
+      - name: Restore tandem.cpp macOS Metal library cache
+        id: cache-llama-macos
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            vendor/macos/libllama_ds4_macos.a
+            vendor/macos/llama_include
+          key: tandem-q4-8a4d3518-macos-arm64-${{ hashFiles('patches/apply_tandem_ios_patch.py') }}
+
+      - name: Build tandem.cpp macOS Metal library (libllama_ds4_macos.a)
+        if: steps.cache-llama-macos.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/llama_macos
+          git clone --filter=blob:none --no-checkout https://github.com/ewhacc/tandem.cpp.git /tmp/llama_macos
+          cd /tmp/llama_macos
+          git fetch --depth 1 origin 8a4d3518991f087e087a18d7a988af05f3be41bc
+          git checkout 8a4d3518991f087e087a18d7a988af05f3be41bc
+          python3 "${GITHUB_WORKSPACE}/patches/apply_tandem_ios_patch.py" /tmp/llama_macos
+
+          cmake -B build-macos -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DGGML_METAL=ON \
+            -DGGML_METAL_EMBED_LIBRARY=ON \
+            -DGGML_BLAS_DEFAULT=ON \
+            -DGGML_NATIVE=OFF \
+            -DGGML_OPENMP=OFF \
+            -DLLAMA_BUILD_COMMON=OFF \
+            -DLLAMA_BUILD_TESTS=OFF \
+            -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_TOOLS=OFF \
+            -DLLAMA_BUILD_SERVER=OFF
+
+          cmake --build build-macos --target llama -j "$(sysctl -n hw.ncpu)"
+
+          MAC_LIBS=($(find build-macos -name '*.a' ! -name '*test*' | sort))
+          echo "Combining ${#MAC_LIBS[@]} macOS static libs: ${MAC_LIBS[*]}"
+          test "${#MAC_LIBS[@]}" -ge 5
+          mkdir -p "${GITHUB_WORKSPACE}/vendor/macos/llama_include"
+          xcrun libtool -static -o "${GITHUB_WORKSPACE}/vendor/macos/libllama_ds4_macos.a" "${MAC_LIBS[@]}"
+          cp include/*.h ggml/include/*.h "${GITHUB_WORKSPACE}/vendor/macos/llama_include/"
+          ls -lh "${GITHUB_WORKSPACE}/vendor/macos/libllama_ds4_macos.a"
+
+      - name: Save tandem.cpp macOS Metal library cache
+        if: steps.cache-llama-macos.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            vendor/macos/libllama_ds4_macos.a
+            vendor/macos/llama_include
+          key: tandem-q4-8a4d3518-macos-arm64-${{ hashFiles('patches/apply_tandem_ios_patch.py') }}
+
+      - name: Run Apple Silicon Metal E2E Runtime Proof
+        run: |
+          set -euo pipefail
+          mkdir -p "${GITHUB_WORKSPACE}/dist" /tmp/q4_e2e_fixture
+          python3 scripts/make_qwen4_test_gguf.py --out-dir /tmp/q4_e2e_fixture
+
+          WS_SRC=""
+          if [ -f "${GITHUB_WORKSPACE}/metal_kernels/ws_q4_gemm.metal" ]; then
+            WS_SRC="${GITHUB_WORKSPACE}/metal_kernels/ws_q4_gemm.metal"
+          elif [ -f "${GITHUB_WORKSPACE}/Resources/ws_q4_gemm.metal" ]; then
+            WS_SRC="${GITHUB_WORKSPACE}/Resources/ws_q4_gemm.metal"
+          fi
+          test -n "$WS_SRC"
+          xcrun -sdk macosx metal -std=metal3.0 -O2 -Wall -Werror -c "$WS_SRC" -o /tmp/ws_q4_gemm_mac.air
+          xcrun -sdk macosx metallib /tmp/ws_q4_gemm_mac.air -o /tmp/q4_e2e_fixture/ws_q4_gemm.metallib
+
+          xcrun clang++ -fobjc-arc -ObjC++ -std=c++17 -O2 \
+            -I Sources/DS4Engine \
+            -I vendor/macos/llama_include \
+            Tests/MetalRuntimeHarness/test_ds4_metal_e2e.mm \
+            Sources/DS4Engine/MochiDS4Bridge.mm \
+            Sources/DS4Engine/MochiMetalIOBridge.mm \
+            Sources/DS4Engine/MochiWSGemm.mm \
+            vendor/macos/libllama_ds4_macos.a \
+            -framework Metal -framework Foundation -framework Accelerate -lc++ -lm \
+            -o /tmp/test_ds4_metal_e2e
+
+          /tmp/test_ds4_metal_e2e /tmp/q4_e2e_fixture/Qwen4-35B-A3B-TestFixture-UD-IQ4_XS.gguf \
+            2>&1 | tee "${GITHUB_WORKSPACE}/dist/metal_e2e_proof.log"
+
+          grep -Fq "METAL_E2E_ALL_PASS=1" "${GITHUB_WORKSPACE}/dist/metal_e2e_proof.log"
+          grep -Fq "requantized q5_K -> q4_K at load (LLAMA_MTP_EXPERT_TYPE)" "${GITHUB_WORKSPACE}/dist/metal_e2e_proof.log"
+          grep -Fq "MTP draft head over 128 of 256 tokens" "${GITHUB_WORKSPACE}/dist/metal_e2e_proof.log"
+          grep -Fq "MTP draft chain buffers in" "${GITHUB_WORKSPACE}/dist/metal_e2e_proof.log"
+          grep -Fq "[mochi-mtp] ready" "${GITHUB_WORKSPACE}/dist/metal_e2e_proof.log"
+          grep -Eq "hot list \(global rank\): [1-9][0-9]* experts" "${GITHUB_WORKSPACE}/dist/metal_e2e_proof.log"
+          grep -Fq "mtlio_direct=1" "${GITHUB_WORKSPACE}/dist/metal_e2e_proof.log"
+          grep -Eq "mtlio_direct_gib=0\.[0-9]*[1-9]|mtlio_direct_gib=[1-9]" "${GITHUB_WORKSPACE}/dist/metal_e2e_proof.log"
+          echo "PASS: Apple Silicon Metal E2E Runtime Proof passed all fail-closed checks"
+
       - name: Verify MochiCore unit tests & Python MCHV1 vault compatibility
         run: |
           set -euo pipefail
@@ -272,12 +366,14 @@ jobs:
           strings "$APP_PATH/Mochi" > /tmp/mochi_strings.txt
           grep -Fq "Qwen4-35B-A3B (4-bit Dynamic)" /tmp/mochi_strings.txt
           grep -Fq "qwen4_moe" /tmp/mochi_strings.txt
-          grep -Fq "dspark.gguf" /tmp/mochi_strings.txt
           grep -Fq "q4_warmlist.bin" /tmp/mochi_strings.txt
-          grep -Fq "LLAMA_MOE_SPEC_VERIFY_COLD_CAP" /tmp/mochi_strings.txt
-          grep -Fq "LLAMA_MOE_COLD_TAIL_MAX_DROP" /tmp/mochi_strings.txt
+          grep -Fq "q4_mtp_dv64k_freq.bin" /tmp/mochi_strings.txt
+          grep -Fq "LLAMA_MTP_EXPERT_TYPE" /tmp/mochi_strings.txt
+          grep -Fq "LLAMA_MTP_DRAFT_TYPE" /tmp/mochi_strings.txt
+          grep -Fq "LLAMA_MTP_CHAIN" /tmp/mochi_strings.txt
           grep -Fq "LLAMA_MOE_MTLIO_DIRECT" /tmp/mochi_strings.txt
           grep -Fq "LLAMA_KV_TAIL_Q8_LAYERS" /tmp/mochi_strings.txt
+          grep -Fq "dspark.gguf" /tmp/mochi_strings.txt
           nm -gU "$APP_PATH/Mochi" > /tmp/mochi_nm.txt 2>/dev/null || true
           grep -E "ds4_open|mochi_mtlio_init" /tmp/mochi_nm.txt || true
           rm -f /tmp/mochi_strings.txt /tmp/mochi_nm.txt
@@ -296,9 +392,11 @@ jobs:
           (cd /tmp/ipa_stage && zip -qry "${GITHUB_WORKSPACE}/dist/Mochi-iOS.ipa" Payload)
           ls -lh "${GITHUB_WORKSPACE}/dist/Mochi-iOS.ipa"
 
-      - name: Upload Mochi-iOS.ipa artifact
+      - name: Upload Mochi-iOS.ipa and Metal E2E proof
         uses: actions/upload-artifact@v4
         with:
           name: Mochi-iOS-ipa
-          path: dist/Mochi-iOS.ipa
+          path: |
+            dist/Mochi-iOS.ipa
+            dist/metal_e2e_proof.log
           if-no-files-found: error

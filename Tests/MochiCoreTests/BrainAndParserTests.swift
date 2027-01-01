@@ -493,4 +493,29 @@ final class BrainAndParserTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(WorkspaceStore.maxSingleWriteBytes, 512 * 1024)
         XCTAssertGreaterThanOrEqual(WorkspaceStore.maxReadPageChars, 16_384)
     }
+
+    func testMathSandboxAndPromptToolCoverage() {
+        switch MathSandbox.evaluate("nCr(10, 3) + factorial(5)") {
+        case .success(let val):
+            XCTAssertEqual(val, "240")
+        case .failure(let err):
+            XCTFail("Expected 240, got error: \(err.localizedDescription)")
+        }
+
+        switch MathSandbox.evaluate("while (true) {}") {
+        case .success(let val):
+            XCTFail("Expected blocked loop error, got: \(val)")
+        case .failure:
+            break
+        }
+
+        let sysPrompt = PromptBuilder.buildStaticSystemPrompt(
+            identityText: nil,
+            ownerName: nil,
+            ownerNote: nil
+        )
+        for tool in ["eval_math", "run_js", "self_state", "manage_memory", "track_projects", "files", "search_knowledge"] {
+            XCTAssertTrue(sysPrompt.contains(tool), "Static system prompt missing tool: \(tool)")
+        }
+    }
 }

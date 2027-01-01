@@ -909,8 +909,22 @@ int32_t mochi_mtlio_read_batch(
                 }
             }
             if (stagedReqs.empty()) return 0;
-            remReqs = std::move(stagedReqs);
-            remSizes = std::move(stagedSizes);
+            // Re-sort staged requests ascending by (path, off) in case any zcReqs fell back out of order,
+            // preventing unsigned underflow in build_coalesced_ops / r.off - op.alignedOff.
+            std::vector<size_t> orderIdx(stagedReqs.size());
+            for (size_t i = 0; i < orderIdx.size(); ++i) orderIdx[i] = i;
+            std::sort(orderIdx.begin(), orderIdx.end(), [&](size_t a, size_t b) {
+                int cmp = std::strcmp(stagedReqs[a].path, stagedReqs[b].path);
+                return (cmp != 0) ? (cmp < 0) : (stagedReqs[a].off < stagedReqs[b].off);
+            });
+            remReqs.clear();
+            remSizes.clear();
+            remReqs.reserve(orderIdx.size());
+            remSizes.reserve(orderIdx.size());
+            for (size_t idx : orderIdx) {
+                remReqs.push_back(stagedReqs[idx]);
+                remSizes.push_back(stagedSizes[idx]);
+            }
 
             // Coalesce adjacent/overlapping 4 KiB-aligned extents inside slotCap.
             std::vector<CoalescedOp> ops = build_coalesced_ops(remReqs, remSizes, slotCap);

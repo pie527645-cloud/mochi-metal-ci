@@ -8,7 +8,7 @@ public struct SetupSheet: View {
     @State private var pendingDeleteModel: InstalledModelInfo?
     @State private var showDeleteModelConfirm = false
 
-    private let cacheOptions = [512, 1024, 1536, 2048, 2560, 3072, 3136, 3392, 3584, 4096, 4400, 5120]
+    private let cacheOptions = [512, 1024, 1536, 2048, 2560, 2880, 3072, 3136, 3392, 3584, 4096, 4400, 5120]
 
     public init(state: AppState) {
         self.state = state
@@ -26,13 +26,15 @@ public struct SetupSheet: View {
         let isQwen4 = !isMiniCPM5 && (state.modelStatus.map {
             $0.family == "qwen4_moe" || MochiEngine.isQwen4Model(in: $0.folderURL)
         } ?? false)
-        let qwen4HasDF2 = isQwen4 && (state.modelStatus.map { MochiEngine.hasDFlash2(in: $0.folderURL) } ?? false)
+        let qwen4HasMTP = isQwen4 && (state.modelStatus.map { MochiEngine.hasNativeMTP(in: $0.folderURL) } ?? false)
+        let qwen4HasDF2 = isQwen4 && !qwen4HasMTP && (state.modelStatus.map { MochiEngine.hasDFlash2(in: $0.folderURL) } ?? false)
         let effCtxLimit = MochiEngine.effectiveContextLimit(for: state.modelStatus?.folderURL)
         let appliedCapMB = MochiEngine.clampedExpertCacheMB(
             requested: state.expertCacheMB,
             miniCPM5Active: isMiniCPM5,
             qwen4Active: isQwen4,
             hasDFlash2: qwen4HasDF2,
+            hasNativeMTP: qwen4HasMTP,
             ctx: effCtxLimit
         )
 

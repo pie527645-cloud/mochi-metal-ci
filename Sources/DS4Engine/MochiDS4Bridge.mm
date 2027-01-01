@@ -62,6 +62,7 @@ constexpr uint64_t kQ4KVQ816KMiB = 274ULL;     // Optional Q8_0 opt-in via MOCHI
 constexpr uint64_t kQ4Compute512MiB = 140ULL;  // n_ubatch = 512 compute workspace
 constexpr uint64_t kQ4Compute256MiB = 96ULL;
 constexpr uint64_t kQ4DFlash2MiB = 265ULL;     // dspark.gguf DFlash2 draft model + KV
+constexpr uint64_t kQ4NativeMTPKV16KMiB = 22ULL; // blk.40 Q8_0 16K MTP KV (weights already loaded pre-avail)
 constexpr uint64_t kQ4MTLIORingMiB = 24ULL;    // 24 x 1 MiB staging fallback ring (direct zero-copy bypasses ring)
 constexpr uint64_t kQ4MinSafeAvailMiB = 240ULL;// FG safety floor (post-load avail already excludes 2015.6 dense + 85 app)
 constexpr uint64_t kQ4MaxTier1MiB = 4096ULL;   // No DS-1214 1920 MiB cap!
@@ -86,7 +87,20 @@ struct GGUFHeaderInfo {
     ModelArch arch = ModelArch::DS41;
     bool arch_from_meta = false;
     bool has_ple = false;
+    uint32_t block_count = 0;
+    uint32_t nextn_layers = 0;
 };
+
+static std::string build_trunk_exps_regex(uint32_t n_trunk) {
+    const uint32_t n = (n_trunk > 0U && n_trunk <= 256U) ? n_trunk : 40U;
+    std::string re = "^blk\\.(";
+    for (uint32_t i = 0; i < n; ++i) {
+        if (i > 0) re.push_back('|');
+        re += std::to_string(i);
+    }
+    re += ")\\.ffn_(up|down|gate|gate_up)_(ch|)exps";
+    return re;
+}
 
 static bool match_arch_string(const std::string & val, ModelArch & out) {
     if (val == "qwen4" || val == "qwen4exp" || val == "qwen4moe" || val == "qwen4_moe") {
@@ -209,9 +223,20 @@ static GGUFHeaderInfo detect_gguf_arch(const char * path) {
                     } else {
                         const size_t ssz = gguf_scalar_bytes(vt);
                         if (ssz == 0 || off + ssz > fsz) break;
+                        if (vt == 4U) {
+                            uint32_t uv = 0;
+                            uint64_t tmp_off = off;
+                            if (read_u32_le_fd(fd, tmp_off, uv)) {
+                                if (key.size() >= 12 && key.compare(key.size() - 12, 12, ".block_count") == 0) {
+                                    info.block_count = uv;
+                                } else if (key.size() >= 21 && key.compare(key.size() - 21, 21, ".nextn_predict_layers") == 0) {
+                                    info.nextn_layers = uv;
+                                }
+                            }
+                        }
                         off += ssz;
                     }
-                    if (info.arch_from_meta && info.has_ple) break;
+                    if (info.arch_from_meta && info.has_ple && info.block_count > 0 && info.nextn_layers > 0) break;
                 }
             }
         }
@@ -288,6 +313,25 @@ struct DFlash2State {
     float p_min = kDFlash2DefaultPMin;
     bool enabled = false;
     std::mt19937 rng{0xD1B54A32u};
+};
+
+struct NativeMTPState {
+    llama_context * ctx = nullptr;
+    llama_batch_ext * batch = nullptr;
+    int32_t n_embd_out = 0;
+    int32_t n_draft_lo = 3;
+    int32_t n_draft_hi = 7;
+    int32_t n_draft_max = 7;
+    int32_t n_draft_cur = 7;
+    bool two_shape = true;
+    double ema_acc = 0.65;
+    int32_t ctx_max = 16384;
+    int32_t kv_pos = 0;
+    std::vector<float> pending_h;
+    std::vector<float> scratch_h;
+    bool chain_enabled = false;
+    bool enabled = false;
+    std::mt19937 rng{0x9E3779B9u};
 };
 
 struct MochiKVHeader {
@@ -420,8 +464,273 @@ struct MochiDS4Session {
     std::vector<llama_token> kv_tokens;
     std::vector<llama_logit_bias> logit_bias;
     DFlash2State dflash2;
+    NativeMTPState mtp;
     mochi_suffix_ctx suffix_ctx{};
 };
+
+static void native_mtp_free(NativeMTPState & mtp) {
+    if (mtp.batch) {
+        llama_batch_ext_free(mtp.batch);
+        mtp.batch = nullptr;
+    }
+    if (mtp.ctx) {
+        llama_free(mtp.ctx);
+        mtp.ctx = nullptr;
+    }
+    mtp.pending_h.clear();
+    mtp.pending_h.shrink_to_fit();
+    mtp.scratch_h.clear();
+    mtp.scratch_h.shrink_to_fit();
+    mtp.enabled = false;
+    mtp.chain_enabled = false;
+    mtp.kv_pos = 0;
+}
+
+static void native_mtp_clear(NativeMTPState & mtp) {
+    if (mtp.enabled && mtp.ctx) {
+        llama_memory_clear(llama_get_memory(mtp.ctx), true);
+        mtp.kv_pos = 0;
+        std::fill(mtp.pending_h.begin(), mtp.pending_h.end(), 0.0f);
+    }
+}
+
+static bool native_mtp_init(MochiDS4Session * s) {
+    if (!s || !s->model || !s->ctx || !s->is_qwen4) return false;
+    if (llama_model_n_layer_nextn(s->model) < 1) return false;
+
+    NativeMTPState & mtp = s->mtp;
+    native_mtp_free(mtp);
+
+    // Critical: qwen4exp hidden state width is n_embd * hc (e.g. 2048 * 4 = 8192), NOT n_embd.
+    mtp.n_embd_out = llama_model_n_embd_out(s->model);
+    if (mtp.n_embd_out <= 0) return false;
+
+    llama_context_params cp = llama_context_default_params();
+    cp.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+    cp.n_ctx = static_cast<uint32_t>(s->n_ctx);
+    cp.n_batch = static_cast<uint32_t>(s->n_batch);
+    cp.n_ubatch = static_cast<uint32_t>(s->n_ubatch);
+    cp.n_seq_max = 1;
+    cp.n_threads = 6;
+    cp.n_threads_batch = 6;
+    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    cp.type_k = GGML_TYPE_Q8_0;
+    cp.type_v = GGML_TYPE_Q8_0;
+    cp.offload_kqv = true;
+    cp.moe_cache_size = 0;
+    cp.no_perf = true;
+
+    mtp.ctx = llama_init_from_model(s->model, cp);
+    if (!mtp.ctx) {
+        std::fprintf(stderr, "[mochi-mtp] llama_init_from_model(LLAMA_CONTEXT_TYPE_MTP) returned null\n");
+        return false;
+    }
+    mtp.batch = llama_batch_ext_init(mtp.ctx);
+    if (!mtp.batch) {
+        native_mtp_free(mtp);
+        return false;
+    }
+
+    llama_set_embeddings_nextn(s->ctx, true, false);
+    llama_set_embeddings_nextn(mtp.ctx, true, true);
+
+    mtp.ctx_max = s->n_ctx;
+    mtp.n_draft_lo = 3;
+    mtp.n_draft_hi = kDFlash2MaxBlock - 1;
+    mtp.n_draft_max = kDFlash2MaxBlock - 1;
+    mtp.n_draft_cur = mtp.n_draft_hi;
+    mtp.two_shape = true;
+    mtp.ema_acc = 0.65;
+    int32_t env_nd = 0;
+    if (parse_env_i32("MOCHI_Q4_NDRAFT", kDFlash2MaxBlock - 1, &env_nd) && env_nd >= 1) {
+        mtp.n_draft_max = env_nd;
+        mtp.n_draft_cur = env_nd;
+        mtp.two_shape = false;
+    }
+
+    mtp.pending_h.assign(static_cast<size_t>(mtp.n_embd_out), 0.0f);
+    mtp.scratch_h.assign(static_cast<size_t>(mtp.n_embd_out), 0.0f);
+    mtp.chain_enabled = llama_mtp_chain_enabled(mtp.ctx);
+    mtp.kv_pos = 0;
+    mtp.enabled = true;
+
+    std::fprintf(stderr, "[mochi-mtp] ready n_embd_out=%d n_nextn=%d n_draft_lo=%d n_draft_hi=%d chain=%d ctx=%d\n",
+                 mtp.n_embd_out, llama_model_n_layer_nextn(s->model),
+                 mtp.n_draft_lo, mtp.n_draft_hi, mtp.chain_enabled ? 1 : 0, mtp.ctx_max);
+    return true;
+}
+
+static bool native_mtp_catchup(MochiDS4Session * s, const llama_token * toks, int32_t n_rows, int32_t pos0) {
+    NativeMTPState & mtp = s->mtp;
+    if (!mtp.enabled || !mtp.ctx || !mtp.batch || !toks || n_rows <= 0) return false;
+    if (mtp.kv_pos != pos0 || pos0 + n_rows > mtp.ctx_max) return false;
+
+    const float * h_tgt = llama_get_embeddings_nextn(s->ctx);
+    if (!h_tgt) return false;
+
+    llama_batch_ext_clear(mtp.batch);
+    const size_t d = static_cast<size_t>(mtp.n_embd_out);
+    for (int32_t i = 0; i < n_rows; ++i) {
+        const int32_t idx = llama_batch_ext_add_token(mtp.batch, 0, toks[i]);
+        if (idx < 0) return false;
+        const llama_pos pos_arr[4] = { pos0 + i, pos0 + i, pos0 + i, 0 };
+        if (!llama_batch_ext_set_pos(mtp.batch, idx, pos_arr)) return false;
+        const float * h_row = (i == 0) ? mtp.pending_h.data() : (h_tgt + static_cast<size_t>(i - 1) * d);
+        llama_embd st{};
+        st.data = const_cast<float *>(h_row);
+        st.n_rows = 1;
+        st.n_embd = d;
+        if (!llama_batch_ext_set_embd_state(mtp.batch, idx, st)) return false;
+        llama_batch_ext_set_output_logits(mtp.batch, idx, false);
+    }
+    if (llama_process(mtp.ctx, LLAMA_PROCESS_TYPE_DECODE, mtp.batch) != 0) {
+        return false;
+    }
+    std::memcpy(mtp.pending_h.data(), h_tgt + static_cast<size_t>(n_rows - 1) * d, d * sizeof(float));
+    mtp.kv_pos = pos0 + n_rows;
+    return true;
+}
+
+static int32_t native_mtp_draft_block(
+    MochiDS4Session * s,
+    llama_token id_last,
+    int32_t pos0,
+    int32_t max_d,
+    float eff_temp,
+    std::array<llama_token, kDFlash2MaxBlock> & out_draft,
+    std::array<DFlash2ProbDist, kDFlash2MaxBlock> & out_qdist,
+    std::array<bool, kDFlash2MaxBlock> & out_from_df
+) {
+    out_from_df.fill(false);
+    NativeMTPState & mtp = s->mtp;
+    if (!mtp.enabled || !mtp.ctx || !mtp.batch || mtp.kv_pos != pos0) return 0;
+
+    const int32_t n_steps = std::min<int32_t>(max_d, kDFlash2MaxBlock - 1);
+    if (n_steps <= 0 || pos0 + n_steps + 1 > mtp.ctx_max) return 0;
+    const int32_t n_vocab = s->vocab ? llama_vocab_n_tokens(s->vocab) : 0;
+    const size_t d = static_cast<size_t>(mtp.n_embd_out);
+
+    if (eff_temp <= 0.01f && mtp.chain_enabled) {
+        std::array<llama_token, kDFlash2MaxBlock> chain_toks{};
+        int32_t n_done = 0;
+        llama_mtp_chain_begin(mtp.ctx, id_last, mtp.pending_h.data());
+        for (int32_t k = 0; k < n_steps; ++k) {
+            llama_batch_ext_clear(mtp.batch);
+            const int32_t idx = llama_batch_ext_add_token(mtp.batch, 0, id_last);
+            if (idx < 0) break;
+            const llama_pos pos_arr[4] = { pos0 + k, pos0 + k, pos0 + k, 0 };
+            if (!llama_batch_ext_set_pos(mtp.batch, idx, pos_arr)) break;
+            llama_embd st{};
+            st.data = mtp.pending_h.data();
+            st.n_rows = 1;
+            st.n_embd = d;
+            if (!llama_batch_ext_set_embd_state(mtp.batch, idx, st)) break;
+            llama_batch_ext_set_output_logits(mtp.batch, idx, true);
+            if (llama_process(mtp.ctx, LLAMA_PROCESS_TYPE_DECODE, mtp.batch) != 0) break;
+            llama_mtp_chain_record(mtp.ctx, k);
+            ++n_done;
+        }
+        // Always call chain_end so model.mtp_chain_active resets even after early break.
+        llama_mtp_chain_end(mtp.ctx, chain_toks.data(), n_done);
+        (void)llama_memory_seq_rm(llama_get_memory(mtp.ctx), 0, pos0, -1);
+
+        int32_t got = 0;
+        for (int32_t i = 0; i < n_done; ++i) {
+            const llama_token tok = chain_toks[i];
+            if (tok < 0 || (n_vocab > 0 && tok >= n_vocab)) break;
+            out_draft[got] = tok;
+            out_qdist[got].n = 0;
+            out_qdist[got].top1_p = 1.0f;
+            out_from_df[got] = true;
+            ++got;
+        }
+        return got;
+    }
+
+    int32_t got = 0;
+    llama_token cur_tok = id_last;
+    for (int32_t k = 0; k < n_steps; ++k) {
+        llama_batch_ext_clear(mtp.batch);
+        const int32_t idx = llama_batch_ext_add_token(mtp.batch, 0, cur_tok);
+        if (idx < 0) break;
+        const llama_pos pos_arr[4] = { pos0 + k, pos0 + k, pos0 + k, 0 };
+        if (!llama_batch_ext_set_pos(mtp.batch, idx, pos_arr)) break;
+        llama_embd st{};
+        st.data = (k == 0) ? mtp.pending_h.data() : mtp.scratch_h.data();
+        st.n_rows = 1;
+        st.n_embd = d;
+        if (!llama_batch_ext_set_embd_state(mtp.batch, idx, st)) break;
+        llama_batch_ext_set_output_logits(mtp.batch, idx, true);
+        if (llama_process(mtp.ctx, LLAMA_PROCESS_TYPE_DECODE, mtp.batch) != 0) break;
+
+        const float * lg = llama_get_logits_ith(mtp.ctx, -1);
+        if (!lg || n_vocab <= 0) break;
+
+        llama_token picked = -1;
+        if (eff_temp <= 0.01f) {
+            float best_v = -std::numeric_limits<float>::infinity();
+            for (int32_t v = 0; v < n_vocab; ++v) {
+                const float val = lg[v];
+                if (!std::isfinite(val)) continue;
+                if (val > best_v) { best_v = val; picked = static_cast<llama_token>(v); }
+            }
+            out_qdist[got].n = 0;
+            out_qdist[got].top1_p = 1.0f;
+        } else {
+            int32_t top_ids[kDFlash2MaxTopK]{};
+            float top_vals[kDFlash2MaxTopK]{};
+            int32_t kn = 0;
+            for (int32_t v = 0; v < n_vocab; ++v) {
+                const float val = lg[v];
+                if (!std::isfinite(val)) continue;
+                if (kn == kDFlash2MaxTopK && val <= top_vals[kDFlash2MaxTopK - 1]) continue;
+                int32_t p = (kn < kDFlash2MaxTopK) ? kn++ : (kDFlash2MaxTopK - 1);
+                while (p > 0 && top_vals[p - 1] < val) {
+                    top_vals[p] = top_vals[p - 1];
+                    top_ids[p] = top_ids[p - 1];
+                    --p;
+                }
+                top_vals[p] = val;
+                top_ids[p] = v;
+            }
+            if (kn <= 0) break;
+            const float inv_t = 1.0f / eff_temp;
+            float z = 0.0f;
+            DFlash2ProbDist & qd = out_qdist[got];
+            qd.n = kn;
+            for (int32_t i = 0; i < kn; ++i) {
+                qd.ids[i] = top_ids[i];
+                qd.probs[i] = std::exp((top_vals[i] - top_vals[0]) * inv_t);
+                z += qd.probs[i];
+            }
+            if (z <= 0.0f || !std::isfinite(z)) break;
+            const float inv_z = 1.0f / z;
+            for (int32_t i = 0; i < kn; ++i) qd.probs[i] *= inv_z;
+            qd.top1_p = qd.probs[0];
+            double u = std::uniform_real_distribution<double>(0.0, 1.0)(mtp.rng);
+            int32_t pick_i = 0;
+            for (int32_t i = 0; i < kn; ++i) {
+                u -= static_cast<double>(qd.probs[i]);
+                if (u <= 0.0 || i + 1 == kn) { pick_i = i; break; }
+            }
+            picked = static_cast<llama_token>(qd.ids[pick_i]);
+        }
+
+        if (picked < 0 || picked >= n_vocab) break;
+        out_draft[got] = picked;
+        out_from_df[got] = true;
+        ++got;
+        cur_tok = picked;
+
+        if (k + 1 < n_steps) {
+            const float * hn = llama_get_embeddings_nextn_ith(mtp.ctx, 0);
+            if (!hn) break;
+            std::memcpy(mtp.scratch_h.data(), hn, d * sizeof(float));
+        }
+    }
+    (void)llama_memory_seq_rm(llama_get_memory(mtp.ctx), 0, pos0, -1);
+    return got;
+}
 
 static void dflash2_free(DFlash2State & df) {
     if (df.batch_draft) {
@@ -507,7 +816,7 @@ static bool dflash2_init(MochiDS4Session * s, const std::string & dspark_path) {
     }
     df.n_draft_max = df.block_size - 1;
     const char * sv_env = std::getenv("LLAMA_MOE_SPEC_VERIFY_COLD_CAP");
-    const bool sv_on = (!sv_env || std::atoi(sv_env) >= 0);
+    const bool sv_on = (sv_env && std::atoi(sv_env) >= 0);
     df.n_draft_cur = std::min<int32_t>(sv_on ? 5 : 3, df.n_draft_max);
     df.adaptive_ndraft = true;
     df.ema_acc = 0.0;
@@ -935,9 +1244,82 @@ static bool session_kv_try_load_one(MochiDS4Session *s, llama_context *target_ct
     return ok;
 }
 
+static bool session_kv_try_load_mtph(MochiDS4Session *s, const llama_token *toks, int32_t pfx) {
+    std::string path, tmp;
+    if (!s || !s->mtp.enabled || !kv_cache_paths(path, tmp, "_mtph")) return false;
+    const size_t want_bytes = static_cast<size_t>(s->mtp.n_embd_out) * sizeof(float);
+    int fd = open(path.c_str(), O_RDONLY);
+    if (fd < 0) return false;
+    bool ok = false, drop_stale = false;
+    struct stat st{};
+    MochiKVHeader hdr{};
+    const uint64_t eh = session_kv_env_hash(s);
+    uint64_t th[2], dh[2];
+    kv_hash_init_and_compute(th, toks, static_cast<size_t>(pfx) * sizeof(llama_token));
+    if (fstat(fd, &st) == 0 && static_cast<uint64_t>(st.st_size) == sizeof(hdr) + want_bytes &&
+        kv_io_all(fd, &hdr, sizeof(hdr), 0, false) &&
+        hdr.magic == kMochiKVMagic && hdr.ver == kMochiKVVer &&
+        hdr.n_ctx == static_cast<uint32_t>(s->n_ctx) && hdr.env_hash == eh &&
+        hdr.n_tok == static_cast<uint32_t>(pfx) && hdr.tok_h0 == th[0] && hdr.tok_h1 == th[1] &&
+        hdr.data_len == want_bytes) {
+        std::vector<uint8_t> buf(want_bytes);
+        if (kv_io_all(fd, buf.data(), want_bytes, sizeof(hdr), false)) {
+            kv_hash_init_and_compute(dh, buf.data(), want_bytes);
+            if (dh[0] == hdr.data_h0 && dh[1] == hdr.data_h1) {
+                std::memcpy(s->mtp.pending_h.data(), buf.data(), want_bytes);
+                ok = true;
+            } else {
+                drop_stale = true;
+            }
+        }
+    } else {
+        drop_stale = true;
+    }
+    close(fd);
+    if (drop_stale) unlink(path.c_str());
+    return ok;
+}
+
+static void session_kv_try_save_mtph(MochiDS4Session *s, const llama_token *toks, int32_t pfx) {
+    std::string path, tmp;
+    if (!s || !s->mtp.enabled || !kv_cache_paths(path, tmp, "_mtph")) return;
+    const size_t nbytes = static_cast<size_t>(s->mtp.n_embd_out) * sizeof(float);
+    if (nbytes == 0 || s->mtp.pending_h.size() * sizeof(float) != nbytes) return;
+    int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) return;
+    uint64_t th[2], dh[2];
+    kv_hash_init_and_compute(th, toks, static_cast<size_t>(pfx) * sizeof(llama_token));
+    kv_hash_init_and_compute(dh, s->mtp.pending_h.data(), nbytes);
+    MochiKVHeader hdr{};
+    hdr.magic = kMochiKVMagic;
+    hdr.ver = kMochiKVVer;
+    hdr.n_tok = static_cast<uint32_t>(pfx);
+    hdr.n_ctx = static_cast<uint32_t>(s->n_ctx);
+    hdr.env_hash = session_kv_env_hash(s);
+    hdr.tok_h0 = th[0];
+    hdr.tok_h1 = th[1];
+    hdr.data_len = nbytes;
+    hdr.data_h0 = dh[0];
+    hdr.data_h1 = dh[1];
+    bool ok = kv_io_all(fd, &hdr, sizeof(hdr), 0, true) &&
+              kv_io_all(fd, s->mtp.pending_h.data(), nbytes, sizeof(hdr), true);
+    close(fd);
+    if (!ok || rename(tmp.c_str(), path.c_str()) != 0) {
+        unlink(tmp.c_str());
+    }
+}
+
 static bool session_kv_try_load(MochiDS4Session *s, const llama_token *toks, int32_t pfx) {
     if (!session_kv_try_load_one(s, s->ctx, "", toks, pfx)) return false;
-    if (s->dflash2.enabled) {
+    if (s->mtp.enabled) {
+        if (!session_kv_try_load_one(s, s->mtp.ctx, "_mtp", toks, pfx) ||
+            !session_kv_try_load_mtph(s, toks, pfx)) {
+            llama_memory_clear(llama_get_memory(s->ctx), true);
+            native_mtp_clear(s->mtp);
+            return false;
+        }
+        s->mtp.kv_pos = pfx;
+    } else if (s->dflash2.enabled) {
         if (!session_kv_try_load_one(s, s->dflash2.ctx, "_dflash2", toks, pfx)) {
             llama_memory_clear(llama_get_memory(s->ctx), true);
             llama_memory_clear(llama_get_memory(s->dflash2.ctx), true);
@@ -982,7 +1364,10 @@ static void session_kv_try_save_one(MochiDS4Session *s, llama_context *target_ct
 
 static void session_kv_try_save(MochiDS4Session *s, const llama_token *toks, int32_t pfx) {
     session_kv_try_save_one(s, s->ctx, "", toks, pfx);
-    if (s->dflash2.enabled) {
+    if (s->mtp.enabled) {
+        session_kv_try_save_one(s, s->mtp.ctx, "_mtp", toks, pfx);
+        session_kv_try_save_mtph(s, toks, pfx);
+    } else if (s->dflash2.enabled) {
         session_kv_try_save_one(s, s->dflash2.ctx, "_dflash2", toks, pfx);
     }
 }
@@ -1225,7 +1610,7 @@ static int32_t decode_token_span(
     int32_t start_pos
 ) {
     if (count <= 0) return 0;
-    const int32_t step_lim = s->dflash2.enabled ? s->n_ubatch : s->n_batch;
+    const int32_t step_lim = (s->mtp.enabled || s->dflash2.enabled) ? s->n_ubatch : s->n_batch;
     int32_t pos = start_pos;
     int32_t off = 0;
     while (off < count) {
@@ -1242,7 +1627,11 @@ static int32_t decode_token_span(
         int32_t rc = llama_decode(s->ctx, batch);
         llama_batch_free(batch);
         if (rc != 0) return rc;
-        if (s->dflash2.enabled) {
+        if (s->mtp.enabled) {
+            if (!native_mtp_catchup(s, tokens + off, chunk, pos)) {
+                native_mtp_free(s->mtp);
+            }
+        } else if (s->dflash2.enabled) {
             if (!dflash2_inject_rows(s, 0, pos, chunk)) {
                 dflash2_free(s->dflash2);
             } else {
@@ -1286,13 +1675,17 @@ MochiDS4Session *ds4_open(
     mochi_mtlio_init();
 
     const std::string dspark_path = is_qwen4 ? resolve_sidecar_path(gguf_path, "MOCHI_Q4_DSPARK_PATH", "dspark.gguf") : std::string{};
+    const std::string dv_path = is_qwen4 ? resolve_sidecar_path(gguf_path, "MOCHI_Q4_MTP_DV_PATH", "q4_mtp_dv64k_freq.bin") : std::string{};
     const std::string warmlist_path = is_qwen4 ? resolve_sidecar_path(gguf_path, "MOCHI_Q4_WARMLIST_PATH", "q4_warmlist.bin") : std::string{};
-    const bool has_dflash2 = is_qwen4 && !dspark_path.empty() &&
+    const char * nm_env = std::getenv("MOCHI_Q4_NO_MTP");
+    const bool no_mtp = (nm_env && nm_env[0] != '\0' && std::atoi(nm_env) != 0);
+    const bool want_native_mtp = is_qwen4 && !no_mtp && (ginfo.nextn_layers > 0 || !ginfo.arch_from_meta);
+    const bool has_dflash2 = is_qwen4 && !want_native_mtp && !dspark_path.empty() &&
                              std::getenv("MOCHI_NO_DSPARK") == nullptr &&
                              std::getenv("MOCHI_Q4_NO_DSPARK") == nullptr;
 
     setenv("LLAMA_MOE_ARENA_MIB", "auto", 0);
-    setenv("LLAMA_MOE_ARENA_RESERVE_MIB", is_qwen4 ? (has_dflash2 ? "853" : "588") : "1800", is_qwen4 ? 1 : 0);
+    setenv("LLAMA_MOE_ARENA_RESERVE_MIB", is_qwen4 ? (want_native_mtp ? "610" : (has_dflash2 ? "853" : "588")) : "1800", is_qwen4 ? 1 : 0);
     // Default Tier-2 purgeable pool to 0 MiB: Cloud Mac XNU probe (#9) showed drop=0.0 under zero pressure,
     // so opt in via LLAMA_MOE_TIER2_MIB only after on-device iPhone Jetsam measurement.
     setenv("LLAMA_MOE_TIER2_MIB", "0", 0);
@@ -1307,18 +1700,24 @@ MochiDS4Session *ds4_open(
     }
     setenv("LLAMA_MOE_COLD", "1", 0);
     if (is_qwen4) {
-        // Real fast paths verified in patched tandem.cpp@8a4d3518 (removed 7 dead unreferenced env vars).
+        // Exact lossless defaults proven by Stage 1 A/B (SV_CAP=1 and COLD_TAIL=2 corrupted output & lowered MAL).
         setenv("LLAMA_MOE_OVERLAP", "1", 0);
         setenv("LLAMA_GRAPH_POOL", "2", 0);
         setenv("LLAMA_GRAPH_POOL_MIB", "96", 0);
         setenv("LLAMA_KV_TAIL_Q8_LAYERS", "2", 0);
         setenv("LLAMA_MOE_MTLIO_DIRECT", "1", 0);
-        setenv("LLAMA_MOE_SPEC_VERIFY_COLD_CAP", "1", 0);
-        setenv("LLAMA_MOE_SPEC_VERIFY_EDGE_COLD_CAP", "2", 0);
+        setenv("LLAMA_MOE_SPEC_VERIFY_COLD_CAP", "-1", 0);
+        setenv("LLAMA_MOE_SPEC_VERIFY_EDGE_COLD_CAP", "-1", 0);
         setenv("LLAMA_MOE_SPEC_VERIFY_DECAY", "0.65", 0);
-        setenv("LLAMA_MOE_COLD_TAIL_MAX_DROP", "2", 0);
+        setenv("LLAMA_MOE_COLD_TAIL_MAX_DROP", "0", 0);
         setenv("LLAMA_MOE_COLD_TAIL_MIN_RANK", "6", 0);
         setenv("LLAMA_MOE_EXACT_EDGE", "4", 0);
+        if (want_native_mtp) {
+            setenv("LLAMA_MTP_EXPERT_TYPE", "q4_K", 0);
+            setenv("LLAMA_MTP_DRAFT_TYPE", "q4_K", 0);
+            setenv("LLAMA_MTP_CHAIN", "1", 0);
+            setenv("LLAMA_MTP_DRAFT_VOCAB", !dv_path.empty() ? dv_path.c_str() : "65536", 0);
+        }
     }
 
     const double t0 = now_sec();
@@ -1330,12 +1729,16 @@ MochiDS4Session *ds4_open(
         {"\\.ffn_(up|down|gate|gate_up)_(ch|)exps", cpu_buft},
         {nullptr, nullptr},
     };
-    // Exact Qwen4-35B-A3B overrides: stream PLE, token_embd, routed experts, and keep unused MTP blk.40 off Metal.
+    // Exact Qwen4-35B-A3B overrides: stream PLE, token_embd, and ONLY trunk routed experts so MTP blk.40 stays on Metal.
+    // GGUF block_count holds n_layer_all (trunk + nextn_predict_layers), so subtract nextn_layers!
+    const uint32_t n_trunk = (ginfo.block_count > ginfo.nextn_layers)
+        ? (ginfo.block_count - ginfo.nextn_layers)
+        : 40U;
+    const std::string trunk_exps_re = build_trunk_exps_regex(n_trunk);
     const llama_model_tensor_buft_override qwen4_overrides[] = {
         {"token_embd\\.weight", cpu_buft},
         {"per_layer_token_embd", cpu_buft},
-        {"\\.ffn_(up|down|gate|gate_up)_(ch|)exps", cpu_buft},
-        {"^blk\\.40\\.", cpu_buft},
+        {trunk_exps_re.c_str(), cpu_buft},
         {nullptr, nullptr},
     };
     const llama_model_tensor_buft_override ple_only_overrides[] = {
@@ -1408,6 +1811,7 @@ MochiDS4Session *ds4_open(
                                   : (use_non_ds41 ? nullptr : overrides)));
     mparams.use_extra_bufts = false;
     mparams.check_tensors = false;
+    mparams.load_mtp = want_native_mtp;
 
     llama_model *model = llama_model_load_from_file(gguf_path, mparams);
     if (!model) {
@@ -1438,7 +1842,7 @@ MochiDS4Session *ds4_open(
             ? ((kv_16k * static_cast<uint64_t>(eff_ctx) + 16383ULL) / 16384ULL)
             : kv_16k;
         const uint64_t comp_mb = (eff_ubatch >= 512U) ? kQ4Compute512MiB : kQ4Compute256MiB;
-        const uint64_t df_mb = has_dflash2 ? kQ4DFlash2MiB : 0ULL;
+        const uint64_t df_mb = want_native_mtp ? kQ4NativeMTPKV16KMiB : (has_dflash2 ? kQ4DFlash2MiB : 0ULL);
         const uint64_t post_res_mb = kv_mb + comp_mb + df_mb + kQ4MTLIORingMiB + kQ4MinSafeAvailMiB;
 #if defined(__APPLE__) && TARGET_OS_IPHONE
         const uint64_t post_avail_mib = static_cast<uint64_t>(os_proc_available_memory() / (1024ULL * 1024ULL));
@@ -1451,7 +1855,7 @@ MochiDS4Session *ds4_open(
         }
 #else
         const uint64_t req_mib = (cache_mb > 0 && cache_mb != 1920) ? static_cast<uint64_t>(cache_mb) : 512ULL;
-        eff_moe_cache_bytes = static_cast<size_t>(std::min<uint64_t>(req_mib, 512ULL)) * 1024ULL * 1024ULL;
+        eff_moe_cache_bytes = static_cast<size_t>(std::clamp<uint64_t>(req_mib, 2ULL, 512ULL)) * 1024ULL * 1024ULL;
 #endif
     } else if (is_minicpm5_path) {
         if (mc5_streaming) {
@@ -1617,7 +2021,10 @@ MochiDS4Session *ds4_open(
         }
     }
 
-    if (has_dflash2) {
+    if (want_native_mtp) {
+        (void)native_mtp_init(s);
+    }
+    if (!s->mtp.enabled && has_dflash2) {
         (void)dflash2_init(s, dspark_path);
     }
 
@@ -1788,6 +2195,7 @@ int32_t ds4_reset(MochiDS4Session *session) {
     if (session->ctx) {
         llama_memory_clear(llama_get_memory(session->ctx), true);
     }
+    native_mtp_clear(session->mtp);
     if (session->dflash2.enabled && session->dflash2.ctx) {
         llama_memory_clear(llama_get_memory(session->dflash2.ctx), true);
         session->dflash2.kv_pos = 0;
@@ -1816,6 +2224,7 @@ int32_t ds4_prime(MochiDS4Session *session, MochiDS4Stats *stats_out) {
         return -3;
     }
     llama_memory_clear(llama_get_memory(session->ctx), true);
+    native_mtp_clear(session->mtp);
     if (session->dflash2.enabled && session->dflash2.ctx) {
         llama_memory_clear(llama_get_memory(session->dflash2.ctx), true);
         session->dflash2.kv_pos = 0;
@@ -1882,6 +2291,7 @@ int32_t ds4_chat_role(
     }
     if (common < session->kv_tokens.size() || common == prompt_toks.size()) {
         llama_memory_clear(llama_get_memory(session->ctx), true);
+        native_mtp_clear(session->mtp);
         if (session->dflash2.enabled && session->dflash2.ctx) {
             llama_memory_clear(llama_get_memory(session->dflash2.ctx), true);
             session->dflash2.kv_pos = 0;
@@ -1896,8 +2306,18 @@ int32_t ds4_chat_role(
     bool kv_handled = false;
     if (common == 0) {
         int32_t pfx = 0;
-        for (int32_t i = 0; session->tok_user >= 0 && i < new_prompt_count; ++i) {
-            if (prompt_toks[static_cast<size_t>(i)] == session->tok_user) { pfx = i; break; }
+        if (session->is_qwen4) {
+            std::string sys_only = render_chat_prompt(session, {}, false);
+            std::vector<llama_token> sys_toks;
+            if (!sys_only.empty() && tokenize_text(session->vocab, sys_only, true, sys_toks) &&
+                sys_toks.size() < prompt_toks.size() &&
+                std::equal(sys_toks.begin(), sys_toks.end(), prompt_toks.begin())) {
+                pfx = static_cast<int32_t>(sys_toks.size());
+            }
+        } else {
+            for (int32_t i = 0; session->tok_user >= 0 && i < new_prompt_count; ++i) {
+                if (prompt_toks[static_cast<size_t>(i)] == session->tok_user) { pfx = i; break; }
+            }
         }
         if (pfx >= kKVMinPrefix && pfx < new_prompt_count && pfx <= kKVMaxPrefix) {
             if (session_kv_try_load(session, prompt_toks.data(), pfx)) {
@@ -1925,6 +2345,7 @@ int32_t ds4_chat_role(
     const double t_pre = std::max(1e-6, now_sec() - t_pre0);
     if (rc != 0) {
         llama_memory_clear(llama_get_memory(session->ctx), true);
+        native_mtp_clear(session->mtp);
         if (session->dflash2.enabled && session->dflash2.ctx) {
             llama_memory_clear(llama_get_memory(session->dflash2.ctx), true);
             session->dflash2.kv_pos = 0;
@@ -2020,14 +2441,16 @@ int32_t ds4_chat_role(
         return false;
     };
 
-    if (session->dflash2.enabled && !session->kv_tokens.empty()) {
-        // Re-seed DFlash2 verifier RNG per turn (matches non-speculative LLAMA_DEFAULT_SEED random draw; override via MOCHI_SEED).
+    if ((session->mtp.enabled || session->dflash2.enabled) && !session->kv_tokens.empty()) {
+        const bool use_mtp = session->mtp.enabled;
+        std::mt19937 & spec_rng = use_mtp ? session->mtp.rng : session->dflash2.rng;
+        // Re-seed verifier RNG per turn (matches non-speculative LLAMA_DEFAULT_SEED random draw; override via MOCHI_SEED).
         if (const char * seed_env = std::getenv("MOCHI_SEED"); seed_env && seed_env[0] != '\0') {
-            session->dflash2.rng.seed(static_cast<uint32_t>(std::strtoul(seed_env, nullptr, 10)) ^ 0x85ebca6bu);
+            spec_rng.seed(static_cast<uint32_t>(std::strtoul(seed_env, nullptr, 10)) ^ 0x85ebca6bu);
         } else {
-            session->dflash2.rng.seed(std::random_device{}());
+            spec_rng.seed(std::random_device{}());
         }
-        // Native DFlash2 speculative loop (full block_size=8 verify, exact target sampler parity, zero tail truncation).
+        // Native blk.40 MTP (primary) / DFlash2 (fallback) speculative loop with exact target sampler parity.
         llama_token last_tok = session->kv_tokens.back();
         int32_t pos_next = static_cast<int32_t>(session->kv_tokens.size());
         bool first_step = true;
@@ -2042,7 +2465,7 @@ int32_t ds4_chat_role(
                 } else {
                     TargetProbDist pd0;
                     compute_target_dist(session, lg0, n_vocab, eff_temp, pd0);
-                    tok0 = sample_target_dist(pd0, session->dflash2.rng);
+                    tok0 = sample_target_dist(pd0, spec_rng);
                 }
                 if (tok0 < 0) break;
                 bool stop0 = false;
@@ -2053,10 +2476,11 @@ int32_t ds4_chat_role(
                 continue;
             }
 
+            const bool cur_mtp = session->mtp.enabled;
             const int32_t room_now = session->n_ctx - pos_next - 2;
-            const int32_t draft_budget = session->dflash2.adaptive_ndraft
-                ? session->dflash2.n_draft_cur
-                : session->dflash2.n_draft_max;
+            const int32_t draft_budget = cur_mtp
+                ? (session->mtp.two_shape ? session->mtp.n_draft_cur : session->mtp.n_draft_max)
+                : (session->dflash2.adaptive_ndraft ? session->dflash2.n_draft_cur : session->dflash2.n_draft_max);
             const int32_t max_d = std::min<int32_t>(std::min<int32_t>(draft_budget, room_now),
                                                     std::max<int32_t>(0, gen_limit - generated - 1));
             std::array<llama_token, kDFlash2MaxBlock> draft{};
@@ -2094,12 +2518,18 @@ int32_t ds4_chat_role(
                     }
                 }
             }
-            if (n_d == 0 && max_d > 0 && session->dflash2.enabled && session->dflash2.kv_pos == pos_next) {
-                n_d = dflash2_draft_block(session, last_tok, pos_next, max_d, eff_temp, draft, qdist, from_df);
+            if (n_d == 0 && max_d > 0) {
+                if (cur_mtp && session->mtp.kv_pos == pos_next) {
+                    n_d = native_mtp_draft_block(session, last_tok, pos_next, max_d, eff_temp, draft, qdist, from_df);
+                } else if (!cur_mtp && session->dflash2.enabled && session->dflash2.kv_pos == pos_next) {
+                    n_d = dflash2_draft_block(session, last_tok, pos_next, max_d, eff_temp, draft, qdist, from_df);
+                }
             }
 
             const double t_step0 = now_sec();
             const int32_t n_v = 1 + n_d;
+            std::array<llama_token, kDFlash2MaxBlock> vtoks{};
+            vtoks[0] = last_tok;
             llama_batch vb = llama_batch_init(n_v, 0, 1);
             vb.n_tokens = n_v;
             vb.token[0] = last_tok;
@@ -2108,6 +2538,7 @@ int32_t ds4_chat_role(
             vb.seq_id[0][0] = 0;
             vb.logits[0] = 1;
             for (int32_t i = 0; i < n_d; ++i) {
+                vtoks[1 + i] = draft[i];
                 vb.token[1 + i] = draft[i];
                 vb.pos[1 + i] = pos_next + 1 + i;
                 vb.n_seq_id[1 + i] = 1;
@@ -2118,6 +2549,7 @@ int32_t ds4_chat_role(
             llama_batch_free(vb);
             if (vrc != 0) {
                 llama_memory_clear(llama_get_memory(session->ctx), true);
+                native_mtp_free(session->mtp);
                 dflash2_free(session->dflash2);
                 session->kv_tokens.clear();
                 llama_sampler_free(smpl);
@@ -2142,13 +2574,13 @@ int32_t ds4_chat_role(
                     compute_target_dist(session, lg, n_vocab, eff_temp, pd);
                     const float qt = from_df[i] ? qdist_prob_of(qdist[i], dtok) : 0.0f;
                     const float pt = tdist_prob_of(pd, dtok);
-                    const double u = std::uniform_real_distribution<double>(0.0, 1.0)(session->dflash2.rng);
+                    const double u = std::uniform_real_distribution<double>(0.0, 1.0)(spec_rng);
                     if (qt > 0.0f && (pt >= qt || u * static_cast<double>(qt) < static_cast<double>(pt))) {
                         accept = true;
                         t_i = dtok;
                     } else {
-                        t_i = from_df[i] ? sample_residual_dist(pd, qdist[i], session->dflash2.rng)
-                                         : sample_target_dist(pd, session->dflash2.rng);
+                        t_i = from_df[i] ? sample_residual_dist(pd, qdist[i], spec_rng)
+                                         : sample_target_dist(pd, spec_rng);
                     }
                 }
                 if (accept) {
@@ -2172,7 +2604,7 @@ int32_t ds4_chat_role(
                     } else {
                         TargetProbDist pdb;
                         compute_target_dist(session, lg_b, n_vocab, eff_temp, pdb);
-                        bonus = sample_target_dist(pdb, session->dflash2.rng);
+                        bonus = sample_target_dist(pdb, spec_rng);
                     }
                 }
                 session->kv_tokens.push_back(last_tok);
@@ -2185,13 +2617,18 @@ int32_t ds4_chat_role(
             const int32_t n_keep = static_cast<int32_t>(session->kv_tokens.size()) - pos_next;
             if (n_keep < n_v) {
                 if (!llama_memory_seq_rm(llama_get_memory(session->ctx), 0, pos_next + n_keep, -1)) {
+                    native_mtp_free(session->mtp);
                     dflash2_free(session->dflash2);
                     llama_sampler_free(smpl);
                     set_err(stats_out, "KVRollbackFailed");
                     return -4;
                 }
             }
-            if (session->dflash2.enabled && n_keep > 0) {
+            if (session->mtp.enabled && n_keep > 0) {
+                if (!native_mtp_catchup(session, vtoks.data(), n_keep, pos_next)) {
+                    native_mtp_free(session->mtp);
+                }
+            } else if (session->dflash2.enabled && n_keep > 0) {
                 if (pos_next + n_keep <= session->dflash2.ctx_max &&
                     dflash2_inject_rows(session, 0, pos_next, n_keep)) {
                     session->dflash2.kv_pos = pos_next + n_keep;
@@ -2200,7 +2637,15 @@ int32_t ds4_chat_role(
                 }
             }
             pos_next += n_keep;
-            if (session->dflash2.enabled && session->dflash2.adaptive_ndraft && n_d > 0 && n_keep > 0) {
+            if (session->mtp.enabled && session->mtp.two_shape && n_d > 0) {
+                const double acc_r = static_cast<double>(k_acc) / static_cast<double>(n_d);
+                session->mtp.ema_acc = 0.70 * session->mtp.ema_acc + 0.30 * acc_r;
+                if (session->mtp.ema_acc < 0.35) {
+                    session->mtp.n_draft_cur = session->mtp.n_draft_lo;
+                } else if (session->mtp.ema_acc >= 0.50) {
+                    session->mtp.n_draft_cur = session->mtp.n_draft_hi;
+                }
+            } else if (session->dflash2.enabled && session->dflash2.adaptive_ndraft && n_d > 0 && n_keep > 0) {
                 // Update ms/tok hill-climber across B=4 (n_draft=3), B=6 (5), B=8 (7).
                 const double step_ms = std::max(0.01, (now_sec() - t_step0) * 1000.0);
                 const double ms_per_tok = step_ms / static_cast<double>(n_keep);
@@ -2303,6 +2748,7 @@ void ds4_close(MochiDS4Session *session) {
         }
         session->ws_gemm_enabled = false;
     }
+    native_mtp_free(session->mtp);
     dflash2_free(session->dflash2);
     if (session->ctx) {
         llama_free(session->ctx);

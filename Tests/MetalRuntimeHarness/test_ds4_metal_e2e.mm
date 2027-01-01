@@ -1,0 +1,189 @@
+#include "MochiDS4Bridge.h"
+#include "MochiMetalIOBridge.h"
+
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+
+static int32_t collect_piece(void * ctx, const char * bytes, size_t len) {
+    auto * out = static_cast<std::string *>(ctx);
+    if (bytes && len > 0) {
+        out->append(bytes, len);
+    }
+    return 0;
+}
+
+static bool file_exists(const std::string & p) {
+    struct stat st{};
+    return stat(p.c_str(), &st) == 0 && st.st_size > 0;
+}
+
+static void require_or_fail(bool cond, const char * msg) {
+    if (!cond) {
+        std::fprintf(stderr, "METAL_E2E_FAIL: %s\n", msg);
+        std::exit(1);
+    }
+}
+
+static void reset_e2e_env() {
+    unsetenv("MOCHI_Q4_NO_MTP");
+    unsetenv("MOCHI_NO_SUFFIX");
+    unsetenv("MOCHI_NO_SYSKV");
+    unsetenv("MOCHI_FORCE_SYSKV_SPLIT");
+    unsetenv("MOCHI_SEED");
+    unsetenv("LLAMA_MOE_MTLIO_DIRECT");
+    unsetenv("LLAMA_MOE_ARENA_MIB");
+    unsetenv("LLAMA_MOE_SPEC_VERIFY_COLD_CAP");
+    unsetenv("LLAMA_MOE_SPEC_VERIFY_EDGE_COLD_CAP");
+    unsetenv("LLAMA_MOE_COLD_TAIL_MAX_DROP");
+}
+
+int main(int argc, char ** argv) {
+    if (argc < 2) {
+        std::fprintf(stderr, "usage: %s <qwen4exp-fixture.gguf>\n", argv[0]);
+        return 2;
+    }
+    const char * gguf_path = argv[1];
+    const char * prompt = "hello world test code math Mochi";
+    const std::string sys_prompt =
+        "You are Mochi running locally on Apple Silicon Metal with native block 40 MTP speculative decoding. "
+        "Keep every output exact, deterministic when temperature is zero, and verify multi-turn KV state persistence "
+        "across turns and across disk reloads cleanly without drift or corruption.";
+
+    // Test 1: Exact non-speculative reference (MTLIO_DIRECT=0, NO_MTP=1).
+    reset_e2e_env();
+    setenv("MOCHI_Q4_NO_MTP", "1", 1);
+    setenv("LLAMA_MOE_MTLIO_DIRECT", "0", 1);
+    setenv("LLAMA_MOE_ARENA_MIB", "0", 1);
+    setenv("MOCHI_NO_SYSKV", "1", 1);
+    std::fprintf(stderr, "\n=== TEST 1: Reference exact non-speculative ===\n");
+    MochiDS4Stats st1{};
+    MochiDS4Session * s1 = ds4_open(gguf_path, 512, 2, &st1);
+    require_or_fail(s1 != nullptr, "test1 ds4_open failed");
+    require_or_fail(ds4_set_thinking(s1, 0) == 0, "test1 set_thinking failed");
+    require_or_fail(ds4_set_sampling(s1, 0.95f, 0.0f) == 0, "test1 set_sampling failed");
+    std::string out_base;
+    int32_t rc1 = ds4_chat_role(s1, "user", 4, prompt, std::strlen(prompt), 24, 0.0f, collect_piece, &out_base, &st1);
+    std::fprintf(stderr, "test1 rc=%d gen=%d err=%s bytes=%zu\n", rc1, st1.generated, st1.error_name, out_base.size());
+    require_or_fail(rc1 == 0 && st1.generated == 24, "test1 expected rc=0 generated=24");
+    ds4_close(s1);
+
+    // Test 2: Native MTP Q4_K + dv64k Q4_K + LLAMA_MTP_CHAIN=1 + MTLIO_DIRECT=1 + MWL1.
+    reset_e2e_env();
+    setenv("MOCHI_Q4_NO_MTP", "0", 1);
+    setenv("LLAMA_MOE_MTLIO_DIRECT", "1", 1);
+    setenv("LLAMA_MOE_ARENA_MIB", "0", 1);
+    setenv("MOCHI_NO_SUFFIX", "1", 1);
+    setenv("MOCHI_NO_SYSKV", "1", 1);
+    std::fprintf(stderr, "\n=== TEST 2: Native MTP + MTLIO_DIRECT bit-exact greedy parity ===\n");
+    MochiDS4Stats st2{};
+    MochiDS4Session * s2 = ds4_open(gguf_path, 512, 2, &st2);
+    require_or_fail(s2 != nullptr, "test2 ds4_open failed");
+    require_or_fail(ds4_set_thinking(s2, 0) == 0, "test2 set_thinking failed");
+    require_or_fail(ds4_set_sampling(s2, 0.95f, 0.0f) == 0, "test2 set_sampling failed");
+    std::string out_mtp;
+    int32_t rc2 = ds4_chat_role(s2, "user", 4, prompt, std::strlen(prompt), 24, 0.0f, collect_piece, &out_mtp, &st2);
+    std::fprintf(stderr, "test2 rc=%d gen=%d err=%s bytes=%zu exact=%d\n",
+                 rc2, st2.generated, st2.error_name, out_mtp.size(), (out_mtp == out_base) ? 1 : 0);
+    require_or_fail(rc2 == 0 && st2.generated == 24, "test2 expected rc=0 generated=24");
+    require_or_fail(out_mtp == out_base, "test2 greedy output diverged from non-speculative reference");
+    ds4_close(s2);
+
+    // Test 3: Multi-turn + MKV1 / _mtp / _mtph disk save & reload.
+    reset_e2e_env();
+    const std::string fake_home = "/tmp/mochi_e2e_home";
+    const std::string cache_dir = fake_home + "/Library/Caches";
+    mkdir(fake_home.c_str(), 0700);
+    mkdir((fake_home + "/Library").c_str(), 0700);
+    mkdir(cache_dir.c_str(), 0700);
+    const std::string kv_main = cache_dir + "/mochi_syskv_native.bin";
+    const std::string kv_mtp = cache_dir + "/mochi_syskv_native_mtp.bin";
+    const std::string kv_mtph = cache_dir + "/mochi_syskv_native_mtph.bin";
+    unlink(kv_main.c_str());
+    unlink(kv_mtp.c_str());
+    unlink(kv_mtph.c_str());
+    setenv("HOME", fake_home.c_str(), 1);
+    setenv("MOCHI_FORCE_SYSKV_SPLIT", "1", 1);
+    setenv("MOCHI_Q4_NO_MTP", "0", 1);
+    setenv("LLAMA_MOE_MTLIO_DIRECT", "1", 1);
+    setenv("LLAMA_MOE_ARENA_MIB", "0", 1);
+    setenv("MOCHI_NO_SUFFIX", "1", 1);
+    std::fprintf(stderr, "\n=== TEST 3: Multi-turn + MKV1/_mtp/_mtph save & reload ===\n");
+    MochiDS4Stats st3a{}, st3b{}, st3r{};
+    MochiDS4Session * s3 = ds4_open(gguf_path, 512, 2, &st3a);
+    require_or_fail(s3 != nullptr, "test3 ds4_open failed");
+    require_or_fail(ds4_set_system(s3, sys_prompt.c_str(), sys_prompt.size()) == 0, "test3 set_system failed");
+    require_or_fail(ds4_set_thinking(s3, 0) == 0, "test3 set_thinking failed");
+    require_or_fail(ds4_set_sampling(s3, 0.95f, 0.0f) == 0, "test3 set_sampling failed");
+    std::string out_t1, out_t2, out_reload;
+    int32_t rc3a = ds4_chat_role(s3, "user", 4, prompt, std::strlen(prompt), 16, 0.0f, collect_piece, &out_t1, &st3a);
+    require_or_fail(rc3a == 0 && st3a.generated == 16, "test3 turn1 failed");
+    int32_t full_ctx_t1 = st3a.context_tokens;
+    int32_t rc3b = ds4_chat_role(s3, "user", 4, "and ok yes", 10, 16, 0.0f, collect_piece, &out_t2, &st3b);
+    std::fprintf(stderr, "test3 t1_ctx=%d t2_prompt_new=%d t2_ctx=%d\n", full_ctx_t1, st3b.prompt_tokens, st3b.context_tokens);
+    require_or_fail(rc3b == 0 && st3b.generated == 16, "test3 turn2 failed");
+    require_or_fail(st3b.prompt_tokens > 0 && st3b.prompt_tokens < full_ctx_t1, "test3 turn2 did not reuse in-memory KV");
+    ds4_close(s3);
+
+    require_or_fail(file_exists(kv_main), "test3 missing mochi_syskv_native.bin");
+    require_or_fail(file_exists(kv_mtp), "test3 missing mochi_syskv_native_mtp.bin");
+    require_or_fail(file_exists(kv_mtph), "test3 missing mochi_syskv_native_mtph.bin");
+
+    MochiDS4Session * s3r = ds4_open(gguf_path, 512, 2, &st3r);
+    require_or_fail(s3r != nullptr, "test3 reload ds4_open failed");
+    require_or_fail(ds4_set_system(s3r, sys_prompt.c_str(), sys_prompt.size()) == 0, "test3 reload set_system failed");
+    require_or_fail(ds4_set_thinking(s3r, 0) == 0, "test3 reload set_thinking failed");
+    require_or_fail(ds4_set_sampling(s3r, 0.95f, 0.0f) == 0, "test3 reload set_sampling failed");
+    int32_t rc3r = ds4_chat_role(s3r, "user", 4, prompt, std::strlen(prompt), 16, 0.0f, collect_piece, &out_reload, &st3r);
+    std::fprintf(stderr, "test3 reload rc=%d gen=%d prompt_new=%d exact=%d\n",
+                 rc3r, st3r.generated, st3r.prompt_tokens, (out_reload == out_t1) ? 1 : 0);
+    require_or_fail(rc3r == 0 && st3r.generated == 16, "test3 reload chat failed");
+    require_or_fail(out_reload == out_t1, "test3 disk KV reload output mismatch");
+    ds4_close(s3r);
+
+    // Test 4: Sampled temp=0.72 lossless rejection sampling + suffix drafting enabled.
+    reset_e2e_env();
+    setenv("MOCHI_Q4_NO_MTP", "0", 1);
+    setenv("LLAMA_MOE_MTLIO_DIRECT", "1", 1);
+    setenv("LLAMA_MOE_ARENA_MIB", "0", 1);
+    setenv("MOCHI_NO_SYSKV", "1", 1);
+    setenv("MOCHI_SEED", "12345", 1);
+    std::fprintf(stderr, "\n=== TEST 4: Sampled temp=0.72 rejection sampling + suffix ===\n");
+    MochiDS4Stats st4{};
+    MochiDS4Session * s4 = ds4_open(gguf_path, 512, 2, &st4);
+    require_or_fail(s4 != nullptr, "test4 ds4_open failed");
+    require_or_fail(ds4_set_thinking(s4, 0) == 0, "test4 set_thinking failed");
+    require_or_fail(ds4_set_sampling(s4, 0.95f, 0.0f) == 0, "test4 set_sampling failed");
+    std::string out_samp;
+    int32_t rc4 = ds4_chat_role(s4, "user", 4, prompt, std::strlen(prompt), 24, 0.72f, collect_piece, &out_samp, &st4);
+    std::fprintf(stderr, "test4 rc=%d gen=%d err=%s bytes=%zu\n", rc4, st4.generated, st4.error_name, out_samp.size());
+    require_or_fail(rc4 == 0 && st4.generated > 0, "test4 sampled decode failed");
+    ds4_close(s4);
+
+    // Test 5: Opt-in SV_CAP=1 ios_zero_slot smoke sanity (default remains exact lossless -1).
+    reset_e2e_env();
+    setenv("MOCHI_Q4_NO_MTP", "0", 1);
+    setenv("LLAMA_MOE_MTLIO_DIRECT", "1", 1);
+    setenv("LLAMA_MOE_ARENA_MIB", "0", 1);
+    setenv("MOCHI_NO_SYSKV", "1", 1);
+    setenv("LLAMA_MOE_SPEC_VERIFY_COLD_CAP", "1", 1);
+    std::fprintf(stderr, "\n=== TEST 5: Opt-in SV_CAP=1 ios_zero_slot smoke ===\n");
+    MochiDS4Stats st5{};
+    MochiDS4Session * s5 = ds4_open(gguf_path, 512, 2, &st5);
+    require_or_fail(s5 != nullptr, "test5 ds4_open failed");
+    require_or_fail(ds4_set_thinking(s5, 0) == 0, "test5 set_thinking failed");
+    require_or_fail(ds4_set_sampling(s5, 0.95f, 0.0f) == 0, "test5 set_sampling failed");
+    std::string out_sv;
+    int32_t rc5 = ds4_chat_role(s5, "user", 4, prompt, std::strlen(prompt), 12, 0.0f, collect_piece, &out_sv, &st5);
+    std::fprintf(stderr, "test5 rc=%d gen=%d err=%s bytes=%zu\n", rc5, st5.generated, st5.error_name, out_sv.size());
+    require_or_fail(rc5 == 0 && st5.generated > 0, "test5 opt-in SV_CAP failed");
+    ds4_close(s5);
+
+    mochi_mtlio_shutdown();
+    std::fprintf(stderr, "\nMETAL_E2E_ALL_PASS=1\n");
+    return 0;
+}

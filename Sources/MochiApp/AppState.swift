@@ -590,7 +590,8 @@ public final class AppState: ObservableObject {
             if active.family == "qwen4_moe" && (expertCacheMB == MochiEngine.soloMaxExpertCacheMiB || UserDefaults.standard.object(forKey: "mochi.cache.mb") == nil) {
                 expertCacheMB = MochiEngine.defaultExpertCacheMB(
                     qwen4Active: true,
-                    hasDFlash2: MochiEngine.hasDFlash2(in: active.folderURL)
+                    hasDFlash2: !MochiEngine.hasNativeMTP(in: active.folderURL) && MochiEngine.hasDFlash2(in: active.folderURL),
+                    hasNativeMTP: MochiEngine.hasNativeMTP(in: active.folderURL)
                 )
             }
             modelStatus = StoredModelStatus(
@@ -1593,7 +1594,9 @@ public final class AppState: ObservableObject {
         case "search_knowledge": return "Offline library lookup"
         case "read_knowledge": return "Read offline article"
         case "recall_memories": return "Vault memory recall"
-        case "eval_math", "run_js", "pc": return "Detached tool"
+        case "eval_math": return "Math calculation"
+        case "run_js": return "JavaScript sandbox"
+        case "pc": return "Detached tool"
         case "remember_note": return "Saved personal note"
         case "track_projects": return "Updated project tracker"
         case "learn_fact": return "Learned new fact"
@@ -1662,7 +1665,7 @@ public final class AppState: ObservableObject {
     public func maybeRunBiologicalSleepIfDue(host: LivingMind.HostInteroception? = nil) -> Bool {
         guard isUnlocked, vault.isUnlocked, !isGenerating else { return false }
         let effHost = host ?? LivingMind.HostInteroception(
-            thermalNominal: ProcessInfo.processInfo.thermalState != .critical && ProcessInfo.processInfo.thermalState != .serious
+            thermalNominal: ProcessInfo.processInfo.thermalState != .critical
         )
         guard effHost.hasSleepHeadroom() else { return false }
         let field = LivingMind.loadField(from: payload, host: effHost)
@@ -1916,8 +1919,31 @@ public final class AppState: ObservableObject {
                 return "No exact keyword match for '\(q)'; recent vault entries:\n" + recent.map { "[\($0.source)] \($0.text)" }.joined(separator: "\n")
             }.value
 
-        case "eval_math", "run_js", "pc":
-            return "Tool detached in Great Sage minimal profile."
+        case "eval_math":
+            let expr = firstArg(call, keys: ["expression", "expr", "code", "formula", "query"])
+            switch MathSandbox.evaluate(expr) {
+            case .success(let val):
+                return val
+            case .failure(let err):
+                return "Error: \(err.localizedDescription)"
+            }
+
+        case "run_js":
+            let jsCode = firstArg(call, keys: ["code", "script", "js", "expression", "source"], allowSingleFallback: true, trim: false)
+            var jsFiles: [String: String] = [:]
+            let rawPaths = firstArg(call, keys: ["files", "paths"], allowSingleFallback: false)
+            if !rawPaths.isEmpty {
+                let ws = self.workspace
+                for part in rawPaths.split(separator: ",").map({ $0.trimmingCharacters(in: .whitespacesAndNewlines) }) where !part.isEmpty {
+                    if let content = try? ws.readFile(path: part, startLine: nil, endLine: nil) {
+                        jsFiles[part] = content
+                    }
+                }
+            }
+            return await RunJSSandbox.execute(code: jsCode, files: jsFiles)
+
+        case "pc":
+            return "PC bridge tool is detached in standalone iPhone mode."
 
         case "remember_note":
             let note = firstArg(call, keys: ["note", "text", "content", "memory", "value"])
