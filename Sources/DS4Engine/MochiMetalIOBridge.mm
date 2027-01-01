@@ -1624,7 +1624,7 @@ void mochi_mtlio_shutdown(void) {
     @autoreleasepool {
 #if !TARGET_OS_SIMULATOR
         if (@available(iOS 16.0, macOS 13.0, *)) {
-            for (id rawCb in pendingCbs) {
+            for (id rawCb : pendingCbs) {
                 id<MTLIOCommandBuffer> cb = static_cast<id<MTLIOCommandBuffer>>(rawCb);
                 // Explicit shutdown sync barrier.
                 if (cb) [cb waitUntilCompleted];
