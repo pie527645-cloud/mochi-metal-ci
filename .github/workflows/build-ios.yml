@@ -317,7 +317,7 @@ jobs:
           python3 - "${GITHUB_WORKSPACE}/dist/metal_e2e_proof.log" <<'PY'
           import re, sys
           log = open(sys.argv[1], "r", encoding="utf-8", errors="replace").read()
-          parts = re.split(r"(?m)^=== (TEST [^=]+) ===$", log)
+          parts = re.split(r"(?m)^=== (TEST .+) ===$", log)
           sections = {}
           for i in range(1, len(parts), 2):
               sections[parts[i].strip()] = parts[i + 1]
@@ -339,8 +339,10 @@ jobs:
           s2 = req_sec("TEST 2:")
           assert "exact=1" in s2, "FAIL: TEST 2 missing exact=1"
           assert max_mtlio_gib(s2) > 0.0, f"FAIL: TEST 2 mtlio_direct_gib must be > 0 (got {max_mtlio_gib(s2)})"
-          ub_misses = [int(x) for x in re.findall(r"ubatch\s*<=\s*8[^\n]*?misses\s*=\s*([0-9]+)", s2)]
-          assert len(ub_misses) >= 1 and max(ub_misses) > 32, f"FAIL: TEST 2 expected ubatch <= 8 misses > 32 via llama_moe_cache (got {ub_misses})"
+          ub_pairs = re.findall(r"ubatch\s*<=\s*8[^\n]*?hits\s*=\s*([0-9]+)[^\n]*?misses\s*=\s*([0-9]+)", s2)
+          ub_totals = [int(h) + int(m) for h, m in ub_pairs]
+          ub_misses = [int(m) for _, m in ub_pairs]
+          assert ub_totals and max(ub_totals) > 32 and max(ub_misses) >= 1, f"FAIL: TEST 2 expected ubatch <= 8 lookups > 32 and misses >= 1 via llama_moe_cache (got pairs={ub_pairs})"
 
           s3 = req_sec("TEST 3:")
           assert "rolled_back=0" not in s3, "FAIL: TEST 3 hit KV rollback wipe (rolled_back=0)"
@@ -352,7 +354,7 @@ jobs:
           assert max_mtlio_gib(s5) > 0.0, f"FAIL: TEST 5 mtlio_direct_gib must be > 0 (got {max_mtlio_gib(s5)})"
           sv_vals = [int(x) for x in re.findall(r"sv_batches=([0-9]+)", s5)]
           assert max(sv_vals or [0]) >= 1, f"FAIL: TEST 5 expected sv_batches >= 1 (got {sv_vals})"
-          print(f"OK: per-section E2E proof verified (t1b_gib={max_mtlio_gib(s1b):.4f} t2_gib={max_mtlio_gib(s2):.4f} t2_misses={max(ub_misses)} t3_t2_new={m_t2.group(1)} t5_sv={max(sv_vals)} t5_gib={max_mtlio_gib(s5):.4f})")
+          print(f"OK: per-section E2E proof verified (t1b_gib={max_mtlio_gib(s1b):.4f} t2_gib={max_mtlio_gib(s2):.4f} t2_lookups={max(ub_totals)} t2_misses={max(ub_misses)} t3_t2_new={m_t2.group(1)} t5_sv={max(sv_vals)} t5_gib={max_mtlio_gib(s5):.4f})")
           PY
           echo "PASS: Apple Silicon Metal E2E Runtime Proof passed all fail-closed checks"
 

@@ -2689,6 +2689,7 @@ int32_t ds4_chat_role(
             std::array<DFlash2ProbDist, kDFlash2MaxBlock> qdist{};
             std::array<bool, kDFlash2MaxBlock> from_df{};
             int32_t n_d = 0;
+            bool used_suffix = false;
             const double t_step0 = now_sec();
             if (max_d > 0 && session->is_qwen4 && std::getenv("MOCHI_NO_SUFFIX") == nullptr) {
                 int32_t sfx_buf[kDFlash2MaxBlock]{};
@@ -2718,6 +2719,8 @@ int32_t ds4_chat_role(
                     if (n_d < 2) {
                         n_d = 0;
                         from_df.fill(false);
+                    } else {
+                        used_suffix = true;
                     }
                 }
             }
@@ -2848,14 +2851,14 @@ int32_t ds4_chat_role(
                 }
             }
             pos_next += n_keep;
-            if (session->mtp.enabled && session->mtp.two_shape && n_d > 0 && n_keep > 0) {
+            if (session->mtp.enabled && session->mtp.two_shape && !used_suffix && n_d > 0 && n_keep > 0) {
                 const double step_ms = std::max(0.01, (now_sec() - t_step0) * 1000.0);
                 const double ms_per_tok = step_ms / static_cast<double>(n_keep);
                 const double acc_r = static_cast<double>(k_acc) / static_cast<double>(n_d);
                 auto upd = [](double & ema, double v) { ema = (ema <= 0.0) ? v : (0.75 * ema + 0.25 * v); };
                 upd(session->mtp.ema_acc, acc_r);
-                if (draft_budget <= 3) upd(session->mtp.ema_ms_b4, ms_per_tok);
-                else if (draft_budget <= 5) upd(session->mtp.ema_ms_b6, ms_per_tok);
+                if (n_d <= 3) upd(session->mtp.ema_ms_b4, ms_per_tok);
+                else if (n_d <= 5) upd(session->mtp.ema_ms_b6, ms_per_tok);
                 else upd(session->mtp.ema_ms_b8, ms_per_tok);
                 const uint32_t st = ++session->mtp.nd_steps;
                 const int32_t cap = session->mtp.n_draft_max;
@@ -2868,7 +2871,7 @@ int32_t ds4_chat_role(
                             session->mtp.n_draft_cur = std::min<int32_t>(5, cap);
                         }
                     } else if (session->mtp.n_draft_cur <= 5) {
-                        if ((b4 > 0.0 && b6 > b4 * 1.02) || (session->mtp.ema_acc < 0.48 && b4 <= 0.0)) {
+                        if ((b4 > 0.0 && b6 > b4 * 1.02) || session->mtp.ema_acc < 0.42) {
                             session->mtp.n_draft_cur = 3;
                         } else if (cap >= 7 && session->mtp.ema_acc >= 0.78 && (b8 <= 0.0 || b8 < b6 * 0.98)) {
                             session->mtp.n_draft_cur = 7;
