@@ -268,15 +268,19 @@ jobs:
           test -s "$APP_PATH/ws_q4_gemm.metallib"
 
           # Audit compiled Mochi binary for native Qwen4 discovery, DFlash2 & fast-path wiring (fail closed).
-          strings "$APP_PATH/Mochi" | grep -q "Qwen4-35B-A3B (4-bit Dynamic)"
-          strings "$APP_PATH/Mochi" | grep -q "qwen4_moe"
-          strings "$APP_PATH/Mochi" | grep -q "dspark.gguf"
-          strings "$APP_PATH/Mochi" | grep -q "q4_warmlist.bin"
-          strings "$APP_PATH/Mochi" | grep -q "LLAMA_MOE_SPEC_VERIFY_COLD_CAP"
-          strings "$APP_PATH/Mochi" | grep -q "LLAMA_MOE_COLD_TAIL_MAX_DROP"
-          strings "$APP_PATH/Mochi" | grep -q "LLAMA_MOE_MTLIO_DIRECT"
-          strings "$APP_PATH/Mochi" | grep -q "LLAMA_KV_TAIL_Q8_LAYERS"
-          nm -gU "$APP_PATH/Mochi" 2>/dev/null | grep -E "ds4_open|mochi_mtlio_init" || true
+          ls -lh "$APP_PATH/ws_q4_gemm.metallib"
+          strings "$APP_PATH/Mochi" > /tmp/mochi_strings.txt
+          grep -Fq "Qwen4-35B-A3B (4-bit Dynamic)" /tmp/mochi_strings.txt
+          grep -Fq "qwen4_moe" /tmp/mochi_strings.txt
+          grep -Fq "dspark.gguf" /tmp/mochi_strings.txt
+          grep -Fq "q4_warmlist.bin" /tmp/mochi_strings.txt
+          grep -Fq "LLAMA_MOE_SPEC_VERIFY_COLD_CAP" /tmp/mochi_strings.txt
+          grep -Fq "LLAMA_MOE_COLD_TAIL_MAX_DROP" /tmp/mochi_strings.txt
+          grep -Fq "LLAMA_MOE_MTLIO_DIRECT" /tmp/mochi_strings.txt
+          grep -Fq "LLAMA_KV_TAIL_Q8_LAYERS" /tmp/mochi_strings.txt
+          nm -gU "$APP_PATH/Mochi" > /tmp/mochi_nm.txt 2>/dev/null || true
+          grep -E "ds4_open|mochi_mtlio_init" /tmp/mochi_nm.txt || true
+          rm -f /tmp/mochi_strings.txt /tmp/mochi_nm.txt
           echo "PASS: Mochi binary contains Qwen4 discovery, fast-path markers, and ws_q4_gemm.metallib"
 
           ls -la "$APP_PATH"
