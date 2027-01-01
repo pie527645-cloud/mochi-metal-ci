@@ -1748,6 +1748,147 @@ ggml_tensor * llama_kv_cache::get_v_scale(int32_t il) const {
     path.write_text(src, encoding="utf-8")
 
 
+def patch_apple_mtp_runtime(repo: Path) -> None:
+    """Fix two Apple Silicon upstream tandem.cpp@8a4d3518 crashes for native blk.40 MTP:
+    1. Allocate writable buffers for LLAMA_MTP_EXPERT_TYPE requantized tensors under use_mmap
+       + buffer_from_host_ptr, exclude them from read-only mmap ranges, and drop source pages.
+    2. Prefer layers[il].nextn.eh_proj->buffer for MTP chain tensors and fall back to synchronous
+       copy when chain buffers reside in host memory.
+    """
+    loader_cpp = repo / "src" / "llama-model-loader.cpp"
+    src = loader_cpp.read_text(encoding="utf-8")
+    src = replace_once(
+        src,
+        "#include <thread>\n",
+        "#include <thread>\n#ifdef __APPLE__\n#include <sys/mman.h>\n#include <unistd.h>\n#endif\n",
+        "llama-model-loader.cpp apple headers",
+    )
+    src = replace_once(
+        src,
+        '            tn.suffix != nullptr && strcmp(tn.suffix, "weight") == 0 && !ggml_backend_buft_is_host(buft) && !is_lazy) {',
+        '#ifdef __APPLE__\n            tn.suffix != nullptr && strcmp(tn.suffix, "weight") == 0 && !is_lazy) {\n#else\n            tn.suffix != nullptr && strcmp(tn.suffix, "weight") == 0 && !ggml_backend_buft_is_host(buft) && !is_lazy) {\n#endif',
+        "llama-model-loader.cpp apple mtp requant host-unified enable",
+    )
+    src = replace_once(
+        src,
+        "            if (buft == nullptr || ggml_backend_buft_is_host(buft)) {",
+        "#ifdef __APPLE__\n            if (buft == nullptr) {\n#else\n            if (buft == nullptr || ggml_backend_buft_is_host(buft)) {\n#endif",
+        "llama-model-loader.cpp apple mtp requant buft check",
+    )
+    src = replace_once(
+        src,
+        """        const auto * weight = get_weight(ggml_get_name(tensor));
+        if (!weight || weight->idx != idx) {
+            continue;
+        }""",
+        """        const auto * weight = get_weight(ggml_get_name(tensor));
+        if (!weight || weight->idx != idx || requant.count(ggml_get_name(tensor))) {
+            continue;
+        }""",
+        "llama-model-loader.cpp exclude requant from own mapping ranges",
+    )
+    src = replace_once(
+        src,
+        """            const auto * weight = get_weight(ggml_get_name(tensor));
+            if (!weight || weight->idx != idx || own.count(weight)) {
+                continue;
+            }""",
+        """            const auto * weight = get_weight(ggml_get_name(tensor));
+            if (!weight || weight->idx != idx || own.count(weight) || requant.count(ggml_get_name(tensor))) {
+                continue;
+            }""",
+        "llama-model-loader.cpp exclude requant from other mapping ranges",
+    )
+    src = replace_once(
+        src,
+        """            for (auto & w : workers) w.join();
+            ggml_backend_tensor_set(cur, dst.data(), 0, n_size);""",
+        """            for (auto & w : workers) w.join();
+#ifdef __APPLE__
+            if (use_mmap && sp != nullptr && src_size > 0) {
+                const uintptr_t pg = (uintptr_t) sysconf(_SC_PAGE_SIZE);
+                const uintptr_t b = ((uintptr_t) sp + pg - 1) & ~(pg - 1);
+                const uintptr_t e = ((uintptr_t) sp + src_size) & ~(pg - 1);
+                if (e > b) {
+                    madvise((void *) b, e - b, MADV_DONTNEED);
+                }
+            }
+#endif
+            ggml_backend_tensor_set(cur, dst.data(), 0, n_size);""",
+        "llama-model-loader.cpp madvise dontneed after requant",
+    )
+    loader_cpp.write_text(src, encoding="utf-8")
+
+    model_cpp = repo / "src" / "llama-model.cpp"
+    msrc = model_cpp.read_text(encoding="utf-8")
+    msrc = replace_once(
+        msrc,
+        """                    bufs.emplace_back(buf);
+                }
+            }
+        } else {""",
+        """                    bufs.emplace_back(buf);
+                }
+            }
+            for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+                if (ml.requant.count(ggml_get_name(t))) {
+                    const size_t alloc_sz = ggml_backend_buft_get_alloc_size(buft, t);
+                    ggml_backend_buffer_t rbuf = ggml_backend_buft_alloc_buffer(buft, alloc_sz);
+                    if (rbuf == nullptr) {
+                        throw std::runtime_error(format("unable to allocate requant %s buffer", ggml_backend_buft_name(buft)));
+                    }
+                    if (ggml_backend_tensor_alloc(rbuf, t, ggml_backend_buffer_get_base(rbuf)) != GGML_STATUS_SUCCESS) {
+                        ggml_backend_buffer_free(rbuf);
+                        throw std::runtime_error(format("unable to bind requant tensor %s", ggml_get_name(t)));
+                    }
+                    bufs.emplace_back(rbuf);
+                }
+            }
+        } else {""",
+        "llama-model.cpp writable buffer alloc for requant tensors",
+    )
+    msrc = replace_once(
+        msrc,
+        "    ggml_backend_buffer_ptr buf { ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), ggml_backend_buffer_get_type(output->buffer)) };",
+        """    ggml_backend_buffer_type_t chain_buft = ggml_backend_buffer_get_type(layers[il].nextn.eh_proj->buffer);
+    if (ggml_backend_buft_is_host(chain_buft) && !ggml_backend_buft_is_host(ggml_backend_buffer_get_type(output->buffer))) {
+        chain_buft = ggml_backend_buffer_get_type(output->buffer);
+    }
+    ggml_backend_buffer_ptr buf { ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), chain_buft) };""",
+        "llama-model.cpp prefer eh_proj buffer for mtp chain",
+    )
+    model_cpp.write_text(msrc, encoding="utf-8")
+
+    ctx_cpp = repo / "src" / "llama-context.cpp"
+    csrc = ctx_cpp.read_text(encoding="utf-8")
+    csrc = replace_once(
+        csrc,
+        """    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(model.mtp_chain_tok->buffer);
+    for (auto & b : backends) {
+        if (ggml_backend_supports_buft(b.get(), buft) && !ggml_backend_buft_is_host(buft)) {
+            ggml_backend_tensor_copy_async(b.get(), b.get(), model.mtp_chain_tok, model.mtp_chain_out_rows[step]);
+            return;
+        }
+    }
+    GGML_ABORT("no backend for the MTP chain buffers");""",
+        """    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(model.mtp_chain_tok->buffer);
+    for (auto & b : backends) {
+        if (ggml_backend_supports_buft(b.get(), buft) && !ggml_backend_buft_is_host(buft)) {
+            ggml_backend_tensor_copy_async(b.get(), b.get(), model.mtp_chain_tok, model.mtp_chain_out_rows[step]);
+            return;
+        }
+    }
+    if (ggml_backend_buft_is_host(buft)) {
+        synchronize();
+        ggml_backend_tensor_copy(model.mtp_chain_tok, model.mtp_chain_out_rows[step]);
+        return;
+    }
+    GGML_ABORT("no backend for the MTP chain buffers");""",
+        "llama-context.cpp host fallback for mtp_chain_record",
+    )
+    ctx_cpp.write_text(csrc, encoding="utf-8")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Patch ewhacc/tandem.cpp (8a4d3518) for Apple iOS native Qwen4/DS4.")
     parser.add_argument("repo", type=Path, help="Path to tandem.cpp checkout")
@@ -1767,7 +1908,8 @@ def main() -> int:
     patch_kv_cache_cpp(repo / "src" / "llama-kv-cache.cpp")
     patch_ggml_metal(repo)
     patch_moe_cache_cpp(repo / "src" / "llama-moe-cache.cpp")
-    print(f"Patched tandem.cpp (8a4d3518) for iOS MTLIO-Direct/MWL1/Tier2/COLD_TAIL/SV_CAP/Tail2Q8/WS-GEMM cleanly at {repo}")
+    patch_apple_mtp_runtime(repo)
+    print(f"Patched tandem.cpp (8a4d3518) for iOS MTLIO-Direct/MWL1/Tier2/COLD_TAIL/SV_CAP/Tail2Q8/WS-GEMM/AppleMTP cleanly at {repo}")
     return 0
 
 
