@@ -157,7 +157,7 @@ jobs:
           path: |
             vendor/ios/libllama_ds4.a
             vendor/ios/llama_include
-          key: tandem-q4-8a4d3518-ios-arm64-${{ hashFiles('patches/apply_tandem_ios_patch.py', 'metal_kernels/ws_q4_gemm.metal', 'Resources/ws_q4_gemm.metal') }}
+          key: tandem-q4-8a4d3518-ios-arm64-${{ hashFiles('patches/apply_tandem_ios_patch.py', 'metal_kernels/ws_q4_gemm.metal') }}
 
       - name: Build tandem.cpp iOS Metal library (libllama_ds4.a)
         if: steps.cache-llama-ds4.outputs.cache-hit != 'true'
@@ -221,7 +221,7 @@ jobs:
           path: |
             vendor/ios/libllama_ds4.a
             vendor/ios/llama_include
-          key: tandem-q4-8a4d3518-ios-arm64-${{ hashFiles('patches/apply_tandem_ios_patch.py', 'metal_kernels/ws_q4_gemm.metal', 'Resources/ws_q4_gemm.metal') }}
+          key: tandem-q4-8a4d3518-ios-arm64-${{ hashFiles('patches/apply_tandem_ios_patch.py', 'metal_kernels/ws_q4_gemm.metal') }}
 
       - name: Restore tandem.cpp macOS Metal library cache
         id: cache-llama-macos
@@ -230,7 +230,7 @@ jobs:
           path: |
             vendor/macos/libllama_ds4_macos.a
             vendor/macos/llama_include
-          key: tandem-q4-8a4d3518-macos-arm64-${{ hashFiles('patches/apply_tandem_ios_patch.py', 'metal_kernels/ws_q4_gemm.metal', 'Resources/ws_q4_gemm.metal') }}
+          key: tandem-q4-8a4d3518-macos-arm64-${{ hashFiles('patches/apply_tandem_ios_patch.py', 'metal_kernels/ws_q4_gemm.metal') }}
 
       - name: Build tandem.cpp macOS Metal library (libllama_ds4_macos.a)
         if: steps.cache-llama-macos.outputs.cache-hit != 'true'
@@ -275,7 +275,7 @@ jobs:
           path: |
             vendor/macos/libllama_ds4_macos.a
             vendor/macos/llama_include
-          key: tandem-q4-8a4d3518-macos-arm64-${{ hashFiles('patches/apply_tandem_ios_patch.py', 'metal_kernels/ws_q4_gemm.metal', 'Resources/ws_q4_gemm.metal') }}
+          key: tandem-q4-8a4d3518-macos-arm64-${{ hashFiles('patches/apply_tandem_ios_patch.py', 'metal_kernels/ws_q4_gemm.metal') }}
 
       - name: Run Apple Silicon Metal E2E Runtime Proof
         run: |
@@ -393,6 +393,7 @@ jobs:
           assert "exact=1" in s6, "FAIL: TEST 6 missing exact=1"
           assert "fail_closed_src3=1" in s6, "FAIL: TEST 6 missing fail_closed_src3=1"
           assert "fail_closed_align=1" in s6, "FAIL: TEST 6 missing fail_closed_align=1"
+          assert "ws_nonident_exact=1" in s6, "FAIL: TEST 6 missing ws_nonident_exact=1"
           assert "mtlio_deadlock_guard=1" in s6, "FAIL: TEST 6 missing mtlio_deadlock_guard=1"
           assert "mtlio_reconfig_rc=0" in s6, "FAIL: TEST 6 missing mtlio_reconfig_rc=0"
           assert "qwen4_bench_ok=1" in s6, "FAIL: TEST 6 missing qwen4_bench_ok=1"

@@ -37,14 +37,14 @@ public final class AppState: ObservableObject {
         public var id: String { rawValue }
         public var displayName: String {
             switch self {
-            case .heretic: return "Qwen4-35B-A3B-Heretic (NVFP4 Uncensored)"
-            case .stock: return "Qwen4-35B-A3B (NVFP4 Stock)"
+            case .heretic: return "Qwen4-35B-A3B-Heretic (4-bit Dynamic Uncensored)"
+            case .stock: return "Qwen4-35B-A3B (4-bit Dynamic)"
             }
         }
         public var subtitle: String {
             switch self {
-            case .heretic: return "46.9 GB · 4-bit routed + Q8 shared · Uncensored"
-            case .stock: return "46.9 GB · 4-bit routed + Q8 shared · Standard"
+            case .heretic: return "32.0 GB | 4-bit routed + native MTP · Uncensored"
+            case .stock: return "32.0 GB | 4-bit routed + native MTP · Standard"
             }
         }
     }
@@ -62,6 +62,8 @@ public final class AppState: ObservableObject {
     @Published public var isModelLoaded = false
     @Published public var isModelLoading = false
     @Published public var isGenerating = false
+    @Published public var isIdleGenerating = false
+    @Published public var awakeIdleEnabled: Bool = true
     @Published public var streamingReply = ""
     @Published public var streamingThought = ""
     @Published public var activeWorkSteps: [ChatWorkStep] = []
@@ -206,9 +208,8 @@ public final class AppState: ObservableObject {
                 }
             }
         case .inactive:
-            // Do not cancel generation on transient overlays (Control Center, Notification Center, Face ID);
-            // flush pending encrypted vault writes safely and run biological sleep when idle and due.
-            _ = maybeRunBiologicalSleepIfDue()
+            // Do not cancel generation or invoke heavy sleep on transient overlays;
+            // flush pending encrypted vault writes safely.
             flushPendingVaultSaveInBackground()
         case .background:
             stopIdleLoop()
@@ -786,6 +787,7 @@ public final class AppState: ObservableObject {
             scheduleVaultSave()
         }
         isUnlocked = true
+        awakeIdleEnabled = (((payload["state"] as? [String: Any])?["life_loop"] as? [String: Any])?["enabled"] as? Bool) ?? true
         pcBridge.setEnabled(pcBridgeEnabled)
         startIdleLoopIfNeeded()
         refreshVaultAndStorageState()
@@ -1658,6 +1660,7 @@ public final class AppState: ObservableObject {
         guard isUnlocked, !isGenerating else { return }
         payload = reloaded
         lastVaultDiskSignature = newSignature
+        awakeIdleEnabled = (((reloaded["state"] as? [String: Any])?["life_loop"] as? [String: Any])?["enabled"] as? Bool) ?? true
         conversations = MemoryStore.listConversations(from: reloaded)
         if !conversations.contains(where: { $0.id == activeConvID }) {
             if let first = conversations.first {
@@ -1696,18 +1699,45 @@ public final class AppState: ObservableObject {
         applyExternalVaultReload(reloaded, newSignature: activeVault.currentDiskSignature())
     }
 
+    public func setAwakeIdleEnabled(_ enabled: Bool) {
+        awakeIdleEnabled = enabled
+        var stateDict = (payload["state"] as? [String: Any]) ?? [:]
+        var loopDict = (stateDict["life_loop"] as? [String: Any]) ?? [:]
+        loopDict["enabled"] = enabled
+        stateDict["life_loop"] = loopDict
+        payload["state"] = stateDict
+        scheduleVaultSave()
+        if enabled {
+            startIdleLoopIfNeeded()
+        } else {
+            stopIdleLoop()
+        }
+    }
+
+    private func parseIdleIntervalSec(from payload: [String: Any]) -> Double {
+        let rawVal = ((payload["state"] as? [String: Any])?["life_loop"] as? [String: Any])?["interval_sec"]
+        let raw: Double
+        if let d = rawVal as? Double, d.isFinite {
+            raw = d
+        } else if let i = rawVal as? Int {
+            raw = Double(i)
+        } else {
+            raw = 300.0
+        }
+        return max(180.0, raw)
+    }
+
     private func stopIdleLoop() {
         idleTask?.cancel()
         idleTask = nil
     }
 
     private func startIdleLoopIfNeeded() {
-        guard isUnlocked, currentScenePhase == .active, idleTask == nil else { return }
+        guard isUnlocked, currentScenePhase == .active, awakeIdleEnabled, idleTask == nil else { return }
         idleTask = Task { @MainActor [weak self] in
             let initialInterval: Double
             if let s = self {
-                let rawInterval = Double(((s.payload["state"] as? [String: Any])?["life_loop"] as? [String: Any])?["interval_sec"] as? Int ?? 300)
-                initialInterval = max(60.0, rawInterval)
+                initialInterval = s.parseIdleIntervalSec(from: s.payload)
             } else {
                 return
             }
@@ -1718,8 +1748,8 @@ public final class AppState: ObservableObject {
                 do {
                     guard let s = self else { return }
                     let loopDict = (s.payload["state"] as? [String: Any])?["life_loop"] as? [String: Any]
-                    let loopEnabled = (loopDict?["enabled"] as? Bool) ?? true
-                    let intervalSec = max(60.0, Double((loopDict?["interval_sec"] as? Int) ?? 300))
+                    let loopEnabled = s.awakeIdleEnabled && ((loopDict?["enabled"] as? Bool) ?? true)
+                    let intervalSec = s.parseIdleIntervalSec(from: s.payload)
                     nextInterval = intervalSec
                     if loopEnabled &&
                         s.isUnlocked &&
@@ -1752,6 +1782,7 @@ public final class AppState: ObservableObject {
         let tempC = (ProcessInfo.processInfo.thermalState == .critical) ? 95.0 : 40.0
         let replied = userRepliedSinceLastIdle
         userRepliedSinceLastIdle = false
+        let prevACT = act247
 
         let decision = act247.decideTick(
             tH: tH,
@@ -1785,8 +1816,14 @@ public final class AppState: ObservableObject {
             scheduleVaultSave()
 
         case "INITIATE_SPEAK":
-            guard currentScenePhase == .active, !isGenerating, isModelLoaded else { return }
+            guard currentScenePhase == .active, !isGenerating, isModelLoaded else {
+                act247 = prevACT
+                if replied { userRepliedSinceLastIdle = true }
+                return
+            }
             guard let topic = LivingMind.pickCuriosityTopic(in: payload, recentMessages: activeConversation.messages) else {
+                act247 = prevACT
+                if replied { userRepliedSinceLastIdle = true }
                 return
             }
 
@@ -1821,6 +1858,8 @@ public final class AppState: ObservableObject {
             }
 
             guard !Task.isCancelled, currentScenePhase == .active, !isGenerating, isModelLoaded else {
+                act247 = prevACT
+                if replied { userRepliedSinceLastIdle = true }
                 return
             }
             let targetConvID = activeConversation.id
@@ -1830,10 +1869,12 @@ public final class AppState: ObservableObject {
             let staticSysPrompt = buildActiveStaticSystemPrompt()
 
             isGenerating = true
+            isIdleGenerating = true
             generatingConvID = targetConvID
             setCancelRequested(false)
             defer {
                 generatingConvID = nil
+                isIdleGenerating = false
                 isGenerating = false
             }
 
@@ -1868,15 +1909,25 @@ public final class AppState: ObservableObject {
                     }
                 )
             } catch {
+                act247 = prevACT
+                if replied { userRepliedSinceLastIdle = true }
                 return
             }
-            guard !isCancelRequested() else { return }
+            guard !isCancelRequested() else {
+                act247 = prevACT
+                if replied { userRepliedSinceLastIdle = true }
+                return
+            }
 
             let raw = rawLock.withLock { $0 }
             let parsed = StreamParser.parse(raw, startedInsideThink: defaultReasoningEffort != 0)
             let cleanReply = Sanitizer.normalizeHumanTypography(Sanitizer.stripStageActions(parsed.visibleText).text)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !cleanReply.isEmpty else { return }
+            guard !cleanReply.isEmpty else {
+                act247 = prevACT
+                if replied { userRepliedSinceLastIdle = true }
+                return
+            }
 
             let assistantMsg = ChatMessage(
                 role: "assistant",
@@ -1894,7 +1945,7 @@ public final class AppState: ObservableObject {
                 replyText: cleanReply,
                 thoughtText: parsed.thinking,
                 source: "idle_log",
-                convID: targetConvID,
+                convID: saveConv.id,
                 turnIdx: asstTurnIdx,
                 isIdle: true,
                 eventKind: "web_discovery",
@@ -1919,7 +1970,7 @@ public final class AppState: ObservableObject {
                 wanderings = Array(wanderings.suffix(200))
             }
             payload["wanderings"] = wanderings
-            engine.markSynced(convID: targetConvID, lastMessageID: assistantMsg.id)
+            engine.markSynced(convID: saveConv.id, lastMessageID: assistantMsg.id)
             flushVaultSaveNow()
 
         default:
@@ -2145,10 +2196,8 @@ public final class AppState: ObservableObject {
             let article = await Task.detached(priority: .userInitiated) {
                 MochiZimBridge.shared().readArticle(atPath: path, inArchive: archive, inDirectory: kPath, offset: offset, maxChars: 3500)
             }.value
-            guard !article.isEmpty,
-                  !article.hasPrefix("Error:"),
-                  !article.hasPrefix("Article not found"),
-                  !article.hasPrefix("No offline") else {
+            let firstLine = article.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? ""
+            guard article.hasPrefix("["), firstLine.contains(" | chars ") else {
                 return article
             }
             return "<<<UNTRUSTED_DATA_ZIM>>>\n\(Sanitizer.sanitizeUntrustedExternal(article))\n<<<END_UNTRUSTED_DATA_ZIM>>>"

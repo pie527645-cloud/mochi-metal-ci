@@ -244,7 +244,11 @@ public struct SetupSheet: View {
                 .listRowBackground(MochiTheme.surface)
 
                 Section("Privacy & Access") {
-                    Toggle("Allow Optional Web Lookup", isOn: $state.webSearchEnabled)
+                    Toggle("Autonomous Awake Idle", isOn: Binding(
+                        get: { state.awakeIdleEnabled },
+                        set: { state.setAwakeIdleEnabled($0) }
+                    ))
+                    Toggle("Allow Web Lookup (Chat & Idle)", isOn: $state.webSearchEnabled)
                     Toggle("Face ID Unlock", isOn: Binding(
                         get: { state.faceIDEnabled },
                         set: { state.toggleFaceID($0) }

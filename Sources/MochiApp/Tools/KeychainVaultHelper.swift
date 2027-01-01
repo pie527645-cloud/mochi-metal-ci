@@ -14,6 +14,7 @@ public enum KeychainVaultHelper {
     }
 
     public static func savePassphraseWithBiometry(_ passphrase: String) -> Bool {
+        guard canUseBiometrics else { return false }
         deleteSavedPassphrase()
         guard let data = passphrase.data(using: .utf8),
               let access = SecAccessControlCreateWithFlags(

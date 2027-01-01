@@ -719,7 +719,7 @@ public final class MochiEngine: @unchecked Sendable {
     public init() {}
 
     deinit {
-        closeSync()
+        closeSyncInternal()
     }
 
     public static func memorySnapshot() -> (now: UInt64, peak: UInt64, available: UInt64) {
@@ -1008,7 +1008,7 @@ public final class MochiEngine: @unchecked Sendable {
                 ubatch: 256
             )
         } else if isMiniCPM5 {
-            clamped = Self.clampedExpertCacheMB(requested: cacheMB, miniCPM5Active: true, kvMode: .tail2Q8Q4, ctx: Int(Self.contextLimit))
+            clamped = Self.clampedExpertCacheMB(requested: cacheMB, miniCPM5Active: true, kvMode: .tail2Q8Q4, ctx: 32_768)
         } else {
             clamped = Self.clampedExpertCacheMB(requested: cacheMB, miniCPM5Active: false)
         }
@@ -1149,7 +1149,7 @@ public final class MochiEngine: @unchecked Sendable {
                             ubatch: 256
                         )
                     } else if isMiniCPM5 {
-                        clamped = Self.clampedExpertCacheMB(requested: cacheMB, miniCPM5Active: true, kvMode: effKVMode, ctx: Int(Self.contextLimit))
+                        clamped = Self.clampedExpertCacheMB(requested: cacheMB, miniCPM5Active: true, kvMode: effKVMode, ctx: 32_768)
                     } else {
                         clamped = Self.clampedExpertCacheMB(
                             requested: cacheMB,

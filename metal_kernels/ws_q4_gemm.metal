@@ -142,6 +142,7 @@ static inline device const char * q4_resolve_exp_ptr(
         device const char * t2_buf) {
     const uint64_t off = (uint64_t)loc.byte_off;
     switch (loc.buf_id) {
+        case 0:  return src0_fb + off;
         case 1:  return stg_buf + off;
         case 2:  return t2_buf  + off;
         case 3:  return t1_0    + off;

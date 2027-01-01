@@ -233,8 +233,11 @@ int32_t mochi_q4_ws_encode(
         eff_ids_ptr = compact_ids;
     }
 
-    // ws_q4_gemm.metal requires 16-byte aligned activation rows.
-    if ((src1_off & 15ULL) != 0ULL || (args->nb11 & 15ULL) != 0ULL || (args->nb12 & 15ULL) != 0ULL) {
+    // ws_q4_gemm.metal requires 16-byte aligned activation/Q4_K rows and 4-byte aligned IQ4_XS/dst rows.
+    const uint64_t src0_align_mask = (src0_type == kGGMLTypeQ4K) ? 15ULL : 3ULL;
+    if ((src0_fb_off & src0_align_mask) != 0ULL || (args->nb01 & src0_align_mask) != 0ULL || (args->nb02 & src0_align_mask) != 0ULL ||
+        (src1_off & 15ULL) != 0ULL || (args->nb11 & 15ULL) != 0ULL || (args->nb12 & 15ULL) != 0ULL ||
+        (dst_off & 3ULL) != 0ULL || (args->dst_nb1 & 3ULL) != 0ULL || (args->dst_nb2 & 3ULL) != 0ULL) {
         return 0;
     }
 

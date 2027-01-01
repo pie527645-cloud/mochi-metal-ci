@@ -1033,7 +1033,20 @@ public enum MemoryStore {
                     }
                     let turnID = m["turn_id"] as? String
                     let imageDataURL = m["image_data_url"] as? String
-                    let workDurationS: Double? = (m["work_duration_s"] as? Double) ?? (m["work_duration_s"] as? NSNumber)?.doubleValue
+                    let workDurationS: Double? = {
+                        if let d = m["work_duration_s"] as? Double {
+                            return d.isFinite ? d : nil
+                        }
+                        if let i = m["work_duration_s"] as? Int {
+                            return Double(i)
+                        }
+                        if let n = m["work_duration_s"] as? NSNumber,
+                           CFGetTypeID(n) != CFBooleanGetTypeID() {
+                            let d = n.doubleValue
+                            return d.isFinite ? d : nil
+                        }
+                        return nil
+                    }()
                     let workSummary = m["work_summary"] as? String
                     let outputFiles = m["output_files"] as? [String]
                     msgs.append(ChatMessage(

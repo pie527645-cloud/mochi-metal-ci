@@ -5177,9 +5177,9 @@ public struct ConativeDesireState: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         var parsedDesires = (try? c.decode([LossyDecodable<DesireTrace>].self, forKey: .desires))?.compactMap { $0.value } ?? []
-        if let metaMap = try? c.decode([String: DesireMetaOverlay].self, forKey: .meta) {
+        if let metaMap = try? c.decode([String: LossyDecodable<DesireMetaOverlay>].self, forKey: .meta) {
             for idx in 0..<parsedDesires.count {
-                if let ov = metaMap[parsedDesires[idx].desireID] {
+                if let ov = metaMap[parsedDesires[idx].desireID]?.value {
                     if let v = ov.errPrev, v.isFinite { parsedDesires[idx].errPrev = max(0.0, min(1.0, v)) }
                     if let v = ov.errFast, v.isFinite { parsedDesires[idx].errFast = max(0.0, min(1.0, v)) }
                     if let v = ov.errSlow, v.isFinite { parsedDesires[idx].errSlow = max(0.0, min(1.0, v)) }
@@ -5194,10 +5194,11 @@ public struct ConativeDesireState: Codable, Equatable, Sendable {
 
         let desktopLikes = (try? c.decode([LossyDecodable<TastePrototype>].self, forKey: .tasteLikes))?.compactMap { $0.value }
         let desktopAversions = (try? c.decode([LossyDecodable<TastePrototype>].self, forKey: .tasteAversions))?.compactMap { $0.value }
-        if desktopLikes != nil || desktopAversions != nil {
+        let hasDesktopTaste = !(desktopLikes?.isEmpty ?? true) || !(desktopAversions?.isEmpty ?? true)
+        if hasDesktopTaste {
             self.taste = TasteField(likes: desktopLikes ?? [], aversions: desktopAversions ?? [])
         } else {
-            self.taste = (try? c.decode(TasteField.self, forKey: .taste)) ?? TasteField()
+            self.taste = (try? c.decode(TasteField.self, forKey: .taste)) ?? TasteField(likes: desktopLikes ?? [], aversions: desktopAversions ?? [])
         }
         self.vTaste = (try? c.decode([Double].self, forKey: .vTaste)) ?? []
         let rawMaxActive = (try? c.decode(Int.self, forKey: .maxActive)) ?? LivingMind.maxActiveDesires

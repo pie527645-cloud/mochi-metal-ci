@@ -76,6 +76,10 @@ public struct ChatView: View {
                         guard isNearBottom, showStreamingHere else { return }
                         proxy.scrollTo("bottom_anchor", anchor: .bottom)
                     }
+                    .onChange(of: state.streamingThought) { _, _ in
+                        guard isNearBottom, showStreamingHere else { return }
+                        proxy.scrollTo("bottom_anchor", anchor: .bottom)
+                    }
                     .onChange(of: state.activeConversation.messages.count) { _, _ in
                         if isNearBottom {
                             withAnimation(.easeOut(duration: 0.18)) {
@@ -217,7 +221,7 @@ public struct ChatView: View {
                 .font(.title3.weight(.semibold))
                 .foregroundStyle(MochiTheme.inkPrimary)
 
-            Text("All offline on your iPhone.")
+            Text(state.webSearchEnabled ? "Runs locally on your iPhone." : "All offline on your iPhone.")
                 .font(.subheadline)
                 .foregroundStyle(MochiTheme.inkSecondary)
         }
@@ -281,7 +285,7 @@ public struct ChatView: View {
                     ProgressView()
                         .controlSize(.small)
                         .tint(MochiTheme.inkSecondary)
-                    Text(state.streamingThought.isEmpty ? "Reading..." : "Thinking...")
+                    Text(state.isIdleGenerating ? "Idle check-in..." : (state.streamingThought.isEmpty ? "Reading..." : "Thinking..."))
                         .font(.subheadline)
                         .foregroundStyle(MochiTheme.inkSecondary)
                 }

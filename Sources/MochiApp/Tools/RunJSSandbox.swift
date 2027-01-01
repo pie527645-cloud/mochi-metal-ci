@@ -83,7 +83,6 @@ public enum RunJSSandbox {
             if let wv = webView {
                 wv.stopLoading()
                 wv.navigationDelegate = nil
-                wv.loadHTMLString("", baseURL: nil)
                 webView = nil
             }
             let cont = continuation

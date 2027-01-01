@@ -139,6 +139,11 @@ public final class VoiceController: NSObject, ObservableObject {
         finishListening(deliver: true)
     }
 
+    private func deactivateAudioSessionIfIdle() {
+        guard !isListening, !isSpeaking else { return }
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+
     private func finishListening(deliver: Bool) {
         if micAudioEngine.isRunning {
             micAudioEngine.stop()
@@ -149,6 +154,7 @@ public final class VoiceController: NSObject, ObservableObject {
         recognitionTask?.finish()
         recognitionTask = nil
         isListening = false
+        deactivateAudioSessionIfIdle()
 
         if deliver && !didDeliverResult {
             didDeliverResult = true
@@ -304,6 +310,7 @@ public final class VoiceController: NSObject, ObservableObject {
                 self.scheduledBuffersCount = max(0, self.scheduledBuffersCount - 1)
                 if self.scheduledBuffersCount == 0 {
                     self.isSpeaking = false
+                    self.deactivateAudioSessionIfIdle()
                 }
             }
         }
@@ -325,5 +332,6 @@ public final class VoiceController: NSObject, ObservableObject {
         }
         playbackFormatSampleRate = 0
         isSpeaking = false
+        deactivateAudioSessionIfIdle()
     }
 }

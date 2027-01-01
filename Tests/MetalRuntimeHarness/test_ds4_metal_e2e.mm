@@ -200,6 +200,9 @@ static void test_q4_ws_direct_gpu_parity() {
     mochi_q4_ws_reset_dispatch_count();
     float max_err_iq = 0.0f;
     float max_err_q4 = 0.0f;
+    float max_err_iq_ni = 0.0f;
+    float max_err_q4_ni = 0.0f;
+    int ws_nonident_exact = 0;
     int fc_src3 = 0;
     int fc_align = 0;
 
@@ -221,8 +224,12 @@ static void test_q4_ws_direct_gpu_parity() {
         const size_t dst_bytes = static_cast<size_t>(ne21 * ne20 * N) * sizeof(float);
         id<MTLBuffer> bDstIQ = [dev newBufferWithLength:dst_bytes options:MTLResourceStorageModeShared];
         id<MTLBuffer> bDstQ4 = [dev newBufferWithLength:dst_bytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bDstIQNI = [dev newBufferWithLength:dst_bytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bDstQ4NI = [dev newBufferWithLength:dst_bytes options:MTLResourceStorageModeShared];
         std::memset(bDstIQ.contents, 0, dst_bytes);
         std::memset(bDstQ4.contents, 0, dst_bytes);
+        std::memset(bDstIQNI.contents, 0, dst_bytes);
+        std::memset(bDstQ4NI.contents, 0, dst_bytes);
 
         MochiQ4WSKargs args_iq{};
         args_iq.ne00 = K; args_iq.ne01 = N; args_iq.ne02 = E;
@@ -276,6 +283,17 @@ static void test_q4_ws_direct_gpu_parity() {
             (__bridge void *)bWQ4, 0, (__bridge void *)bX, 0,
             ids, (__bridge void *)bDstQ4, 0, locs_q4, nil, nil, nil, 0
         );
+        const int32_t ids_ni[4] = { 1, 0, 1, 1 };
+        const int32_t ok_iq_ni = mochi_q4_ws_encode(
+            (__bridge void *)enc, 23, &args_iq,
+            (__bridge void *)bWIQ, 0, (__bridge void *)bX, 0,
+            ids_ni, (__bridge void *)bDstIQNI, 0, nullptr, nil, nil, nil, 0
+        );
+        const int32_t ok_q4_ni = mochi_q4_ws_encode(
+            (__bridge void *)enc, 12, &args_q4,
+            (__bridge void *)bWQ4, 0, (__bridge void *)bX, 0,
+            ids_ni, (__bridge void *)bDstQ4NI, 0, nullptr, nil, nil, nil, 0
+        );
         [enc endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
@@ -283,30 +301,39 @@ static void test_q4_ws_direct_gpu_parity() {
         require_or_fail(cb.status == MTLCommandBufferStatusCompleted, "test6 Metal WS-GEMM command buffer failed");
         require_or_fail(fc_src3 == 1, "test6 has_src3=1 did not fail closed");
         require_or_fail(fc_align == 1, "test6 src1_off=4 did not fail closed");
-        require_or_fail(ok_iq == 1 && ok_q4 == 1, "test6 mochi_q4_ws_encode returned 0 on valid IQ4_XS/Q4_K inputs");
+        require_or_fail(ok_iq == 1 && ok_q4 == 1 && ok_iq_ni == 1 && ok_q4_ni == 1, "test6 mochi_q4_ws_encode returned 0 on valid IQ4_XS/Q4_K inputs");
 
         const float * got_iq = static_cast<const float *>(bDstIQ.contents);
         const float * got_q4 = static_cast<const float *>(bDstQ4.contents);
+        const float * got_iq_ni = static_cast<const float *>(bDstIQNI.contents);
+        const float * got_q4_ni = static_cast<const float *>(bDstQ4NI.contents);
         for (int32_t tok = 0; tok < ne21; ++tok) {
             for (int32_t k = 0; k < ne20; ++k) {
                 const int32_t e = ids[tok * ne20 + k];
+                const int32_t e_ni = ids_ni[tok * ne20 + k];
                 for (int32_t r = 0; r < N; ++r) {
                     const size_t idx = static_cast<size_t>((tok * ne20 + k) * N + r);
                     const float ei = std::fabs(got_iq[idx] - ref_iq(e, r, tok));
                     const float eq = std::fabs(got_q4[idx] - ref_q4(e, r, tok));
+                    const float eini = std::fabs(got_iq_ni[idx] - ref_iq(e_ni, r, tok));
+                    const float eqni = std::fabs(got_q4_ni[idx] - ref_q4(e_ni, r, tok));
                     if (!std::isfinite(got_iq[idx]) || ei > max_err_iq) max_err_iq = ei;
                     if (!std::isfinite(got_q4[idx]) || eq > max_err_q4) max_err_q4 = eq;
+                    if (!std::isfinite(got_iq_ni[idx]) || eini > max_err_iq_ni) max_err_iq_ni = eini;
+                    if (!std::isfinite(got_q4_ni[idx]) || eqni > max_err_q4_ni) max_err_q4_ni = eqni;
                 }
             }
         }
+        ws_nonident_exact = (max_err_iq_ni < 1e-4f && max_err_q4_ni < 1e-4f) ? 1 : 0;
     }
     const unsigned long long dispatches = static_cast<unsigned long long>(mochi_q4_ws_dispatch_count());
     std::fprintf(stderr,
-                 "test6 ws_dispatches=%llu ws_iq4_max_err=%.6f ws_q4k_max_err=%.6f fail_closed_src3=%d fail_closed_align=%d\n",
-                 dispatches, max_err_iq, max_err_q4, fc_src3, fc_align);
+                 "test6 ws_dispatches=%llu ws_iq4_max_err=%.6f ws_q4k_max_err=%.6f ws_iq4_ni_max_err=%.6f ws_q4k_ni_max_err=%.6f ws_nonident_exact=%d fail_closed_src3=%d fail_closed_align=%d\n",
+                 dispatches, max_err_iq, max_err_q4, max_err_iq_ni, max_err_q4_ni, ws_nonident_exact, fc_src3, fc_align);
     require_or_fail(dispatches >= 2ULL, "test6 expected ws_dispatches >= 2");
     require_or_fail(max_err_iq < 1e-2f, "test6 IQ4_XS GPU output diverged from CPU reference");
     require_or_fail(max_err_q4 < 1e-2f, "test6 Q4_K GPU output diverged from CPU reference");
+    require_or_fail(ws_nonident_exact == 1, "test6 non-identity locs==nullptr GPU output diverged from CPU reference");
 }
 
 int main(int argc, char ** argv) {

@@ -235,12 +235,12 @@ std::shared_ptr<CompletionFence> attach_fence(id<MTLIOCommandBuffer> cb, bool is
     }
     [cb addCompletedHandler:^(id<MTLIOCommandBuffer> done) {
         const bool ok = (done != nil && done.status == MTLIOStatusComplete && done.error == nil);
-        fence->signal(ok);
         MTLIOState & s2 = state();
         s2.inflightCBs.fetch_sub(1, std::memory_order_acq_rel);
         if (isPrefetch) {
             s2.inflightPrefetchCBs.fetch_sub(1, std::memory_order_acq_rel);
         }
+        fence->signal(ok);
     }];
     return fence;
 }
@@ -1943,8 +1943,6 @@ void mochi_mtlio_shutdown(void) {
     s.device = nil;
     s.initialized = false;
     s.shuttingDown = false;
-    s.inflightCBs.store(0, std::memory_order_release);
-    s.inflightPrefetchCBs.store(0, std::memory_order_release);
 }
 
 }  // extern "C"

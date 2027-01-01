@@ -285,6 +285,57 @@ final class VaultParityTests: XCTestCase {
         XCTAssertEqual(legacyDecoded.taste.likes.count, 1)
         XCTAssertEqual(legacyDecoded.taste.likes[0].weight, 0.9, accuracy: 1e-6)
 
+        // 4b. Empty desktop taste arrays still fall back to legacy taste field.
+        let emptyDesktopTasteObj: [String: Any] = [
+            "desires": [Any](),
+            "taste_likes": [Any](),
+            "taste_aversions": [Any](),
+            "taste": [
+                "likes": [["embedding": [0.5, 0.5], "weight": 0.75]],
+                "aversions": [Any](),
+            ],
+        ]
+        let emptyDesktopTasteData = try JSONSerialization.data(withJSONObject: emptyDesktopTasteObj)
+        let emptyDesktopTasteDecoded = try JSONDecoder().decode(ConativeDesireState.self, from: emptyDesktopTasteData)
+        XCTAssertEqual(emptyDesktopTasteDecoded.taste.likes.count, 1)
+        XCTAssertEqual(emptyDesktopTasteDecoded.taste.likes[0].weight, 0.75, accuracy: 1e-6)
+
+        // 4c. Single corrupt meta overlay entry must preserve sibling overlay.
+        let corruptMetaObj: [String: Any] = [
+            "desires": [
+                ["desire_id": "d_bad", "origin": "epistemic_gap", "status": "active", "anchor_emb": [1.0, 0.0], "wanting": 0.5, "liking": 0.2, "zeigarnik_tension": 0.3],
+                ["desire_id": "d_good", "origin": "epistemic_gap", "status": "active", "anchor_emb": [0.0, 1.0], "wanting": 0.6, "liking": 0.4, "zeigarnik_tension": 0.2],
+            ],
+            "meta": [
+                "d_bad": ["err_prev": "not_a_number"],
+                "d_good": ["err_prev": 0.42, "streak": 7.0],
+            ],
+        ]
+        let corruptMetaData = try JSONSerialization.data(withJSONObject: corruptMetaObj)
+        let corruptMetaDecoded = try JSONDecoder().decode(ConativeDesireState.self, from: corruptMetaData)
+        XCTAssertEqual(corruptMetaDecoded.desires.count, 2)
+        let goodDesire = try XCTUnwrap(corruptMetaDecoded.desires.first(where: { $0.desireID == "d_good" }))
+        XCTAssertEqual(goodDesire.errPrev, 0.42, accuracy: 1e-6)
+        XCTAssertEqual(goodDesire.streak, 7)
+
+        // 4d. Boolean work_duration_s must decode as nil (never coerce true -> 1.0).
+        var boolPayload = MochiVault.defaultPayload()
+        boolPayload["conversations"] = [[
+            "id": "conv_bool_dur",
+            "title": "Bool Check",
+            "created_at": "2026-12-20T00:00:00Z",
+            "updated_at": "2026-12-20T00:00:00Z",
+            "messages": [[
+                "id": "m_bool",
+                "role": "assistant",
+                "text": "hello",
+                "work_duration_s": true,
+            ]],
+        ]]
+        let boolConvs = MemoryStore.listConversations(from: boolPayload)
+        XCTAssertEqual(boolConvs.count, 1)
+        XCTAssertNil(boolConvs[0].messages.first?.workDurationS)
+
         // 5. knowledge_nodes writes both ts and created_ts and stays searchable.
         _ = MemoryStore.learnFact(subject: "Antikythera", relation: "models", object: "epicyclic gears", into: &payload)
         let nodes = try XCTUnwrap(payload["knowledge_nodes"] as? [[String: Any]])

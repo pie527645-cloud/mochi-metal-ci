@@ -10,6 +10,7 @@ public struct MotionCardView: View {
 
     @State private var isPaused = false
     @State private var showCode = false
+    @State private var showPreview = false
     @State private var copied = false
     @State private var resetNonce = 0
     @State private var dynamicHeight: CGFloat
@@ -39,7 +40,7 @@ public struct MotionCardView: View {
 
                 Spacer()
 
-                if isAnimated || isHTMLCanvas {
+                if (isAnimated || isHTMLCanvas) && showPreview && !showCode {
                     Button {
                         isPaused.toggle()
                     } label: {
@@ -63,7 +64,12 @@ public struct MotionCardView: View {
                 }
 
                 Button {
-                    showCode.toggle()
+                    if showCode {
+                        showCode = false
+                        showPreview = true
+                    } else {
+                        showCode = true
+                    }
                 } label: {
                     Image(systemName: showCode ? "photo" : "chevron.left.forwardslash.chevron.right")
                         .font(.caption)
@@ -101,7 +107,7 @@ public struct MotionCardView: View {
                         .padding(12)
                 }
                 .frame(maxHeight: 280)
-            } else {
+            } else if showPreview {
                 MotionWebRepresentable(
                     html: Sanitizer.buildSandboxedMotionHTML(
                         from: rawMarkup,
@@ -113,6 +119,21 @@ public struct MotionCardView: View {
                     dynamicHeight: $dynamicHeight
                 )
                 .frame(height: dynamicHeight)
+            } else {
+                Button {
+                    showPreview = true
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "play.rectangle")
+                            .font(.subheadline)
+                        Text("Tap to preview interactive visual")
+                            .font(.caption.weight(.medium))
+                    }
+                    .foregroundStyle(MochiTheme.inkSecondary)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 64)
+                }
+                .buttonStyle(.plain)
             }
         }
         .background(MochiTheme.codeSurface)
