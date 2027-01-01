@@ -276,10 +276,10 @@ final class BrainAndParserTests: XCTestCase {
         XCTAssertTrue(s1.contains("diary("))
         XCTAssertTrue(s1.contains("search_knowledge("))
         XCTAssertTrue(s1.contains("web_search("))
-        XCTAssertFalse(s1.contains("self_state("))
-        XCTAssertFalse(s1.contains("manage_memory("))
-        XCTAssertFalse(s1.contains("eval_math("))
-        XCTAssertFalse(s1.contains("run_js("))
+        XCTAssertTrue(s1.contains("self_state("))
+        XCTAssertTrue(s1.contains("manage_memory("))
+        XCTAssertTrue(s1.contains("eval_math("))
+        XCTAssertTrue(s1.contains("run_js("))
         XCTAssertFalse(s1.contains("pc("))
     }
 

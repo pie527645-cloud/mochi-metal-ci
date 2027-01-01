@@ -147,7 +147,8 @@ int main(int argc, char ** argv) {
     require_or_fail(ds4_set_sampling(s3, 0.95f, 0.0f) == 0, "test3 set_sampling failed");
     std::string out_t1, out_t2, out_reload;
     int32_t rc3a = ds4_chat_role(s3, "user", 4, prompt, std::strlen(prompt), 6, 0.0f, collect_piece, &out_t1, &st3a);
-    std::fprintf(stderr, "test3 t1 rc=%d gen=%d err=%s ctx=%d\n", rc3a, st3a.generated, st3a.error_name, st3a.context_tokens);
+    std::fprintf(stderr, "test3 t1 rc=%d gen=%d err=%s prompt_new=%d ctx=%d\n",
+                 rc3a, st3a.generated, st3a.error_name, st3a.prompt_tokens, st3a.context_tokens);
     require_or_fail(rc3a == 0 && st3a.generated >= 2, "test3 turn1 failed");
     int32_t full_ctx_t1 = st3a.context_tokens;
     int32_t rc3b = ds4_chat_role(s3, "user", 4, "and ok yes", 10, 6, 0.0f, collect_piece, &out_t2, &st3b);
@@ -175,7 +176,7 @@ int main(int argc, char ** argv) {
                  rc3r, st3r.generated, st3r.prompt_tokens, (out_reload == out_t1) ? 1 : 0);
     require_or_fail(rc3r == 0 && st3r.generated == st3a.generated, "test3 reload chat failed");
     require_or_fail(out_reload == out_t1, "test3 disk KV reload output mismatch");
-    require_or_fail(st3r.prompt_tokens > 0 && st3r.prompt_tokens < full_ctx_t1, "test3 reload did not skip disk-loaded system KV");
+    require_or_fail(st3r.prompt_tokens > 0 && st3r.prompt_tokens < st3a.prompt_tokens, "test3 reload did not skip disk-loaded system KV");
     ds4_close(s3r);
 
     // Test 4: Sampled temp=0.72 lossless rejection sampling + suffix drafting enabled.
