@@ -29,6 +29,12 @@ public enum RunJSSandbox {
             self.selfRetain = self
             return await withCheckedContinuation { cont in
                 self.continuation = cont
+                let timeoutWork = DispatchWorkItem { [weak self] in
+                    self?.complete(with: "Error: JavaScript execution timed out after \(Int(RunJSSandbox.timeoutSeconds))s and was terminated.")
+                }
+                self.timer = timeoutWork
+                DispatchQueue.main.asyncAfter(deadline: .now() + RunJSSandbox.timeoutSeconds, execute: timeoutWork)
+
                 let cfg = WKWebViewConfiguration()
                 cfg.websiteDataStore = .nonPersistent()
                 cfg.defaultWebpagePreferences.allowsContentJavaScript = true
@@ -52,12 +58,6 @@ public enum RunJSSandbox {
                         let wv = WKWebView(frame: .zero, configuration: cfg)
                         wv.navigationDelegate = self
                         self.webView = wv
-
-                        let timeoutWork = DispatchWorkItem { [weak self] in
-                            self?.complete(with: "Error: JavaScript execution timed out after \(Int(RunJSSandbox.timeoutSeconds))s and was terminated.")
-                        }
-                        self.timer = timeoutWork
-                        DispatchQueue.main.asyncAfter(deadline: .now() + RunJSSandbox.timeoutSeconds, execute: timeoutWork)
 
                         let sandboxHTML = """
                         <!DOCTYPE html>

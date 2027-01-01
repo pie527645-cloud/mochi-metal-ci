@@ -65,7 +65,7 @@ public enum LivingMind {
     public static let defaultSleepADOReset: Double = 0.15
     public static let defaultMaxInitiationsPer24H: Int = 3
     public static let defaultInitiationCooldownHours: Double = 2.5
-    public static let defaultTempLimitC: Double = 65.0
+    public static let defaultTempLimitC: Double = 92.0
     public static let defaultMinBatteryPct: Double = 15.0
     public static let defaultQuietStartHour: Double = 23.0
     public static let defaultQuietEndHour: Double = 7.0
@@ -431,7 +431,7 @@ public enum LivingMind {
         public static func current() -> HostInteroception {
             #if os(iOS) || os(macOS)
             let state = ProcessInfo.processInfo.thermalState
-            return HostInteroception(thermalNominal: state != .critical && state != .serious)
+            return HostInteroception(thermalNominal: state != .critical)
             #else
             return HostInteroception(thermalNominal: true)
             #endif

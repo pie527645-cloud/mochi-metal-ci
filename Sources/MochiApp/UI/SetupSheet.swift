@@ -37,6 +37,9 @@ public struct SetupSheet: View {
             hasNativeMTP: qwen4HasMTP,
             ctx: effCtxLimit
         )
+        let pickerOptions = Array(
+            Set(cacheOptions + [appliedCapMB, state.expertCacheMB].filter { $0 > 0 })
+        ).sorted()
 
         NavigationStack {
             Form {
@@ -133,14 +136,9 @@ public struct SetupSheet: View {
                             }
                         }
                     } else if state.modelStatus?.isReady == false {
-                        Button("Download Brain Over Wi-Fi (46.9 GB)") {
-                            state.startModelDownload()
-                        }
-                        if let dlErr = state.downloadError {
-                            Text(dlErr)
-                                .font(.caption)
-                                .foregroundStyle(MochiTheme.warn)
-                        }
+                        Text("Connect your iPhone to your PC with a USB cable to install the local Qwen4 model.")
+                            .font(.caption)
+                            .foregroundStyle(MochiTheme.inkSecondary)
                     }
                 }
                 .listRowBackground(MochiTheme.surface)
@@ -197,7 +195,7 @@ public struct SetupSheet: View {
                     }
 
                     Picker("Expert Cache", selection: $state.expertCacheMB) {
-                        ForEach(cacheOptions, id: \.self) { mb in
+                        ForEach(pickerOptions, id: \.self) { mb in
                             Text("\(mb) MB").tag(mb)
                         }
                     }

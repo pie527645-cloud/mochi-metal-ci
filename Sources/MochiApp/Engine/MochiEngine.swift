@@ -798,7 +798,7 @@ public final class MochiEngine: @unchecked Sendable {
         if qwen4Active {
             let fixed = qwen4FixedBudgetMiB(ctx: ctx, ubatch: ubatch, hasDFlash2: hasDFlash2, hasNativeMTP: hasNativeMTP)
             let maxRaw = Int((Double(headroomMB) - fixed - Double(qwen4MinSafeAvailMiB)).rounded(.down))
-            let maxSafe = max(512, min(qwen4MaxExpertCacheMiB, maxRaw & ~63))
+            let maxSafe = max(512, min(qwen4MaxExpertCacheMiB, maxRaw))
             guard requested > 0 else { return maxSafe }
             return min(requested, maxSafe)
         }
@@ -1253,9 +1253,14 @@ public final class MochiEngine: @unchecked Sendable {
 
                 let systemMatches = (self.syncedSystemPrompt == systemPrompt)
                 let effortMatches = (self.syncedReasoningEffort == reasoningEffort)
+                let isDS4 = (self.ds4Session != nil)
 
                 // Pristine shortcut: ONLY safe when the engine truly holds an empty freshly primed stream (fixes cross-chat leak).
-                if !forceReset && self.kvPristine && history.isEmpty && systemMatches && effortMatches {
+                if !forceReset && self.kvPristine && history.isEmpty && systemMatches && (isDS4 || effortMatches) {
+                    if let ds = self.ds4Session, !effortMatches {
+                        _ = ds4_set_thinking(ds, Int32(reasoningEffort))
+                        self.syncedReasoningEffort = reasoningEffort
+                    }
                     self.syncedConvID = convID
                     self.syncedLastMessageID = nil
                     cont.resume(returning: false)
@@ -1266,11 +1271,15 @@ public final class MochiEngine: @unchecked Sendable {
                     && !self.kvPristine
                     && (self.syncedConvID == convID)
                     && systemMatches
-                    && effortMatches
+                    && (isDS4 || effortMatches)
                     && (self.syncedLastMessageID == lastMessageID)
                     && !(self.syncedLastMessageID == nil && !history.isEmpty)
 
                 if canReusePrefix {
+                    if let ds = self.ds4Session, !effortMatches {
+                        _ = ds4_set_thinking(ds, Int32(reasoningEffort))
+                        self.syncedReasoningEffort = reasoningEffort
+                    }
                     cont.resume(returning: false)
                     return
                 }

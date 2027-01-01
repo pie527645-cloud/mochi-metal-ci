@@ -170,7 +170,7 @@ public final class AppState: ObservableObject {
         self.voiceReplyEnabled = UserDefaults.standard.object(forKey: "mochi.voice.reply") as? Bool ?? false
         self.webSearchEnabled = UserDefaults.standard.object(forKey: "mochi.web.enabled") as? Bool ?? false
         self.pcBridgeEnabled = UserDefaults.standard.object(forKey: "mochi.pcbridge.enabled") as? Bool ?? false
-        self.expertCacheMB = UserDefaults.standard.object(forKey: "mochi.cache.mb") as? Int ?? MochiEngine.defaultExpertCacheMB()
+        self.expertCacheMB = UserDefaults.standard.object(forKey: "mochi.cache.mb") as? Int ?? MochiEngine.defaultExpertCacheMB(qwen4Active: true)
         let savedVar = UserDefaults.standard.string(forKey: "mochi.model.variant") ?? ModelVariant.heretic.rawValue
         self.selectedVariant = ModelVariant(rawValue: savedVar) ?? .heretic
         self.activeModelFolder = UserDefaults.standard.string(forKey: "mochi.active.model.folder") ?? ""
@@ -674,9 +674,6 @@ public final class AppState: ObservableObject {
     }
 
     public func loadManifest(for variant: ModelVariant) -> ModelManifest? {
-        if let solo = loadSolo763BManifest() {
-            return solo
-        }
         guard let url = Bundle.main.url(forResource: variant.rawValue, withExtension: "manifest.json", subdirectory: "Models")
             ?? Bundle.main.url(forResource: variant.rawValue, withExtension: "manifest.json") else {
             return nil
@@ -1000,7 +997,7 @@ public final class AppState: ObservableObject {
         let lmOutcome: LivingMind.WorkspaceOutcome
         let snapValid: Bool
         let hostHeadroom = LivingMind.HostInteroception(
-            thermalNominal: ProcessInfo.processInfo.thermalState != .critical && ProcessInfo.processInfo.thermalState != .serious
+            thermalNominal: ProcessInfo.processInfo.thermalState != .critical
         )
         if let snapData = try? JSONSerialization.data(withJSONObject: payload, options: []) {
             let recallPack = await Task.detached(priority: .userInitiated) {
@@ -1102,8 +1099,10 @@ public final class AppState: ObservableObject {
         var forceFinalNoTools = false
 
         var currentRole = "user"
+        let effSomaticTail = isBanter ? "" : somaticTail
+        let effWorkspaceBlock = isBanter ? "" : workspaceBlock
         var currentTurnPrompt: String
-        if !needGrowth && memHits.isEmpty && workspaceBlock.isEmpty && somaticTail.isEmpty && digestForTurn == nil && photoSnap == nil && !isDeepTurn {
+        if !needGrowth && memHits.isEmpty && effWorkspaceBlock.isEmpty && effSomaticTail.isEmpty && digestForTurn == nil && photoSnap == nil && !isDeepTurn {
             currentTurnPrompt = trimmed
         } else {
             currentTurnPrompt = PromptBuilder.composeUserTurn(
@@ -1111,8 +1110,8 @@ public final class AppState: ObservableObject {
                 characterGrowth: turnGrowth,
                 memoryHits: memHits,
                 associativeRecall: assocHits,
-                somaticLine: somaticTail,
-                globalWorkspaceBlock: workspaceBlock,
+                somaticLine: effSomaticTail,
+                globalWorkspaceBlock: effWorkspaceBlock,
                 foldedDigest: digestForTurn,
                 photoContext: photoSnap,
                 deepReasoning: isDeepTurn

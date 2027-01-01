@@ -318,7 +318,7 @@ public final class MochiVault {
                 if FileManager.default.fileExists(atPath: backupFileURL.path) {
                     let bakBlob = try Data(contentsOf: backupFileURL)
                     let payload = try decryptBlob(bakBlob)
-                    try bakBlob.write(to: vaultFileURL, options: .atomic)
+                    try bakBlob.write(to: vaultFileURL, options: [.atomic, .completeFileProtection])
                     return payload
                 }
                 throw error
@@ -326,7 +326,7 @@ public final class MochiVault {
         } else if FileManager.default.fileExists(atPath: backupFileURL.path) {
             let bakBlob = try Data(contentsOf: backupFileURL)
             let payload = try decryptBlob(bakBlob)
-            try bakBlob.write(to: vaultFileURL, options: .atomic)
+            try bakBlob.write(to: vaultFileURL, options: [.atomic, .completeFileProtection])
             return payload
         } else {
             let fresh = Self.defaultPayload()

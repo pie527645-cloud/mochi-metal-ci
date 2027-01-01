@@ -446,23 +446,22 @@ public struct ChatView: View {
                         }
                         .buttonStyle(.plain)
                     } else {
-                        let canSend = !inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !state.isAnalyzingPhoto
+                        let canSend = !inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !state.isAnalyzingPhoto && !state.isModelLoading
                         Button {
+                            let txt = inputText
+                            inputText = ""
+                            isComposerFocused = false
                             guard state.isModelLoaded else {
                                 Task {
                                     await state.loadModelIfReady()
                                     if state.isModelLoaded {
-                                        let txt = inputText
-                                        inputText = ""
-                                        isComposerFocused = false
                                         await state.sendUserMessage(txt)
+                                    } else if inputText.isEmpty {
+                                        inputText = txt
                                     }
                                 }
                                 return
                             }
-                            let txt = inputText
-                            inputText = ""
-                            isComposerFocused = false
                             Task { await state.sendUserMessage(txt) }
                         } label: {
                             Image(systemName: "arrow.up")

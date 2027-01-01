@@ -866,8 +866,26 @@ int32_t mochi_mtlio_read_batch(
                         std::vector<size_t> idx;
                     };
                     std::vector<PendingZcCB> pendingZc;
-                    pendingZc.reserve((zcReqs.size() + kMaxZcPerCB - 1) / kMaxZcPerCB);
+                    pendingZc.reserve(std::min<size_t>(16, (zcReqs.size() + kMaxZcPerCB - 1) / kMaxZcPerCB));
+                    auto drainPendingZc = [&]() {
+                        for (auto & p : pendingZc) {
+                            const bool zok = p.fence ? p.fence->wait_ok() : false;
+                            p.cb = nil;
+                            p.fence.reset();
+                            p.bufs.clear();
+                            if (!zok) {
+                                for (size_t k : p.idx) {
+                                    stagedReqs.push_back(zcReqs[k]);
+                                    stagedSizes.push_back(zcSizes[k]);
+                                }
+                            }
+                        }
+                        pendingZc.clear();
+                    };
                     for (size_t beg = 0; beg < zcReqs.size(); beg += kMaxZcPerCB) {
+                        if (pendingZc.size() >= 16) {
+                            drainPendingZc();
+                        }
                         const size_t end = std::min(beg + kMaxZcPerCB, zcReqs.size());
                         std::vector<id<MTLBuffer>> zcBufs;
                         std::vector<size_t> zcIdx;
@@ -907,18 +925,7 @@ int32_t mochi_mtlio_read_batch(
                             pendingZc.push_back({zcb, std::move(zf), std::move(zcBufs), std::move(zcIdx)});
                         }
                     }
-                    for (auto & p : pendingZc) {
-                        const bool zok = p.fence ? p.fence->wait_ok() : false;
-                        p.cb = nil;
-                        p.fence.reset();
-                        p.bufs.clear();
-                        if (!zok) {
-                            for (size_t k : p.idx) {
-                                stagedReqs.push_back(zcReqs[k]);
-                                stagedSizes.push_back(zcSizes[k]);
-                            }
-                        }
-                    }
+                    drainPendingZc();
                 }
             }
             if (stagedReqs.empty()) return 0;

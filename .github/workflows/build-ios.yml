@@ -355,6 +355,8 @@ jobs:
           m_t2 = re.search(r"t2_prompt_new=([0-9]+)", s3)
           assert m_t2 and 0 < int(m_t2.group(1)) <= 45, f"FAIL: TEST 3 expected 0 < t2_prompt_new <= 45 (got {m_t2.group(1) if m_t2 else None})"
           assert "reload" in s3 and "exact=1" in s3, "FAIL: TEST 3 reload missing exact=1"
+          m_r0 = re.search(r"reload0 rc=0 gen=[0-9]+ prompt_new=([0-9]+) t1_prompt=([0-9]+)", s3)
+          assert m_r0 and 0 < int(m_r0.group(1)) < int(m_r0.group(2)), f"FAIL: TEST 3 reload0 effort=0 missed effort=1 disk KV ({m_r0.group(0) if m_r0 else None})"
 
           s5 = req_sec("TEST 5:")
           assert max_mtlio_gib(s5) > 0.0, f"FAIL: TEST 5 mtlio_direct_gib must be > 0 (got {max_mtlio_gib(s5)})"

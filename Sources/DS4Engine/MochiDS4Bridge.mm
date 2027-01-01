@@ -1514,7 +1514,7 @@ static std::string render_chat_prompt(
 ) {
     // Exact Qwen4-35B-A3B.jinja formatting (llama_chat_apply_template lacks Jinja execution).
     if (s->is_qwen4) {
-        const char *effort = (s->thinking_effort == 0) ? "off" : ((s->thinking_effort == 1) ? "low" : "high");
+        const char *effort = (s->thinking_effort >= 2) ? "high" : "low";
         std::string out = "<|im_start|>system\nReasoning effort is set to ";
         out += effort;
         out += ".<|im_end|>\n";
@@ -1781,8 +1781,8 @@ MochiDS4Session *ds4_open(
         uint64_t phys_mem = 0ULL;
         size_t pm_sz = sizeof(phys_mem);
         const bool high_ram_ios = (sysctlbyname("hw.memsize", &phys_mem, &pm_sz, nullptr, 0) == 0) &&
-                                  (phys_mem >= (11ULL << 30));
-        setenv("LLAMA_MOE_MMAP_WARM_MIB", high_ram_ios ? "2048" : "0", 0);
+                                  (phys_mem >= 10000000000ULL);
+        setenv("LLAMA_MOE_MMAP_WARM_MIB", high_ram_ios ? "3072" : "0", 0);
     }
 #else
     if (is_qwen4) {
@@ -2149,7 +2149,6 @@ int32_t ds4_set_thinking(MochiDS4Session *session, int32_t effort) {
     if (!session) return -1;
     if (effort != session->thinking_effort) {
         session->thinking_effort = effort;
-        reset_exact_chain(session);
     }
     return 0;
 }
@@ -2386,7 +2385,6 @@ int32_t ds4_chat_role(
         !session->kv_tokens.empty() &&
         session->kv_hist_count + 1 == session->history.size() &&
         session->kv_system_prompt == session->system_prompt &&
-        session->kv_thinking_effort == session->thinking_effort &&
         session->kv_pending_last_tok >= 0) {
         std::string delta_str;
         if (session->kv_pending_ended_im_end) {
@@ -2575,7 +2573,8 @@ int32_t ds4_chat_role(
     session->think_4g_hits = 0;
     session->think_last_4g = 0;
     const size_t ptn = prompt_toks.size();
-    session->kv_in_think = (session->tok_think_beg >= 0 && (prompt_toks[ptn - 1] == session->tok_think_beg || (ptn >= 2 && prompt_toks[ptn - 2] == session->tok_think_beg))) ? 1 : 0;
+    const bool ended_think_close = (session->tok_think_end >= 0 && prompt_toks[ptn - 1] == session->tok_think_end);
+    session->kv_in_think = (!ended_think_close && session->tok_think_beg >= 0 && (prompt_toks[ptn - 1] == session->tok_think_beg || (ptn >= 2 && prompt_toks[ptn - 2] == session->tok_think_beg))) ? 1 : 0;
 
     // Build sampler chain (temperature < 0 selects session default 1.0f).
     const float eff_temp = (temperature < 0.0f) ? session->default_temperature : temperature;
@@ -2898,14 +2897,16 @@ int32_t ds4_chat_role(
                             session->mtp.n_draft_cur = std::min<int32_t>(3, cap);
                         }
                     } else if (session->mtp.n_draft_cur <= 3) {
-                        if ((b1 > 0.0 && b4 > b1 * 1.02) || session->mtp.ema_acc < 0.28) {
+                        if ((b1 <= 0.0 && session->mtp.ema_acc < 0.50) || (b1 > 0.0 && b4 > b1 * 1.02) || session->mtp.ema_acc < 0.28 || (reprobe && session->mtp.ema_acc < 0.45 && b1 > 0.0)) {
+                            if (reprobe && session->mtp.ema_acc < 0.45 && b1 > 0.0) session->mtp.ema_ms_b1 = 0.0;
                             session->mtp.n_draft_cur = 0;
                         } else if (cap >= 5 && ((session->mtp.ema_acc >= 0.65 && (b6 <= 0.0 || b4 <= 0.0 || b6 < b4 * 0.98)) || (reprobe && session->mtp.ema_acc >= 0.55))) {
                             if (reprobe) session->mtp.ema_ms_b6 = 0.0;
                             session->mtp.n_draft_cur = std::min<int32_t>(5, cap);
                         }
                     } else if (session->mtp.n_draft_cur <= 5) {
-                        if ((b4 > 0.0 && b6 > b4 * 1.02) || session->mtp.ema_acc < 0.42) {
+                        if ((b4 <= 0.0 && session->mtp.ema_acc < 0.60) || (b4 > 0.0 && b6 > b4 * 1.02) || session->mtp.ema_acc < 0.42 || (reprobe && session->mtp.ema_acc < 0.55 && b4 > 0.0)) {
+                            if (reprobe && session->mtp.ema_acc < 0.55 && b4 > 0.0) session->mtp.ema_ms_b4 = 0.0;
                             session->mtp.n_draft_cur = 3;
                         } else if (cap >= 7 && session->mtp.ema_acc >= 0.78 && (b8 <= 0.0 || b8 < b6 * 0.98 || reprobe)) {
                             if (reprobe) session->mtp.ema_ms_b8 = 0.0;

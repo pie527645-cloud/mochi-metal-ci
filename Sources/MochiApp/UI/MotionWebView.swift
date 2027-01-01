@@ -138,13 +138,6 @@ private struct MotionWebRepresentable: UIViewRepresentable {
         let cfg = WKWebViewConfiguration()
         cfg.websiteDataStore = .nonPersistent()
         cfg.defaultWebpagePreferences.allowsContentJavaScript = true
-        let blockNet = #"[{"trigger":{"url-filter":"^(https?|wss?|ftp|file):"},"action":{"type":"block"}}]"#
-        WKContentRuleListStore.default()?.compileContentRuleList(
-            forIdentifier: "mochi-motion-block-net",
-            encodedContentRuleList: blockNet
-        ) { list, _ in
-            if let list { cfg.userContentController.add(list) }
-        }
         cfg.userContentController.add(context.coordinator, name: "mochiSize")
 
         let web = WKWebView(frame: .zero, configuration: cfg)
@@ -155,28 +148,79 @@ private struct MotionWebRepresentable: UIViewRepresentable {
         web.scrollView.isScrollEnabled = false
         web.scrollView.bounces = false
 
-        context.coordinator.lastNonce = resetNonce
-        context.coordinator.lastHTML = html
-        context.coordinator.lastPaused = isPaused
-        web.loadHTMLString(html, baseURL: nil)
+        let coord = context.coordinator
+        coord.lastNonce = resetNonce
+        coord.lastHTML = html
+        coord.lastPaused = isPaused
+        coord.pendingHTML = html
+        coord.rulesReady = false
+
+        let blockNet = #"[{"trigger":{"url-filter":"^(https?|wss?|ftp|file):"},"action":{"type":"block"}}]"#
+        if let ruleStore = WKContentRuleListStore.default() {
+            ruleStore.compileContentRuleList(
+                forIdentifier: "mochi-motion-block-net",
+                encodedContentRuleList: blockNet
+            ) { [weak web, weak coord] list, _ in
+                DispatchQueue.main.async {
+                    guard let web, let coord else { return }
+                    guard let list else {
+                        MotionWebRepresentable.showBlockedNotice(in: web, text: "Preview unavailable: sandbox rules failed to compile.")
+                        return
+                    }
+                    web.configuration.userContentController.add(list)
+                    coord.rulesReady = true
+                    if let toLoad = coord.pendingHTML {
+                        coord.pendingHTML = nil
+                        web.loadHTMLString(toLoad, baseURL: nil)
+                    }
+                }
+            }
+        } else {
+            MotionWebRepresentable.showBlockedNotice(in: web, text: "Preview unavailable: sandbox rules store missing.")
+        }
         return web
     }
 
+    private static func showBlockedNotice(in web: WKWebView, text: String) {
+        let lbl = UILabel()
+        lbl.text = text
+        lbl.textColor = UIColor(white: 0.72, alpha: 1.0)
+        lbl.font = UIFont.preferredFont(forTextStyle: .caption1)
+        lbl.textAlignment = .center
+        lbl.numberOfLines = 0
+        lbl.translatesAutoresizingMaskIntoConstraints = false
+        web.addSubview(lbl)
+        NSLayoutConstraint.activate([
+            lbl.leadingAnchor.constraint(equalTo: web.leadingAnchor, constant: 12),
+            lbl.trailingAnchor.constraint(equalTo: web.trailingAnchor, constant: -12),
+            lbl.centerYAnchor.constraint(equalTo: web.centerYAnchor),
+        ])
+    }
+
     func updateUIView(_ webView: WKWebView, context: Context) {
-        context.coordinator.parent = self
-        if context.coordinator.lastHTML != html || context.coordinator.lastNonce != resetNonce {
-            context.coordinator.lastHTML = html
-            context.coordinator.lastNonce = resetNonce
-            context.coordinator.lastPaused = isPaused
-            webView.loadHTMLString(html, baseURL: nil)
-        } else if context.coordinator.lastPaused != isPaused {
-            context.coordinator.lastPaused = isPaused
-            let js = "if(window.__mochiMotion){window.__mochiMotion.setPaused(\(isPaused ? "true" : "false"));}"
-            webView.evaluateJavaScript(js, completionHandler: nil)
+        let coord = context.coordinator
+        coord.parent = self
+        if coord.lastHTML != html || coord.lastNonce != resetNonce {
+            coord.lastHTML = html
+            coord.lastNonce = resetNonce
+            coord.lastPaused = isPaused
+            if coord.rulesReady {
+                coord.pendingHTML = nil
+                webView.loadHTMLString(html, baseURL: nil)
+            } else {
+                coord.pendingHTML = html
+            }
+        } else if coord.lastPaused != isPaused {
+            coord.lastPaused = isPaused
+            if coord.rulesReady {
+                let js = "if(window.__mochiMotion){window.__mochiMotion.setPaused(\(isPaused ? "true" : "false"));}"
+                webView.evaluateJavaScript(js, completionHandler: nil)
+            }
         }
     }
 
     static func dismantleUIView(_ webView: WKWebView, coordinator: Coordinator) {
+        webView.stopLoading()
         webView.configuration.userContentController.removeScriptMessageHandler(forName: "mochiSize")
     }
 
@@ -185,9 +229,20 @@ private struct MotionWebRepresentable: UIViewRepresentable {
         var lastHTML = ""
         var lastNonce = 0
         var lastPaused = false
+        var rulesReady = false
+        var pendingHTML: String?
 
         init(parent: MotionWebRepresentable) {
             self.parent = parent
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            if lastPaused {
+                webView.evaluateJavaScript(
+                    "if(window.__mochiMotion){window.__mochiMotion.setPaused(true);}",
+                    completionHandler: nil
+                )
+            }
         }
 
         func webView(

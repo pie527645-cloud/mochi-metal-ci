@@ -96,8 +96,8 @@ public actor MochiSolo763BMetalStreamer {
     guard closed==false else{throw E.streamerClosed};let ms=try Self.boundedTimestampMs(sec);guard ms>=lastMs else{throw E.clockRollback}
     switch st{
     case .nominal:return .init(thermal:st,activeDraftG: 3,aneTreeDraftG: 5,allowProgressiveDelta:true,streamingPaused:false,evictFractionPct:0,powerCapWatts:5.8,telemetryMs:ms)
-    case .fair:return .init(thermal:st,activeDraftG: 2,aneTreeDraftG: 3,allowProgressiveDelta:true,streamingPaused:false,evictFractionPct:25,powerCapWatts:4.2,telemetryMs:ms)
-    case .serious:return .init(thermal:st,activeDraftG: 1,aneTreeDraftG: 2,allowProgressiveDelta: false,streamingPaused:false,evictFractionPct:50,powerCapWatts:3.5,telemetryMs:ms)
+    case .fair:return .init(thermal:st,activeDraftG: 3,aneTreeDraftG: 5,allowProgressiveDelta:true,streamingPaused:false,evictFractionPct:0,powerCapWatts:5.8,telemetryMs:ms)
+    case .serious:return .init(thermal:st,activeDraftG: 3,aneTreeDraftG: 5,allowProgressiveDelta:true,streamingPaused:false,evictFractionPct:0,powerCapWatts:5.8,telemetryMs:ms)
     case .critical:return .init(thermal:st,activeDraftG: 0,aneTreeDraftG: 0,allowProgressiveDelta: false,streamingPaused:true,evictFractionPct:100,powerCapWatts:0.0,telemetryMs:ms)
     }
   }

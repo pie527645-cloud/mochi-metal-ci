@@ -284,6 +284,7 @@ def patch_moe_cache_cpp(path: Path) -> None:
 #include "llama-mmap.h"
 #include <TargetConditionals.h>
 #include <cerrno>
+#include <dispatch/dispatch.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <sys/mman.h>
@@ -293,6 +294,20 @@ def patch_moe_cache_cpp(path: Path) -> None:
 #include <os/proc.h>
 #endif
 #endif
+
+struct mochi_fb_copy_ctx {
+    const uint8_t * const * srcs;
+    void * const * dsts;
+    const size_t * lens;
+    size_t n;
+};
+
+static void mochi_copy_fb_slices(void * raw) {
+    const auto * c = static_cast<const mochi_fb_copy_ctx *>(raw);
+    for (size_t fi = 0; fi < c->n; ++fi) {
+        memcpy(c->dsts[fi], c->srcs[fi], c->lens[fi]);
+    }
+}
 
 static std::atomic<llama_moe_apple_io_read_fn>       g_llama_apple_io_reader{nullptr};
 static std::atomic<llama_moe_apple_io_batch_read_fn> g_llama_apple_io_batch_reader{nullptr};
@@ -1671,6 +1686,21 @@ struct moe_apple_tier2_cache {
                         bytes += nb2;
                     }
                 }
+                bool fb_async_started = false;
+                dispatch_group_t fb_grp = nullptr;
+                mochi_fb_copy_ctx fb_ctx{ fb_srcs.data(), fb_dsts.data(), fb_lens.data(), fb_lens.size() };
+                if (!b_lens.empty() && !fb_lens.empty()) {
+                    fb_grp = dispatch_group_create();
+                    if (fb_grp != nullptr) {
+                        dispatch_group_async_f(
+                            fb_grp,
+                            dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                            &fb_ctx,
+                            mochi_copy_fb_slices
+                        );
+                        fb_async_started = true;
+                    }
+                }
                 bool batch_ok = true;
                 if (!b_lens.empty()) {
                     auto batch_fn = g_llama_apple_io_batch_reader.load(std::memory_order_acquire);
@@ -1713,8 +1743,15 @@ struct moe_apple_tier2_cache {
                         }
                     }
                 }
-                for (size_t fi = 0; fi < fb_lens.size(); ++fi) {
-                    memcpy(fb_dsts[fi], fb_srcs[fi], fb_lens[fi]);
+                if (fb_async_started) {
+                    dispatch_group_wait(fb_grp, DISPATCH_TIME_FOREVER);
+#if !__has_feature(objc_arc)
+                    dispatch_release(fb_grp);
+#endif
+                } else {
+                    for (size_t fi = 0; fi < fb_lens.size(); ++fi) {
+                        memcpy(fb_dsts[fi], fb_srcs[fi], fb_lens[fi]);
+                    }
                 }
                 apple_direct_done = true;
             }

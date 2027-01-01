@@ -321,19 +321,52 @@ private struct LocalWorkspaceWebView: UIViewRepresentable {
         let cfg = WKWebViewConfiguration()
         cfg.websiteDataStore = .nonPersistent()
         cfg.defaultWebpagePreferences.allowsContentJavaScript = true
-        let blockSubres = #"[{"trigger":{"url-filter":"^(https?|wss?|ftp):"},"action":{"type":"block"}}]"#
-        WKContentRuleListStore.default()?.compileContentRuleList(
-            forIdentifier: "mochi-workspace-block-net",
-            encodedContentRuleList: blockSubres
-        ) { list, _ in
-            if let list { cfg.userContentController.add(list) }
-        }
         let web = WKWebView(frame: .zero, configuration: cfg)
         web.navigationDelegate = context.coordinator
         web.isOpaque = false
         web.backgroundColor = UIColor(red: 0.071, green: 0.071, blue: 0.078, alpha: 1.0)
-        web.loadFileURL(fileURL, allowingReadAccessTo: readAccessRoot)
+        let targetFile = fileURL
+        let allowedRoot = readAccessRoot
+        let blockSubres = #"[{"trigger":{"url-filter":"^(https?|wss?|ftp):"},"action":{"type":"block"}}]"#
+        if let ruleStore = WKContentRuleListStore.default() {
+            ruleStore.compileContentRuleList(
+                forIdentifier: "mochi-workspace-block-net",
+                encodedContentRuleList: blockSubres
+            ) { [weak web] list, _ in
+                DispatchQueue.main.async {
+                    guard let web else { return }
+                    guard let list else {
+                        LocalWorkspaceWebView.showBlockedNotice(in: web, text: "Preview unavailable: sandbox rules failed to compile.")
+                        return
+                    }
+                    web.configuration.userContentController.add(list)
+                    web.loadFileURL(targetFile, allowingReadAccessTo: allowedRoot)
+                }
+            }
+        } else {
+            LocalWorkspaceWebView.showBlockedNotice(in: web, text: "Preview unavailable: sandbox rules store missing.")
+        }
         return web
+    }
+
+    private static func showBlockedNotice(in web: WKWebView, text: String) {
+        let lbl = UILabel()
+        lbl.text = text
+        lbl.textColor = UIColor(white: 0.72, alpha: 1.0)
+        lbl.font = UIFont.preferredFont(forTextStyle: .caption1)
+        lbl.textAlignment = .center
+        lbl.numberOfLines = 0
+        lbl.translatesAutoresizingMaskIntoConstraints = false
+        web.addSubview(lbl)
+        NSLayoutConstraint.activate([
+            lbl.leadingAnchor.constraint(equalTo: web.leadingAnchor, constant: 16),
+            lbl.trailingAnchor.constraint(equalTo: web.trailingAnchor, constant: -16),
+            lbl.centerYAnchor.constraint(equalTo: web.centerYAnchor),
+        ])
+    }
+
+    static func dismantleUIView(_ webView: WKWebView, coordinator: Coordinator) {
+        webView.stopLoading()
     }
 
     func updateUIView(_ uiView: WKWebView, context: Context) {}

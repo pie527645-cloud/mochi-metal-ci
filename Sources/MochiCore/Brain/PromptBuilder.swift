@@ -88,8 +88,8 @@ public enum PromptBuilder {
         - files(action, path, content): Basic Workspace file read and create/write in Apple Files.
         - eval_math(expression): Exact sandboxed JavaScript math, statistics, and equation solver.
         - run_js(code, files): Isolated sandboxed JavaScript runner for multi-line scripts and calculations.
-        - recall_memories(query) / remember_note(note) / manage_memory(action, text) / diary(action, date, entry) / learn_fact(subject, relation, object): Vault memory and diary continuity.
-        - self_state(action, field, value) / track_projects(name, status, next_step, note): Living self-state and project tracking.
+        - recall_memories(query) / remember_note(note) / manage_memory(action, kind, id, query, text, reason) / diary(action, date, entry) / learn_fact(subject, relation, object): Vault memory and diary continuity.
+        - self_state(action, field, value, index, old_value) / track_projects(name, status, next_step, note): Living self-state and project tracking.
         - search_knowledge(query) / read_knowledge(archive, path, offset): Offline ZIM archive lookup.
         - web_search(query) / read_webpage(url): Optional online lookup when enabled and online.
         """

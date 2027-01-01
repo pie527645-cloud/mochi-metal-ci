@@ -177,19 +177,21 @@ int main(int argc, char ** argv) {
     MochiDS4Session * s3 = ds4_open(gguf_path, 512, 8, &st3a);
     require_or_fail(s3 != nullptr, "test3 ds4_open failed");
     require_or_fail(ds4_set_system(s3, sys_prompt.c_str(), sys_prompt.size()) == 0, "test3 set_system failed");
-    require_or_fail(ds4_set_thinking(s3, 0) == 0, "test3 set_thinking failed");
+    require_or_fail(ds4_set_thinking(s3, 1) == 0, "test3 set_thinking(1) failed");
     require_or_fail(ds4_set_sampling(s3, 0.95f, 0.0f) == 0, "test3 set_sampling failed");
-    std::string out_t1, out_t2, out_reload;
+    std::string out_t1, out_t2, out_reload, out_reload0;
     int32_t rc3a = ds4_chat_role(s3, "user", 4, prompt, std::strlen(prompt), 6, 0.0f, collect_piece, &out_t1, &st3a);
     std::fprintf(stderr, "test3 t1 rc=%d gen=%d err=%s prompt_new=%d ctx=%d\n",
                  rc3a, st3a.generated, st3a.error_name, st3a.prompt_tokens, st3a.context_tokens);
     require_or_fail(rc3a == 0 && st3a.generated >= 2, "test3 turn1 failed");
     int32_t full_ctx_t1 = st3a.context_tokens;
+    // Verify 1->0 thinking toggle preserves exact delta KV chain with zero wipe.
+    require_or_fail(ds4_set_thinking(s3, 0) == 0, "test3 set_thinking(0) toggle failed");
     int32_t rc3b = ds4_chat_role(s3, "user", 4, "and ok yes", 10, 6, 0.0f, collect_piece, &out_t2, &st3b);
     std::fprintf(stderr, "test3 t1_ctx=%d t2_rc=%d t2_gen=%d t2_prompt_new=%d t2_ctx=%d\n",
                  full_ctx_t1, rc3b, st3b.generated, st3b.prompt_tokens, st3b.context_tokens);
     require_or_fail(rc3b == 0 && st3b.generated >= 2, "test3 turn2 failed");
-    require_or_fail(st3b.prompt_tokens > 0 && st3b.prompt_tokens <= 45, "test3 turn2 did not reuse exact delta KV (expected <= 45 new tokens)");
+    require_or_fail(st3b.prompt_tokens > 0 && st3b.prompt_tokens <= 45, "test3 turn2 did not reuse exact delta KV after 1->0 toggle (expected <= 45 new tokens)");
     ds4_close(s3);
 
     const long long sz_main = file_size(kv_main);
@@ -203,7 +205,7 @@ int main(int argc, char ** argv) {
     MochiDS4Session * s3r = ds4_open(gguf_path, 512, 8, &st3r);
     require_or_fail(s3r != nullptr, "test3 reload ds4_open failed");
     require_or_fail(ds4_set_system(s3r, sys_prompt.c_str(), sys_prompt.size()) == 0, "test3 reload set_system failed");
-    require_or_fail(ds4_set_thinking(s3r, 0) == 0, "test3 reload set_thinking failed");
+    require_or_fail(ds4_set_thinking(s3r, 1) == 0, "test3 reload set_thinking(1) failed");
     require_or_fail(ds4_set_sampling(s3r, 0.95f, 0.0f) == 0, "test3 reload set_sampling failed");
     int32_t rc3r = ds4_chat_role(s3r, "user", 4, prompt, std::strlen(prompt), 6, 0.0f, collect_piece, &out_reload, &st3r);
     std::fprintf(stderr, "test3 reload rc=%d gen=%d prompt_new=%d exact=%d\n",
@@ -212,6 +214,20 @@ int main(int argc, char ** argv) {
     require_or_fail(out_reload == out_t1, "test3 disk KV reload output mismatch");
     require_or_fail(st3r.prompt_tokens > 0 && st3r.prompt_tokens < st3a.prompt_tokens, "test3 reload did not skip disk-loaded system KV");
     ds4_close(s3r);
+
+    // Verify Turn 1 effort=0 also hits disk-saved effort=1 system KV.
+    MochiDS4Stats st3r0{};
+    MochiDS4Session * s3r0 = ds4_open(gguf_path, 512, 8, &st3r0);
+    require_or_fail(s3r0 != nullptr, "test3 reload0 ds4_open failed");
+    require_or_fail(ds4_set_system(s3r0, sys_prompt.c_str(), sys_prompt.size()) == 0, "test3 reload0 set_system failed");
+    require_or_fail(ds4_set_thinking(s3r0, 0) == 0, "test3 reload0 set_thinking(0) failed");
+    require_or_fail(ds4_set_sampling(s3r0, 0.95f, 0.0f) == 0, "test3 reload0 set_sampling failed");
+    int32_t rc3r0 = ds4_chat_role(s3r0, "user", 4, prompt, std::strlen(prompt), 4, 0.0f, collect_piece, &out_reload0, &st3r0);
+    std::fprintf(stderr, "test3 reload0 rc=%d gen=%d prompt_new=%d t1_prompt=%d\n",
+                 rc3r0, st3r0.generated, st3r0.prompt_tokens, st3a.prompt_tokens);
+    require_or_fail(rc3r0 == 0 && st3r0.generated >= 2, "test3 reload0 chat failed");
+    require_or_fail(st3r0.prompt_tokens > 0 && st3r0.prompt_tokens < st3a.prompt_tokens, "test3 reload0 effort=0 missed effort=1 disk system KV");
+    ds4_close(s3r0);
 
     // Test 4: Sampled temp=0.72 lossless rejection sampling + suffix drafting enabled.
     reset_e2e_env();

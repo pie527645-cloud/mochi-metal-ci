@@ -174,6 +174,9 @@ public final class VoiceController: NSObject, ObservableObject {
     }
 
     public func feedStreamingSpeech(_ fullVisibleText: String, finished: Bool) {
+        if spokenOffset < 0 || spokenOffset > fullVisibleText.count {
+            spokenOffset = max(0, min(spokenOffset, fullVisibleText.count))
+        }
         guard fullVisibleText.count > spokenOffset else {
             if finished { flushRemainingSpeech(fullVisibleText) }
             return
@@ -196,6 +199,9 @@ public final class VoiceController: NSObject, ObservableObject {
     }
 
     private func flushRemainingSpeech(_ fullVisibleText: String) {
+        if spokenOffset < 0 || spokenOffset > fullVisibleText.count {
+            spokenOffset = max(0, min(spokenOffset, fullVisibleText.count))
+        }
         guard spokenOffset < fullVisibleText.count else { return }
         let startIdx = fullVisibleText.index(fullVisibleText.startIndex, offsetBy: spokenOffset)
         let rem = String(fullVisibleText[startIdx...]).trimmingCharacters(in: .whitespacesAndNewlines)
