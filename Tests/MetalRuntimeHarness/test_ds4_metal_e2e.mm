@@ -1647,6 +1647,9 @@ int main(int argc, char ** argv) {
     std::fprintf(stderr, "test6 ring_unmask_ok=1 pop_oldest_zc_ok=1 cancel_rollback_ok=1\n");
 
     std::fprintf(stderr, "\n=== TEST 7: Qwen4 EP=2 multi-slab GPU parity + wire/frag/dedup/codecs ===\n");
+    if (ws_metallib_path) {
+        setenv("MOCHI_WS_METALLIB_PATH", ws_metallib_path, 1);
+    }
     test_q4_ep2_gpu_and_wire_smoke(fix_dir);
 
     mochi_mtlio_shutdown();

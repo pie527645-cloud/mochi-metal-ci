@@ -50,7 +50,7 @@ public final class PCBridgeServer: ObservableObject {
         if !data.isEmpty {
             data.withUnsafeMutableBytes { raw in
                 if let base = raw.baseAddress {
-                    _ = memset_s(base, raw.count, 0, raw.count)
+                    explicit_bzero(base, raw.count)
                 }
             }
             data.removeAll(keepingCapacity: false)

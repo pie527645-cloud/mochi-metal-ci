@@ -1824,7 +1824,7 @@ MochiDS4Session *ds4_open(
         const uint32_t rd = parse_u32_env("MOCHI_MTLIO_RING_DEPTH", 4U);
         const uint32_t rr = parse_u32_env("MOCHI_MTLIO_RESERVE_SLOTS", 2U);
         const uint32_t sk = parse_u32_env("MOCHI_MTLIO_SLOT_KIB", 1024U);
-        const size_t sb = (sk <= (SIZE_MAX / 1024U)) ? (static_cast<size_t>(sk) * 1024U) : 0U;
+        const size_t sb = (sk <= (UINT32_MAX / 1024U)) ? (static_cast<size_t>(sk) * 1024U) : 0U;
         if (mochi_mtlio_configure_ring_ex(rd, rr, sb) != 0) {
             (void)mochi_mtlio_configure_ring_ex(4U, 2U, 1024U * 1024U); // fail closed
         }

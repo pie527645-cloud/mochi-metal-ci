@@ -264,6 +264,22 @@ int q4_f32_to_f16_vec_checked(const float * src, uint32_t n, uint8_t * dst) {
     return 0;
 }
 
+int q4_unpack_q8_256(const uint8_t * src, uint32_t h, float * dst) {
+    if (!src || !dst || h == 0u || h > MOCHI_Q4EP_MAX_HIDDEN || (h & 255u) != 0u) return -EINVAL;
+    const uint32_t n_blk = h / 256u;
+    const int8_t * qs = reinterpret_cast<const int8_t *>(src);
+    const uint8_t * ds = src + h;
+    for (uint32_t b = 0u; b < n_blk; ++b) {
+        float d = 0.0f;
+        std::memcpy(&d, ds + static_cast<size_t>(b) * 4u, 4u);
+        if (!q4_f32_finite(d)) return -EINVAL;
+        for (uint32_t j = 0u; j < 256u; ++j) {
+            dst[b * 256u + j] = d * static_cast<float>(qs[b * 256u + j]);
+        }
+    }
+    return 0;
+}
+
 int q4_pack_q8_0(const float * src, uint32_t h, uint8_t * dst) {
     if (!src || !dst || h == 0u || h > MOCHI_Q4EP_MAX_HIDDEN || (h & 31u) != 0u) return -EINVAL;
     for (uint32_t i = 0u; i < h; ++i) {
