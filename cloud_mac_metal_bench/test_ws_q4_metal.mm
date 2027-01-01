@@ -16,6 +16,7 @@
 #import <Metal/Metal.h>
 
 #include <mach/mach.h>
+#include <mach/mach_time.h>
 #include <mach/task_info.h>
 #include <mach/vm_map.h>
 #include <mach/vm_purgable.h>
