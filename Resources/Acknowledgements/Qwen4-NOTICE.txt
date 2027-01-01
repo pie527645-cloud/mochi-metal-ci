@@ -1,0 +1,21 @@
+Third-Party Model & Library Attributions
+
+1. Qwen4-35B-A3B
+   Copyright Alibaba Qwen Team
+   License: Apache License 2.0
+   Source: https://huggingface.co/Qwen/Qwen4-35B-A3B
+
+2. Qwen4-35B-A3B-Heretic-NVFP4
+   Heretic uncensored & ModelOpt NVFP4 quantization by yanauto
+   License: Apache License 2.0
+   Source: https://huggingface.co/yanauto/Qwen4-35B-A3B-Heretic-NVFP4
+
+3. Qwen4-35B-A3B-NVFP4
+   NVIDIA ModelOpt NVFP4 quantization by RadixArk
+   License: Apache License 2.0
+   Source: https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4
+
+4. CoreKiwix / libzim / libkiwix
+   Offline ZIM archive engine used for local encyclopedia & documentation lookup
+   License: GNU General Public License v3.0 (GPLv3)
+   Source: https://github.com/kiwix/kiwix-apple

@@ -1,0 +1,496 @@
+import XCTest
+@testable import MochiCore
+
+final class BrainAndParserTests: XCTestCase {
+    func testStreamParserXMLAndJSONToolCallsAndMotion() {
+        let raw = """
+        Checking formulas silently...</think>
+        Here is your animated orbit:
+        ```html
+        <svg viewBox="0 0 100 100"><circle cx="50" cy="50" r="10"/></svg>
+        <script>requestAnimationFrame(() => {});</script>
+        ```
+        <tool_call>
+        <function=search_knowledge>
+        <parameter=query>orbital mechanics</parameter>
+        </function>
+        </tool_call>
+        """
+        let parsed = StreamParser.parse(raw, startedInsideThink: true)
+        XCTAssertEqual(parsed.thinking, "Checking formulas silently...")
+        XCTAssertEqual(parsed.toolCalls.count, 1)
+        XCTAssertEqual(parsed.toolCalls[0].name, "search_knowledge")
+        XCTAssertEqual(parsed.toolCalls[0].arguments["query"], "orbital mechanics")
+        XCTAssertNotNil(parsed.motionHTML)
+        XCTAssertTrue(parsed.motionHTML?.contains("<svg") == true)
+        XCTAssertFalse(parsed.visibleText.contains("<tool_call>"))
+    }
+
+    func testRichBlockParserExtractsSVGAndCodeAndPendingStream() {
+        let msg = """
+        Here is your duck:
+
+        ```svg
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 300">
+          <ellipse cx="160" cy="250" rx="140" ry="40" fill="#5a6b7c"/>
+        </svg>
+        ```
+
+        And sample code:
+
+        ```python
+        print("hello")
+        ```
+        """
+        let blocks = StreamParser.parseBlocks(from: msg, isStreaming: false)
+        XCTAssertTrue(blocks.contains(where: {
+            if case .svg(let code, false) = $0 { return code.contains("viewBox=\"0 0 320 300\"") }
+            return false
+        }))
+        XCTAssertTrue(blocks.contains(where: {
+            if case .code("python", let c) = $0 { return c.contains("print(\"hello\")") }
+            return false
+        }))
+
+        let partial = "Drawing now:\n```svg\n<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\">"
+        let streamBlocks = StreamParser.parseBlocks(from: partial, isStreaming: true)
+        XCTAssertTrue(streamBlocks.contains(where: {
+            if case .pendingDrawing = $0 { return true }
+            return false
+        }))
+    }
+
+    func testStageActionScrubberRemovesRoleplayAndPreservesEmphasis() {
+        let roleplay = """
+        *one ear perks up*
+
+        5.6 tokens per second on an *iPhone*?
+
+        *slow blink*
+
+        *stretches*
+
+        5.6 is *livable*.
+
+        *leans on elbow*
+
+        and yeah, i'm here.
+
+        *flower-pupil eyes half-lidded*
+
+        how hot is the phone getting?
+        """
+        let (clean, count) = Sanitizer.stripStageActions(roleplay)
+        XCTAssertGreaterThanOrEqual(count, 4)
+        XCTAssertFalse(clean.contains("ear perks"))
+        XCTAssertFalse(clean.contains("slow blink"))
+        XCTAssertFalse(clean.contains("stretches"))
+        XCTAssertFalse(clean.contains("leans on elbow"))
+        XCTAssertFalse(clean.contains("half-lidded"))
+        XCTAssertTrue(clean.contains("*iPhone*"))
+        XCTAssertTrue(clean.contains("*livable*"))
+        XCTAssertTrue(clean.contains("how hot is the phone getting?"))
+    }
+
+    func testLatexToUnicodeLeavesCodeAndSVGUntouched() {
+        let raw = "Compute $x^2 + \\alpha$ while keeping ```python\ny = a ^ 2\n``` and `<svg viewBox=\"0 0 10 10\">`."
+        let out = Sanitizer.latexToUnicode(raw)
+        XCTAssertTrue(out.contains("x² + α"))
+        XCTAssertTrue(out.contains("y = a ^ 2"))
+        XCTAssertTrue(out.contains("`<svg viewBox=\"0 0 10 10\">`"))
+    }
+
+    func testMathSandboxEvaluationAndLoopGuard() throws {
+        let res = MathSandbox.evaluate("nCr(10, 3) + factorial(5)")
+        XCTAssertEqual(try res.get(), "240")
+
+        let stat = MathSandbox.evaluate("mean([2, 4, 6, 8])")
+        XCTAssertEqual(try stat.get(), "5")
+
+        let quad = MathSandbox.evaluate("solveQuadratic(1, -5, 6)")
+        XCTAssertEqual(try quad.get(), "[3,2]")
+
+        let blocked = MathSandbox.evaluate("while(true) {}")
+        if case .success = blocked {
+            XCTFail("Expected unbounded loop to be rejected")
+        }
+    }
+
+    func testSanitizerBlocksExternalOriginsAndIframesAndForcesDarkGraphite() {
+        let dirty = #"<iframe src="https://evil.com"></iframe><script src="https://evil.com/x.js"></script><a href="javascript:alert(1)">hi</a><svg viewBox="0 0 20 20"><circle cx="10" cy="10" r="5"/></svg>"#
+        let html = Sanitizer.buildSandboxedMotionHTML(from: dirty)
+        XCTAssertFalse(html.contains("<iframe"))
+        XCTAssertFalse(html.contains("https://evil.com/x.js"))
+        XCTAssertFalse(html.contains("javascript:alert"))
+        XCTAssertTrue(html.contains("Content-Security-Policy"))
+        XCTAssertTrue(html.contains("#121214"))
+        XCTAssertTrue(html.contains("<circle"))
+        XCTAssertEqual(Sanitizer.svgAspectRatio(from: dirty), 1.0)
+    }
+
+    func testSpineTreeFoldedHistoryPreservesTail() {
+        var msgs: [ChatMessage] = []
+        for i in 1...12 {
+            msgs.append(ChatMessage(role: "user", text: "Question #\(i): " + String(repeating: "abc ", count: 350)))
+            msgs.append(ChatMessage(role: "assistant", text: "Answer #\(i): " + String(repeating: "xyz ", count: 350)))
+        }
+        let folded = MemoryStore.foldedHistory(messages: msgs, maxChars: 6000)
+        XCTAssertNotNil(folded.summary)
+        XCTAssertTrue(folded.summary?.contains("[Earlier Context Digest]") == true)
+        XCTAssertGreaterThanOrEqual(folded.tail.count, 4)
+        XCTAssertLessThan(folded.tail.count, msgs.count)
+    }
+
+    func testPromptBuilderStaticPrefixAndBanterAndVaultMemory() {
+        let static1 = PromptBuilder.buildStaticSystemPrompt(
+            identityText: "You are Mochi.",
+            ownerName: "Owner",
+            ownerNote: "Keep answers direct.",
+            webSearchEnabled: false,
+            zimLibraryCount: 11
+        )
+        let static2 = PromptBuilder.buildStaticSystemPrompt(
+            identityText: "You are Mochi.",
+            ownerName: "Owner",
+            ownerNote: "Keep answers direct.",
+            webSearchEnabled: false,
+            zimLibraryCount: 11
+        )
+        XCTAssertEqual(static1, static2)
+        XCTAssertTrue(static1.contains("Keep answers direct."))
+
+        var payload: [String: Any] = [:]
+        MemoryStore.updateCharacterGrowth(trait: "concise", styleNote: "no stage actions", into: &payload)
+        _ = MemoryStore.upsertProject(name: "Mochi iOS", status: "active", nextStep: "verify UI", into: &payload)
+        _ = MemoryStore.learnFact(subject: "Mochi", relation: "runs on", object: "iPhone", into: &payload)
+
+        let growth = MemoryStore.characterGrowth(from: payload)
+        let userTurn = PromptBuilder.composeUserTurn(
+            "check project status",
+            currentDateString: "Wednesday, 2026-12-09",
+            characterGrowth: growth,
+            memoryHits: MemoryStore.searchMemories(query: "Mochi iOS project", in: payload)
+        )
+        XCTAssertTrue(userTurn.contains("no stage actions"))
+        XCTAssertTrue(userTurn.contains("Mochi iOS"))
+
+        XCTAssertTrue(MemoryStore.isPureBanter("test"))
+        XCTAssertTrue(MemoryStore.isPureBanter("hi"))
+        XCTAssertTrue(MemoryStore.isPureBanter("hii"))
+        XCTAssertTrue(MemoryStore.isPureBanter("heyyy"))
+        XCTAssertFalse(MemoryStore.isPureBanter("hii check my notes"))
+        XCTAssertFalse(MemoryStore.isPureBanter("can you draw a duck svg?"))
+    }
+
+    func testFlexibleToolCallParsingAndRecentMemorySummary() {
+        let attrCall = StreamParser.parseToolCallBody("""
+        <function="recall_memories">
+        <parameter name="query">recent notes</parameter>
+        </function>
+        """)
+        XCTAssertEqual(attrCall?.name, "recall_memories")
+        XCTAssertEqual(attrCall?.arguments["query"], "recent notes")
+
+        let quotedKeyCall = StreamParser.parseToolCallBody("""
+        <function=search_knowledge>
+        <parameter="query">dino css</parameter>
+        </function>
+        """)
+        XCTAssertEqual(quotedKeyCall?.name, "search_knowledge")
+        XCTAssertEqual(quotedKeyCall?.arguments["query"], "dino css")
+
+        let zeroArgCall = StreamParser.parseToolCallBody("<function=recall_memories></function>")
+        XCTAssertEqual(zeroArgCall?.name, "recall_memories")
+        XCTAssertEqual(zeroArgCall?.arguments, [:])
+
+        let jsonStrArgsCall = StreamParser.parseToolCallBody(#"{"name":"recall_memories","arguments":"{\"topic\":\"dino.html\"}"}"#)
+        XCTAssertEqual(jsonStrArgsCall?.name, "recall_memories")
+        XCTAssertEqual(jsonStrArgsCall?.arguments["topic"], "dino.html")
+
+        var payload: [String: Any] = [:]
+        _ = MemoryStore.upsertProject(name: "dino.html split", status: "active", nextStep: "separate css", into: &payload)
+        MemoryStore.appendNote("*ears perk up* owner likes concise replies", into: &payload)
+        payload["episodes"] = [["summary": "*tail flick* checked clock wed dec 9"]]
+        _ = MemoryStore.learnFact(subject: "Mochi", relation: "lives on", object: "iPhone", into: &payload)
+
+        let recent = MemoryStore.recentSummary(from: payload, limit: 8)
+        XCTAssertEqual(recent.count, 4)
+        XCTAssertTrue(recent.contains(where: { $0.source == "project" && $0.text.contains("dino.html split") }))
+        XCTAssertTrue(recent.contains(where: { $0.source == "note" && !$0.text.contains("ears perk") }))
+        XCTAssertTrue(recent.contains(where: { $0.source == "memory" && !$0.text.contains("tail flick") }))
+        XCTAssertTrue(recent.contains(where: { $0.source == "fact" && $0.text.contains("Mochi lives on iPhone") }))
+
+        var msgs: [ChatMessage] = []
+        for i in 1...8 {
+            msgs.append(ChatMessage(role: "user", text: "Turn \(i) " + String(repeating: "hello ", count: 140)))
+            msgs.append(ChatMessage(role: "assistant", text: "Reply \(i) " + String(repeating: "world ", count: 140)))
+        }
+        let tight = MemoryStore.foldedHistory(messages: msgs, maxChars: 3000, minKept: 2)
+        XCTAssertNotNil(tight.summary)
+        XCTAssertGreaterThanOrEqual(tight.tail.count, 2)
+        XCTAssertLessThan(tight.tail.count, 6)
+    }
+
+    func testModelManifestValidation() throws {
+        let json = """
+        {
+          "schema": 1,
+          "family": "qwen4-heretic",
+          "name": "Qwen4-35B-A3B-Heretic (NVFP4)",
+          "folder": "Qwen4-35B-A3B-Heretic-NVFP4",
+          "repo": "yanauto/Qwen4-35B-A3B-Heretic-NVFP4",
+          "revision": "839340506dfd0123456789abcdef0123456789ab",
+          "license": {"id": "apache-2.0", "name": "Apache License 2.0", "url": "https://www.apache.org/licenses/LICENSE-2.0"},
+          "attribution": ["Qwen4"],
+          "totalBytes": 1024,
+          "files": [{"path": "config.json", "size": 1024, "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}],
+          "copies": []
+        }
+        """
+        let m = try JSONDecoder().decode(ModelManifest.self, from: Data(json.utf8))
+        try m.validate()
+        XCTAssertEqual(
+            m.downloadURL(for: m.files[0])?.absoluteString,
+            "https://huggingface.co/yanauto/Qwen4-35B-A3B-Heretic-NVFP4/resolve/839340506dfd0123456789abcdef0123456789ab/config.json"
+        )
+    }
+
+    func testStaticPromptInvarianceAcrossVolatileFlags() {
+        let s1 = PromptBuilder.buildStaticSystemPrompt(
+            identityText: "You are Mochi.",
+            ownerName: "Owner",
+            ownerNote: "Be direct.",
+            webSearchEnabled: false,
+            zimLibraryCount: 0
+        )
+        let s2 = PromptBuilder.buildStaticSystemPrompt(
+            identityText: "You are Mochi.",
+            ownerName: "Owner",
+            ownerNote: "Be direct.",
+            webSearchEnabled: true,
+            zimLibraryCount: 11
+        )
+        XCTAssertEqual(s1, s2, "Static system prompt must not change across async ZIM scan or web toggle")
+        XCTAssertTrue(s1.contains("files("))
+        XCTAssertTrue(s1.contains("recall_memories("))
+        XCTAssertTrue(s1.contains("diary("))
+        XCTAssertTrue(s1.contains("search_knowledge("))
+        XCTAssertTrue(s1.contains("web_search("))
+        XCTAssertFalse(s1.contains("self_state("))
+        XCTAssertFalse(s1.contains("manage_memory("))
+        XCTAssertFalse(s1.contains("eval_math("))
+        XCTAssertFalse(s1.contains("run_js("))
+        XCTAssertFalse(s1.contains("pc("))
+    }
+
+    func testStreamParserPreservesIndentationLiteralCloseTagAndDetectsUnclosedToolCall() {
+        let raw = """
+        Here is your file:
+        <tool_call>
+        <function=files>
+        <parameter=action>write</parameter>
+        <parameter=path>notes/demo.txt</parameter>
+        <parameter=content>
+            indented line
+        literal </parameter> tag inside content
+        final line
+        </parameter>
+        </function>
+        </tool_call>
+        """
+        let parsed = StreamParser.parse(raw, startedInsideThink: false)
+        XCTAssertFalse(parsed.hasUnclosedToolCall)
+        XCTAssertEqual(parsed.toolCalls.count, 1)
+        let content = parsed.toolCalls[0].arguments["content"] ?? ""
+        XCTAssertTrue(content.hasPrefix("    indented line"), "Leading indentation must be preserved: \(content)")
+        XCTAssertTrue(content.contains("literal </parameter> tag inside content"), "Literal </parameter> must survive")
+
+        let truncated = "Starting work.\n<tool_call>\n<function=files>\n<parameter=action>write</parameter>\n<parameter=content>partial"
+        let pTrunc = StreamParser.parse(truncated, startedInsideThink: false)
+        XCTAssertTrue(pTrunc.hasUnclosedToolCall)
+        XCTAssertTrue(pTrunc.toolCalls.isEmpty)
+        XCTAssertEqual(pTrunc.visibleText, "Starting work.")
+    }
+
+    func testWorkspaceStoreJailNamingSoftDeleteEditAndSearch() throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("mochi_ws_test_\(UUID().uuidString)")
+        let outside = FileManager.default.temporaryDirectory.appendingPathComponent("mochi_outside_\(UUID().uuidString).txt")
+        defer {
+            try? FileManager.default.removeItem(at: tmp)
+            try? FileManager.default.removeItem(at: outside)
+        }
+        try Data("secret".utf8).write(to: outside)
+        let ws = WorkspaceStore(rootURL: tmp)
+
+        _ = try ws.writeFile(path: "dino/index.html", content: "<html>\n  <body>Dino</body>\n</html>\n")
+        let readBack = try ws.readFile(path: "dino/index.html", startLine: 1, endLine: 3)
+        XCTAssertTrue(readBack.contains("2:   <body>Dino</body>"))
+
+        _ = try ws.editFile(path: "dino/index.html", oldText: "<body>Dino</body>", newText: "<body>Mochi Dino</body>")
+        XCTAssertTrue(try ws.readRawText(path: "dino/index.html").contains("Mochi Dino"))
+
+        // Ambiguous edit must fail cleanly.
+        _ = try ws.writeFile(path: "dup.txt", content: "foo\nfoo\n")
+        XCTAssertThrowsError(try ws.editFile(path: "dup.txt", oldText: "foo", newText: "bar"))
+
+        // Search finds edited content.
+        let searchHits = try ws.searchFiles(query: "Mochi Dino")
+        XCTAssertTrue(searchHits.contains("dino/index.html:2:"))
+
+        // Path traversal, Windows reserved names, and case collisions must fail.
+        XCTAssertThrowsError(try ws.readFile(path: "../secret.txt"))
+        XCTAssertThrowsError(try ws.writeFile(path: "/etc/passwd", content: "nope"))
+        XCTAssertThrowsError(try ws.writeFile(path: "CON.txt", content: "nope"))
+        XCTAssertThrowsError(try ws.writeFile(path: "bad?.txt", content: "nope"))
+        XCTAssertThrowsError(try ws.writeFile(path: "DUP.TXT", content: "collision"))
+
+        // Symlink escape must be rejected.
+        let symURL = tmp.appendingPathComponent("escape.txt")
+        try FileManager.default.createSymbolicLink(at: symURL, withDestinationURL: outside)
+        XCTAssertThrowsError(try ws.readFile(path: "escape.txt"))
+
+        // Soft delete moves into .trash without leaving file in listing.
+        _ = try ws.deleteFile(path: "dup.txt")
+        XCTAssertFalse(ws.listFilesSummary().contains("dup.txt"))
+        let trashContents = try FileManager.default.contentsOfDirectory(atPath: tmp.appendingPathComponent(".trash").path)
+        XCTAssertEqual(trashContents.count, 1)
+    }
+
+    func testSelfStateMemoryManagementDiaryAndTombstones() {
+        var payload: [String: Any] = MochiVault.defaultPayload()
+        XCTAssertFalse(MemoryStore.isPureBanter("iwi"), "Legacy nickname must not be filtered as banter")
+
+        // Traits: add, replace, remove, tombstone, and no silent eviction at cap.
+        let addRes = MemoryStore.manageSelfState(action: "add", field: "trait", value: "dry humor first, answer straight", into: &payload)
+        XCTAssertTrue(addRes.contains("Added"))
+        let longStyle = String(repeating: "direct tone; ", count: 30)
+        _ = MemoryStore.manageSelfState(action: "set_style", field: "style_note", value: longStyle, into: &payload)
+        XCTAssertGreaterThan(MemoryStore.characterGrowth(from: payload).selfStyleNote.count, 250)
+
+        let repRes = MemoryStore.manageSelfState(action: "replace", field: "trait", value: "answer first then joke", index: 0, into: &payload)
+        XCTAssertTrue(repRes.contains("Replaced"))
+        let tombs = (payload["sync_tombstones"] as? [[String: Any]]) ?? []
+        XCTAssertTrue(tombs.contains(where: { ($0["kind"] as? String) == "trait" }))
+
+        // Diary uses dict `journals` keyed by YYYY-MM-DD and is searchable.
+        _ = MemoryStore.manageDiary(action: "write", date: "2026-12-10", entry: "Split dino.html and fixed speed.", into: &payload)
+        let readDiary = MemoryStore.manageDiary(action: "read", date: "2026-12-10", into: &payload)
+        XCTAssertTrue(readDiary.contains("Split dino.html"))
+        let diaryHits = MemoryStore.searchMemories(query: "dino.html fixed speed", in: payload)
+        XCTAssertTrue(diaryHits.contains(where: { $0.source == "diary:2026-12-10" }))
+
+        // Memory stale filtering and physical delete with tombstones.
+        MemoryStore.appendNote("stale claim about no tools", into: &payload)
+        MemoryStore.appendNote("current note about workspace freedom", into: &payload)
+        let listed = MemoryStore.manageMemory(action: "list", kind: "note", into: &payload)
+        XCTAssertTrue(listed.contains("n_"))
+        _ = MemoryStore.manageMemory(action: "mark_stale", kind: "note", query: "no tools", reason: "outdated", into: &payload)
+        let hitsAfterStale = MemoryStore.searchMemories(query: "no tools", in: payload)
+        XCTAssertTrue(hitsAfterStale.isEmpty, "Stale notes must be excluded from retrieval")
+        _ = MemoryStore.manageMemory(action: "delete", kind: "note", query: "no tools", into: &payload)
+        let tombsAfterDel = (payload["sync_tombstones"] as? [[String: Any]]) ?? []
+        XCTAssertTrue(tombsAfterDel.contains(where: { ($0["kind"] as? String) == "note" }))
+    }
+
+    func testPlaybooksDeepReasoningDetectionAndPCGateHeuristics() {
+        var payload: [String: Any] = MochiVault.defaultPayload()
+
+        // Save, list, recall, mark stale, restore, and delete verified playbooks.
+        let saveRes = MemoryStore.manageMemory(
+            action: "save_playbook",
+            kind: "playbook",
+            text: "When debugging Metal shader NaN outputs, replace metal::sign() with explicit branch selection and compare CPU vs GPU.",
+            reason: "metal",
+            into: &payload
+        )
+        XCTAssertTrue(saveRes.contains("pb_"))
+
+        let listed = MemoryStore.manageMemory(action: "list", kind: "playbook", into: &payload)
+        XCTAssertTrue(listed.contains("(playbook #metal)"))
+
+        let recalled = MemoryStore.searchMemories(query: "Metal shader sign NaN", in: payload)
+        XCTAssertTrue(recalled.contains(where: { $0.source == "playbook" && $0.text.contains("metal::sign") }))
+
+        _ = MemoryStore.manageMemory(action: "mark_stale", kind: "playbook", query: "metal::sign", reason: "fixed upstream", into: &payload)
+        XCTAssertTrue(MemoryStore.searchMemories(query: "Metal shader sign NaN", in: payload).isEmpty)
+
+        _ = MemoryStore.manageMemory(action: "restore", kind: "playbook", query: "metal::sign", into: &payload)
+        XCTAssertFalse(MemoryStore.searchMemories(query: "Metal shader sign NaN", in: payload).isEmpty)
+
+        _ = MemoryStore.manageMemory(action: "delete", kind: "playbook", query: "metal::sign", into: &payload)
+        XCTAssertTrue(MemoryStore.searchMemories(query: "Metal shader sign NaN", in: payload).isEmpty)
+
+        // Structural deep prompt detection stays off for casual/emotional text and activates on code/math/list asks.
+        XCTAssertFalse(MemoryStore.isStructuredDeepPrompt("hi"))
+        XCTAssertFalse(MemoryStore.isStructuredDeepPrompt("good night mochi"))
+        XCTAssertFalse(MemoryStore.isStructuredDeepPrompt("today was slow, what's the plan for dinner?"))
+        XCTAssertFalse(MemoryStore.isStructuredDeepPrompt("Long day today.\nI am tired.\nJust wanted to talk.\nHow are you?"))
+        XCTAssertFalse(MemoryStore.isStructuredDeepPrompt(String(repeating: "feeling pretty tired today ", count: 10) + "?"))
+        XCTAssertTrue(MemoryStore.isStructuredDeepPrompt("```js\nconst x = 1;\n```"))
+        XCTAssertTrue(MemoryStore.isStructuredDeepPrompt("1. Check cache\n2. Measure latency\n3. Compare hits\n4. Report"))
+        XCTAssertTrue(MemoryStore.isStructuredDeepPrompt(String(repeating: "x = f(y); analyze ", count: 12) + "?"))
+
+        // Deep reasoning guidance appends only on user turn and never alters static system prompt.
+        let baseSys = PromptBuilder.buildStaticSystemPrompt(identityText: "You are Mochi.", ownerName: nil, ownerNote: nil)
+        XCTAssertFalse(baseSys.contains("save_playbook"))
+        let casualTurn = PromptBuilder.composeUserTurn("hi mochi", deepReasoning: false)
+        XCTAssertFalse(casualTurn.contains("Autonomous problem-solving guidance"))
+        let deepTurn = PromptBuilder.composeUserTurn("audit this algorithm for edge cases", deepReasoning: true)
+        XCTAssertTrue(deepTurn.contains("Autonomous problem-solving guidance"))
+        XCTAssertTrue(deepTurn.contains("3 genuinely distinct angles"))
+    }
+
+    func testThinkBudgetTrackerEnforcesCapAndStopsAfterCloseTag() {
+        // Disabled tracker never triggers.
+        var disabled = ThinkBudgetTracker(budgetPieces: 0)
+        for _ in 0..<20 {
+            XCTAssertFalse(disabled.observePiece("still thinking "))
+        }
+        XCTAssertFalse(disabled.triggered)
+
+        // Open think block triggers right on the configured piece budget.
+        var open = ThinkBudgetTracker(budgetPieces: 4)
+        XCTAssertFalse(open.observePiece("step 1 "))
+        XCTAssertFalse(open.observePiece("step 2 "))
+        XCTAssertFalse(open.observePiece("step 3 "))
+        XCTAssertTrue(open.observePiece("step 4 "))
+        XCTAssertTrue(open.triggered)
+        XCTAssertFalse(open.closedThink)
+
+        // Closing </think> split across piece boundaries disarms the budget permanently.
+        var closed = ThinkBudgetTracker(budgetPieces: 4)
+        XCTAssertFalse(closed.observePiece("draft </thi"))
+        XCTAssertFalse(closed.observePiece("nk> final answer"))
+        XCTAssertTrue(closed.closedThink)
+        for _ in 0..<10 {
+            XCTAssertFalse(closed.observePiece("more visible answer "))
+        }
+        XCTAssertFalse(closed.triggered)
+    }
+
+    func testUncappedAutonomyDefaultsAndSelfStateParity() {
+        let defPayload = MochiVault.defaultPayload()
+        let pc = defPayload["pc_settings"] as? [String: Any]
+        XCTAssertEqual(pc?["allow_bg_study"] as? Bool, true)
+        let st = defPayload["state"] as? [String: Any]
+        let loop = st?["life_loop"] as? [String: Any]
+        XCTAssertEqual(loop?["enabled"] as? Bool, true)
+        XCTAssertEqual(loop?["interval_sec"] as? Int, 300)
+
+        var payload = MochiVault.defaultPayload()
+        for i in 0..<20 {
+            let res = MemoryStore.manageSelfState(action: "add", field: "opinion", value: "Genuine opinion #\(i)", into: &payload)
+            XCTAssertTrue(res.contains("Added"), "Opinion #\(i) should not hit tight cap: \(res)")
+        }
+        XCTAssertEqual(MemoryStore.characterGrowth(from: payload).formedOpinions.count, 20)
+
+        let longDiary = String(repeating: "Detailed reflection sentence. ", count: 300)
+        _ = MemoryStore.manageDiary(action: "write", date: "2026-12-12", entry: longDiary, into: &payload)
+        XCTAssertTrue(MemoryStore.manageDiary(action: "read", date: "2026-12-12", into: &payload).count >= longDiary.count)
+
+        let deepTurn = PromptBuilder.composeUserTurn("analyze this", deepReasoning: true)
+        XCTAssertFalse(deepTurn.contains("up to 16 tool rounds"))
+        XCTAssertGreaterThanOrEqual(WorkspaceStore.maxSingleWriteBytes, 512 * 1024)
+        XCTAssertGreaterThanOrEqual(WorkspaceStore.maxReadPageChars, 16_384)
+    }
+}

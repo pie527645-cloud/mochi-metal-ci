@@ -1,0 +1,1568 @@
+#import "MochiMetalIOBridge.h"
+#include "llama.h"
+
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#import <TargetConditionals.h>
+#import <fcntl.h>
+#import <mach/mach.h>
+#import <sys/stat.h>
+#import <unistd.h>
+#if TARGET_OS_IPHONE
+#import <os/proc.h>
+#endif
+
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <condition_variable>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace {
+
+constexpr size_t kPageAlign = 4096;
+// Real DS-1214 IQ1_M tensor slice (4 KiB-aligned: 630 * 4096 B = 2.461 MiB; 15/120 routed tensors).
+// Note: 83/120 are IQ1_S (2,304,000 B), 20/120 IQ2_XXS (3,041,280 B), 2/120 IQ2_S (3,778,560 B).
+constexpr size_t kBenchChunkBytes = 2580480;
+// Default 4 MiB per staging slot covers max DS-1214 expert slice (3,778,560 B + <= 8,192 B 4 KiB align pad).
+// Qwen4-35B-A3B configures 48 x 1 MiB = 48 MiB via mochi_mtlio_configure_ring_ex() so >28 cold misses/kind never overflow.
+constexpr size_t kDefaultStagingSlotBytes = 4 * 1024 * 1024;
+constexpr size_t kMinStagingSlotBytes = 256 * 1024;
+constexpr size_t kMaxStagingSlotBytes = 4 * 1024 * 1024;
+constexpr size_t kMaxTotalRingBytes = 64 * 1024 * 1024;
+constexpr size_t kDefaultStagingSlots = 8;
+constexpr size_t kMinStagingSlots = 4;
+constexpr size_t kMaxStagingSlots = 64;
+// Default reserve of min(4, ringDepth / 2) foreground sync slots so async prefetch never starves reads.
+constexpr size_t kDefaultMinSyncReserveSlots = 4;
+// Merge adjacent/overlapping 4 KiB-aligned extents from the same shard when the gap <= 64 KiB and total <= slotBytes.
+constexpr uint64_t kCoalesceGapBytes = 64 * 1024;
+constexpr int32_t kMaxAsyncTickets = 16;
+
+// Deadlock-free completion fence signaled solely from MetalIO addCompletedHandler.
+// The completion block never locks MTLIOState::mu or touches shared ring state.
+struct CompletionFence {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::atomic<bool> done{false};
+    std::atomic<bool> ok{false};
+
+    void signal(bool succeeded) {
+        ok.store(succeeded, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            done.store(true, std::memory_order_release);
+        }
+        cv.notify_all();
+    }
+
+    bool wait_ok() {
+        if (!done.load(std::memory_order_acquire)) {
+            std::unique_lock<std::mutex> lk(mu);
+            cv.wait(lk, [this]() { return done.load(std::memory_order_acquire); });
+        }
+        return ok.load(std::memory_order_acquire);
+    }
+};
+
+struct PrefetchEntry {
+    std::string path;
+    uint64_t reqOff = 0;
+    size_t reqLen = 0;
+    uint64_t alignedOff = 0;
+    size_t headPad = 0;
+    size_t alignedLen = 0;
+    size_t slotIdx = SIZE_MAX;
+    id cb = nil;
+    std::shared_ptr<CompletionFence> fence;
+    uint64_t stamp = 0;
+    bool inUse = false;
+};
+
+struct BatchReq {
+    const char * path = nullptr;
+    uint64_t off = 0;
+    void * dst = nullptr;
+    size_t len = 0;
+};
+
+struct CoalescedOp {
+    std::string path;
+    uint64_t alignedOff = 0;
+    size_t alignedLen = 0;
+    std::vector<size_t> reqIndices;
+};
+
+struct AsyncTicket {
+    bool active = false;
+    std::vector<BatchReq> reqs;
+    std::vector<std::string> pathOwned;
+    std::vector<CoalescedOp> ops;
+    struct BoundOp {
+        size_t opIdx = 0;
+        size_t slotIdx = SIZE_MAX;
+        id<MTLBuffer> buf = nil;
+        id cb = nil;
+        std::shared_ptr<CompletionFence> fence;
+    };
+    std::vector<BoundOp> bound;
+};
+
+struct MTLIOState {
+    std::mutex mu;
+    bool initialized = false;
+    bool ringConfigured = false;
+    size_t ringDepth = kDefaultStagingSlots;
+    size_t slotBytes = kDefaultStagingSlotBytes;
+    size_t reserveSyncSlots = kDefaultMinSyncReserveSlots;
+    id<MTLDevice> device = nil;
+    id ioQueue = nil;
+    std::unordered_map<std::string, id> handles;
+    std::unordered_map<std::string, uint64_t> fileSizes;
+    std::unordered_map<std::string, int> nocacheFds;
+    std::vector<id<MTLBuffer>> stagingPool;
+    std::vector<bool> slotBusy;
+    std::vector<PrefetchEntry> prefetchRing;
+    uint64_t prefetchClock = 0;
+    AsyncTicket tickets[kMaxAsyncTickets];
+    std::condition_variable slotCV;
+};
+
+size_t clamp_ring_depth(size_t depth) {
+    return std::clamp<size_t>(depth, kMinStagingSlots, kMaxStagingSlots);
+}
+
+size_t clamp_reserve_slots(size_t ringDepth, size_t reqReserve) {
+    const size_t maxReserve = std::max<size_t>(1, ringDepth / 2);
+    const size_t raw = (reqReserve == 0) ? std::min<size_t>(kDefaultMinSyncReserveSlots, maxReserve) : reqReserve;
+    return std::clamp<size_t>(raw, 1, maxReserve);
+}
+
+bool parse_env_size(const char * name, size_t * outVal) {
+    const char * env = std::getenv(name);
+    if (!env || env[0] == '\0') return false;
+    char * endp = nullptr;
+    errno = 0;
+    unsigned long v = std::strtoul(env, &endp, 10);
+    if (errno != 0 || endp == env || *endp != '\0') return false;
+    *outVal = static_cast<size_t>(v);
+    return true;
+}
+
+void apply_env_ring_config(MTLIOState & s) {
+    size_t depth = kDefaultStagingSlots;
+    (void)parse_env_size("MOCHI_MTLIO_RING_DEPTH", &depth);
+    size_t slotB = kDefaultStagingSlotBytes;
+    size_t slotKiB = 0;
+    if (parse_env_size("MOCHI_MTLIO_SLOT_KIB", &slotKiB) && slotKiB > 0) {
+        slotB = std::clamp<size_t>(slotKiB * 1024, kMinStagingSlotBytes, kMaxStagingSlotBytes);
+        slotB = (slotB + kPageAlign - 1) & ~(kPageAlign - 1);
+    }
+    const size_t maxDepthForCap = std::max<size_t>(kMinStagingSlots, kMaxTotalRingBytes / slotB);
+    s.slotBytes = slotB;
+    s.ringDepth = std::min(clamp_ring_depth(depth), maxDepthForCap);
+    size_t reserve = 0;
+    (void)parse_env_size("MOCHI_MTLIO_RESERVE_SLOTS", &reserve);
+    s.reserveSyncSlots = clamp_reserve_slots(s.ringDepth, reserve);
+}
+
+void rebuild_staging_pool_locked(MTLIOState & s) {
+    s.stagingPool.clear();
+    s.slotBusy.clear();
+    if (!s.device || !s.ioQueue) return;
+    s.stagingPool.reserve(s.ringDepth);
+    for (size_t i = 0; i < s.ringDepth; ++i) {
+        id<MTLBuffer> buf = [s.device newBufferWithLength:s.slotBytes
+                                                  options:MTLResourceStorageModeShared];
+        if (buf) {
+            s.stagingPool.push_back(buf);
+        }
+    }
+    s.slotBusy.assign(s.stagingPool.size(), false);
+}
+
+#if !TARGET_OS_SIMULATOR
+API_AVAILABLE(ios(16.0), macos(13.0))
+std::shared_ptr<CompletionFence> attach_fence(id<MTLIOCommandBuffer> cb) {
+    std::shared_ptr<CompletionFence> fence = std::make_shared<CompletionFence>();
+    if (!cb) {
+        fence->signal(false);
+        return fence;
+    }
+    [cb addCompletedHandler:^(id<MTLIOCommandBuffer> done) {
+        const bool ok = (done != nil && done.status == MTLIOStatusComplete && done.error == nil);
+        fence->signal(ok);
+    }];
+    return fence;
+}
+#endif
+
+MTLIOState & state() {
+    static MTLIOState s;
+    return s;
+}
+
+uint8_t current_thermal_u8() {
+    switch (NSProcessInfo.processInfo.thermalState) {
+        case NSProcessInfoThermalStateNominal:  return 0;
+        case NSProcessInfoThermalStateFair:     return 1;
+        case NSProcessInfoThermalStateSerious:  return 2;
+        case NSProcessInfoThermalStateCritical: return 3;
+        default:                                return 3;
+    }
+}
+
+id get_or_open_io_handle(MTLIOState & s, const std::string & path, uint64_t * out_size = nullptr) {
+    auto it = s.handles.find(path);
+    if (it != s.handles.end()) {
+        if (out_size) {
+            auto sit = s.fileSizes.find(path);
+            *out_size = (sit != s.fileSizes.end()) ? sit->second : 0;
+        }
+        return it->second;
+    }
+    if (!s.device || !s.ioQueue) {
+        return nil;
+    }
+#if !TARGET_OS_SIMULATOR
+    if (@available(iOS 16.0, macOS 13.0, *)) {
+        @autoreleasepool {
+            NSString * nsPath = [NSString stringWithUTF8String:path.c_str()];
+            NSURL * url = [NSURL fileURLWithPath:nsPath];
+            NSError * err = nil;
+            id<MTLIOFileHandle> h = [s.device newIOFileHandleWithURL:url error:&err];
+            if (!h || err != nil) {
+                return nil;
+            }
+            uint64_t fsz = 0;
+            struct stat st{};
+            if (stat(path.c_str(), &st) == 0 && st.st_size > 0) {
+                fsz = static_cast<uint64_t>(st.st_size);
+            }
+            s.handles.emplace(path, h);
+            s.fileSizes.emplace(path, fsz);
+            if (out_size) *out_size = fsz;
+            return h;
+        }
+    }
+#endif
+    return nil;
+}
+
+int get_or_open_nocache_fd(MTLIOState & s, const std::string & path) {
+    auto it = s.nocacheFds.find(path);
+    if (it != s.nocacheFds.end()) {
+        return it->second;
+    }
+    int fd = open(path.c_str(), O_RDONLY);
+    if (fd >= 0) {
+        fcntl(fd, F_NOCACHE, 1);
+        fcntl(fd, F_RDAHEAD, 0);
+        s.nocacheFds.emplace(path, fd);
+    }
+    return fd;
+}
+
+bool align_extent_4k(
+    uint64_t file_offset,
+    size_t nbytes,
+    uint64_t file_size,
+    uint64_t * out_aoff,
+    size_t * out_head,
+    size_t * out_alen
+) {
+    if (nbytes == 0) return false;
+    if (file_size > 0 && (file_offset >= file_size || nbytes > file_size - file_offset)) {
+        return false;
+    }
+    const uint64_t mask = static_cast<uint64_t>(kPageAlign) - 1ULL;
+    const uint64_t aoff = file_offset & ~mask;
+    const size_t head = static_cast<size_t>(file_offset - aoff);
+    uint64_t alen = (static_cast<uint64_t>(head) + static_cast<uint64_t>(nbytes) + mask) & ~mask;
+    if (file_size > 0 && aoff + alen > file_size) {
+        alen = file_size - aoff;
+    }
+    *out_aoff = aoff;
+    *out_head = head;
+    *out_alen = static_cast<size_t>(alen);
+    return true;
+}
+
+std::vector<CoalescedOp> build_coalesced_ops(
+    const std::vector<BatchReq> & reqs,
+    const std::vector<uint64_t> & reqFileSizes,
+    size_t maxOpBytes
+) {
+    std::vector<CoalescedOp> ops;
+    for (size_t i = 0; i < reqs.size(); ++i) {
+        uint64_t aoff = reqs[i].off;
+        size_t head = 0;
+        size_t alen = reqs[i].len;
+        if (!align_extent_4k(reqs[i].off, reqs[i].len, reqFileSizes[i], &aoff, &head, &alen)) {
+            alen = reqs[i].len;
+            aoff = reqs[i].off;
+        }
+        if (!ops.empty() && ops.back().path == reqs[i].path && alen <= maxOpBytes) {
+            CoalescedOp & prev = ops.back();
+            const uint64_t prevEnd = prev.alignedOff + prev.alignedLen;
+            const uint64_t newEnd = std::max<uint64_t>(prevEnd, aoff + alen);
+            const bool closeEnough = (aoff <= prevEnd + kCoalesceGapBytes);
+            if (closeEnough && (newEnd - prev.alignedOff) <= maxOpBytes) {
+                prev.alignedLen = static_cast<size_t>(newEnd - prev.alignedOff);
+                prev.reqIndices.push_back(i);
+                continue;
+            }
+        }
+        CoalescedOp op;
+        op.path = reqs[i].path;
+        op.alignedOff = aoff;
+        op.alignedLen = alen;
+        op.reqIndices.push_back(i);
+        ops.push_back(std::move(op));
+    }
+    return ops;
+}
+
+int32_t pread_nocache_fallback(const char * path, uint64_t off, void * dst, size_t nbytes) {
+    int fd = -1;
+    {
+        MTLIOState & s = state();
+        std::lock_guard<std::mutex> lk(s.mu);
+        fd = get_or_open_nocache_fd(s, path);
+    }
+    if (fd < 0) {
+        return -1;
+    }
+    uint8_t * out = static_cast<uint8_t *>(dst);
+    size_t got = 0;
+    while (got < nbytes) {
+        ssize_t r = pread(fd, out + got, nbytes - got, static_cast<off_t>(off + got));
+        if (r > 0) {
+            got += static_cast<size_t>(r);
+        } else if (r < 0 && errno == EINTR) {
+            continue;
+        } else {
+            return -2;
+        }
+    }
+    return 0;
+}
+
+// Adapter matching tandem.cpp llama_moe_apple_io_read_fn signature
+int llama_apple_io_callback(const char * path, uint64_t off, void * dst, size_t nbytes) {
+    return static_cast<int>(mochi_mtlio_read_chunk(path, off, dst, nbytes));
+}
+
+int llama_apple_io_batch_callback(
+    const char * const * paths,
+    const uint64_t * offsets,
+    void * const * dsts,
+    const size_t * lengths,
+    int32_t count
+) {
+    return static_cast<int>(mochi_mtlio_read_batch(paths, offsets, dsts, lengths, count));
+}
+
+int llama_apple_io_prefetch_callback(
+    const char * const * paths,
+    const uint64_t * offsets,
+    const size_t * lengths,
+    int32_t count
+) {
+    return static_cast<int>(mochi_mtlio_prefetch_multi_async(paths, offsets, lengths, count));
+}
+
+// Per-chunk Metal-native purgeable Tier-2 callbacks (setPurgeableState).
+// Note: Cloud Mac XNU probe (#9) showed drop=0.0 under zero pressure; callers gate allocation
+// strictly via LLAMA_MOE_TIER2_MIB and os_proc_available_memory() pressure checks.
+void * llama_apple_t2_alloc(size_t bytes) {
+    if (bytes == 0) return nullptr;
+    id<MTLDevice> dev = nil;
+    {
+        MTLIOState & s = state();
+        std::lock_guard<std::mutex> lk(s.mu);
+        dev = s.device;
+    }
+    if (!dev) return nullptr;
+    @autoreleasepool {
+        id<MTLBuffer> buf = [dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        if (!buf) return nullptr;
+        [buf setPurgeableState:MTLPurgeableStateNonVolatile];
+        return (__bridge_retained void *)buf;
+    }
+}
+
+void llama_apple_t2_free(void * handle) {
+    if (!handle) return;
+    @autoreleasepool {
+        id<MTLBuffer> buf = (__bridge_transfer id<MTLBuffer>)handle;
+        (void)buf;
+    }
+}
+
+void * llama_apple_t2_ptr(void * handle) {
+    if (!handle) return nullptr;
+    id<MTLBuffer> buf = (__bridge id<MTLBuffer>)handle;
+    return buf.contents;
+}
+
+int llama_apple_t2_set_volatile(void * handle) {
+    if (!handle) return -1;
+    id<MTLBuffer> buf = (__bridge id<MTLBuffer>)handle;
+    MTLPurgeableState prev = [buf setPurgeableState:MTLPurgeableStateVolatile];
+    return (prev == MTLPurgeableStateEmpty) ? 1 : 0;
+}
+
+int llama_apple_t2_acquire_nonvolatile(void * handle) {
+    if (!handle) return -1;
+    id<MTLBuffer> buf = (__bridge id<MTLBuffer>)handle;
+    MTLPurgeableState prev = [buf setPurgeableState:MTLPurgeableStateNonVolatile];
+    return (prev == MTLPurgeableStateEmpty) ? 1 : 0;
+}
+
+const llama_moe_apple_purgeable_ops kAppleT2Ops = {
+    llama_apple_t2_alloc,
+    llama_apple_t2_free,
+    llama_apple_t2_ptr,
+    llama_apple_t2_set_volatile,
+    llama_apple_t2_acquire_nonvolatile,
+};
+
+}  // namespace
+
+extern "C" {
+
+void mochi_mtlio_snapshot_telemetry(
+    uint32_t * avail_jetsam_mib_out,
+    uint32_t * phys_footprint_mib_out,
+    uint8_t  * thermal_state_out
+) {
+    task_vm_info_data_t vmInfo{};
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    uint32_t footMiB = 0;
+    if (task_info(mach_task_self_, TASK_VM_INFO, reinterpret_cast<task_info_t>(&vmInfo), &count) == KERN_SUCCESS) {
+        footMiB = static_cast<uint32_t>(vmInfo.phys_footprint / (1024ULL * 1024ULL));
+    }
+    uint32_t availMiB = 0;
+#if TARGET_OS_IPHONE
+    availMiB = static_cast<uint32_t>(os_proc_available_memory() / (1024ULL * 1024ULL));
+#else
+    availMiB = static_cast<uint32_t>(NSProcessInfo.processInfo.physicalMemory / (1024ULL * 1024ULL));
+#endif
+    if (avail_jetsam_mib_out)   *avail_jetsam_mib_out   = availMiB;
+    if (phys_footprint_mib_out) *phys_footprint_mib_out = footMiB;
+    if (thermal_state_out)      *thermal_state_out      = current_thermal_u8();
+}
+
+int32_t mochi_mtlio_configure_ring_ex(uint32_t ring_depth, uint32_t reserve_sync_slots, size_t slot_bytes) {
+    if (ring_depth < kMinStagingSlots || ring_depth > kMaxStagingSlots) {
+        return -1;
+    }
+    if (slot_bytes < kMinStagingSlotBytes || slot_bytes > kMaxStagingSlotBytes || (slot_bytes % kPageAlign) != 0) {
+        return -1;
+    }
+    if (static_cast<size_t>(ring_depth) > (kMaxTotalRingBytes / slot_bytes)) {
+        return -1;
+    }
+    const size_t maxReserve = std::max<size_t>(1, static_cast<size_t>(ring_depth) / 2);
+    if (reserve_sync_slots > maxReserve) {
+        return -1;
+    }
+    MTLIOState & s = state();
+    std::lock_guard<std::mutex> lk(s.mu);
+    for (int32_t i = 0; i < kMaxAsyncTickets; ++i) {
+        if (s.tickets[i].active) return -3;
+    }
+    for (const auto & pf : s.prefetchRing) {
+        if (pf.inUse) return -3;
+    }
+    for (bool busy : s.slotBusy) {
+        if (busy) return -3;
+    }
+    s.ringDepth = static_cast<size_t>(ring_depth);
+    s.slotBytes = slot_bytes;
+    s.reserveSyncSlots = clamp_reserve_slots(s.ringDepth, static_cast<size_t>(reserve_sync_slots));
+    s.ringConfigured = true;
+    if (s.initialized && s.device && s.ioQueue) {
+        @autoreleasepool {
+            rebuild_staging_pool_locked(s);
+        }
+    }
+    return 0;
+}
+
+int32_t mochi_mtlio_configure_ring(uint32_t ring_depth, uint32_t reserve_sync_slots) {
+    return mochi_mtlio_configure_ring_ex(ring_depth, reserve_sync_slots, kDefaultStagingSlotBytes);
+}
+
+void mochi_mtlio_get_ring_info(uint32_t * out_ring_depth, uint32_t * out_reserve_slots, size_t * out_slot_bytes) {
+    MTLIOState & s = state();
+    std::lock_guard<std::mutex> lk(s.mu);
+    if (out_ring_depth) *out_ring_depth = static_cast<uint32_t>(s.ringDepth);
+    if (out_reserve_slots) *out_reserve_slots = static_cast<uint32_t>(s.reserveSyncSlots);
+    if (out_slot_bytes) *out_slot_bytes = s.slotBytes;
+}
+
+int32_t mochi_mtlio_init(void) {
+    MTLIOState & s = state();
+    std::lock_guard<std::mutex> lk(s.mu);
+    if (s.initialized) {
+        return (s.ioQueue != nil) ? 0 : 1;
+    }
+    if (!s.ringConfigured) {
+        apply_env_ring_config(s);
+    }
+#if !TARGET_OS_SIMULATOR
+    if (@available(iOS 16.0, macOS 13.0, *)) {
+        @autoreleasepool {
+            s.device = MTLCreateSystemDefaultDevice();
+            if (s.device) {
+                MTLIOCommandQueueDescriptor * desc = [[MTLIOCommandQueueDescriptor alloc] init];
+                desc.type = MTLIOCommandQueueTypeConcurrent;
+                desc.priority = MTLIOPriorityHigh;
+                desc.maxCommandBufferCount = 64;
+                NSError * err = nil;
+                s.ioQueue = [s.device newIOCommandQueueWithDescriptor:desc error:&err];
+                if (s.ioQueue && err == nil) {
+                    rebuild_staging_pool_locked(s);
+                }
+            }
+        }
+    }
+#endif
+    s.initialized = true;
+    llama_moe_set_apple_io_reader(llama_apple_io_callback);
+    llama_moe_set_apple_io_batch_reader(llama_apple_io_batch_callback);
+    llama_moe_set_apple_io_prefetch(llama_apple_io_prefetch_callback);
+    llama_moe_set_apple_purgeable_ops(&kAppleT2Ops);
+    return (s.ioQueue != nil) ? 0 : 1;
+}
+
+int32_t mochi_mtlio_read_chunk(const char * path, uint64_t file_offset, void * dst, size_t nbytes) {
+    if (!path || !dst || nbytes == 0) {
+        return -1;
+    }
+    // Fail-closed thermal guard: fall back to low-power pread if critical
+    if (current_thermal_u8() >= 3) {
+        return pread_nocache_fallback(path, file_offset, dst, nbytes);
+    }
+
+    // Use MTLIOCommandBuffer directly whenever aligned; try zero-copy newBufferWithBytesNoCopy
+    // strictly when both pointer and length are aligned to iOS arm64 vm_page_size (16 KiB)!
+    MTLIOState & s = state();
+    bool needInit = false;
+    {
+        std::lock_guard<std::mutex> lk(s.mu);
+        needInit = !s.initialized;
+    }
+    if (needInit) {
+        mochi_mtlio_init();
+    }
+#if !TARGET_OS_SIMULATOR
+    if (@available(iOS 16.0, macOS 13.0, *)) {
+        id<MTLDevice> dev = nil;
+        id<MTLIOCommandQueue> queue = nil;
+        id<MTLIOFileHandle> handle = nil;
+        uint64_t fileSize = 0;
+        {
+            std::lock_guard<std::mutex> lk(s.mu);
+            dev = s.device;
+            queue = static_cast<id<MTLIOCommandQueue>>(s.ioQueue);
+            if (dev && queue) {
+                handle = static_cast<id<MTLIOFileHandle>>(get_or_open_io_handle(s, path, &fileSize));
+            }
+        }
+
+        // Consume an already-submitted async prefetch slot if one matches (zero double-read).
+        {
+            PrefetchEntry hit;
+            bool found = false;
+            id<MTLBuffer> hitBuf = nil;
+            {
+                std::lock_guard<std::mutex> lk(s.mu);
+                for (auto & pf : s.prefetchRing) {
+                    if (pf.inUse && pf.path == path &&
+                        file_offset >= pf.alignedOff &&
+                        (file_offset + nbytes) <= (pf.alignedOff + pf.alignedLen) &&
+                        pf.slotIdx < s.stagingPool.size()) {
+                        hit = pf;
+                        hitBuf = s.stagingPool[pf.slotIdx];
+                        pf.inUse = false;
+                        pf.cb = nil;
+                        pf.fence.reset();
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            if (found && hitBuf) {
+                @autoreleasepool {
+                    const bool ok = hit.fence ? hit.fence->wait_ok() : false;
+                    hit.cb = nil;
+                    hit.fence.reset();
+                    if (ok) {
+                        const size_t copyOff = static_cast<size_t>(file_offset - hit.alignedOff);
+                        std::memcpy(dst, static_cast<const uint8_t *>(hitBuf.contents) + copyOff, nbytes);
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(s.mu);
+                        if (hit.slotIdx < s.slotBusy.size()) s.slotBusy[hit.slotIdx] = false;
+                    }
+                    s.slotCV.notify_one();
+                    if (ok) return 0;
+                }
+            }
+        }
+
+        // DS-1214 routed slices are 512 B aligned (only 15/120 = 12.5% are 4 KiB aligned; 0/120 are 16 KiB aligned).
+        // Align sourceHandleOffset and size up to 4 KiB boundaries on the staged path to avoid APFS/NVMe RMW bounces.
+        if (!dev || !queue || !handle) {
+            return pread_nocache_fallback(path, file_offset, dst, nbytes);
+        }
+
+        uint64_t alignedOff = file_offset;
+        size_t headPad = 0;
+        size_t alignedLen = nbytes;
+        if (!align_extent_4k(file_offset, nbytes, fileSize, &alignedOff, &headPad, &alignedLen)) {
+            return pread_nocache_fallback(path, file_offset, dst, nbytes);
+        }
+
+        @autoreleasepool {
+            // Fast path: zero-copy MTLBuffer directly wrapping vm_page_size-aligned (16 KiB on iOS arm64) dst
+            // and 4 KiB-aligned sourceHandleOffset/size.
+            const size_t vmPage = static_cast<size_t>(vm_page_size);
+            if (vmPage > 0 &&
+                (reinterpret_cast<uintptr_t>(dst) % vmPage) == 0 &&
+                (nbytes % vmPage) == 0 &&
+                (file_offset % kPageAlign) == 0) {
+                id<MTLBuffer> zeroCopyBuf = [dev newBufferWithBytesNoCopy:dst
+                                                                  length:nbytes
+                                                                 options:MTLResourceStorageModeShared
+                                                             deallocator:nil];
+                if (zeroCopyBuf) {
+                    id<MTLIOCommandBuffer> cb = [queue commandBuffer];
+                    if (cb) {
+                        [cb loadBuffer:zeroCopyBuf offset:0 size:nbytes sourceHandle:handle sourceHandleOffset:file_offset];
+                        std::shared_ptr<CompletionFence> fence = attach_fence(cb);
+                        [cb commit];
+                        if (fence->wait_ok()) {
+                            return 0;
+                        }
+                    }
+                }
+            }
+
+            // Staged 4 KiB-aligned path for arbitrary 512 B+ slices inside slotBytes.
+            size_t slotCap = kDefaultStagingSlotBytes;
+            {
+                std::lock_guard<std::mutex> lk(s.mu);
+                slotCap = s.slotBytes;
+            }
+            if (alignedLen <= slotCap) {
+                size_t slotIdx = SIZE_MAX;
+                id<MTLBuffer> stageBuf = nil;
+                {
+                    std::unique_lock<std::mutex> lk(s.mu);
+                    s.slotCV.wait(lk, [&]() {
+                        for (size_t i = 0; i < s.slotBusy.size(); ++i) {
+                            if (!s.slotBusy[i]) return true;
+                        }
+                        return s.stagingPool.empty();
+                    });
+                    for (size_t i = 0; i < s.slotBusy.size(); ++i) {
+                        if (!s.slotBusy[i]) {
+                            s.slotBusy[i] = true;
+                            slotIdx = i;
+                            stageBuf = s.stagingPool[i];
+                            break;
+                        }
+                    }
+                }
+                if (stageBuf) {
+                    bool ok = false;
+                    id<MTLIOCommandBuffer> cb = [queue commandBuffer];
+                    if (cb) {
+                        [cb loadBuffer:stageBuf offset:0 size:alignedLen sourceHandle:handle sourceHandleOffset:alignedOff];
+                        std::shared_ptr<CompletionFence> fence = attach_fence(cb);
+                        [cb commit];
+                        ok = fence->wait_ok();
+                    }
+                    if (ok) {
+                        std::memcpy(dst, static_cast<const uint8_t *>(stageBuf.contents) + headPad, nbytes);
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(s.mu);
+                        if (slotIdx < s.slotBusy.size()) {
+                            s.slotBusy[slotIdx] = false;
+                        }
+                    }
+                    s.slotCV.notify_one();
+                    if (ok) {
+                        return 0;
+                    }
+                }
+            }
+        }
+    }
+#endif
+
+    return pread_nocache_fallback(path, file_offset, dst, nbytes);
+}
+
+int32_t mochi_mtlio_read_batch(
+    const char * const * paths,
+    const uint64_t * offsets,
+    void * const * dsts,
+    const size_t * lengths,
+    int32_t count
+) {
+    if (!paths || !offsets || !dsts || !lengths || count <= 0) {
+        return -1;
+    }
+    std::vector<BatchReq> reqs;
+    reqs.reserve(static_cast<size_t>(count));
+    for (int32_t i = 0; i < count; ++i) {
+        if (!paths[i] || !dsts[i] || lengths[i] == 0) return -1;
+        reqs.push_back({paths[i], offsets[i], dsts[i], lengths[i]});
+    }
+    // Phollama elevator sort: ascending (path, file_offset) for optimal NVMe flash channel pipelining
+    std::sort(reqs.begin(), reqs.end(), [](const BatchReq & a, const BatchReq & b) {
+        int cmp = std::strcmp(a.path, b.path);
+        return (cmp != 0) ? (cmp < 0) : (a.off < b.off);
+    });
+
+    if (current_thermal_u8() >= 3) {
+        for (const auto & r : reqs) {
+            int32_t rc = pread_nocache_fallback(r.path, r.off, r.dst, r.len);
+            if (rc != 0) return rc;
+        }
+        return 0;
+    }
+
+    MTLIOState & s = state();
+    bool needInit = false;
+    {
+        std::lock_guard<std::mutex> lk(s.mu);
+        needInit = !s.initialized;
+    }
+    if (needInit) mochi_mtlio_init();
+
+#if !TARGET_OS_SIMULATOR
+    if (@available(iOS 16.0, macOS 13.0, *)) {
+        id<MTLDevice> dev = nil;
+        id<MTLIOCommandQueue> queue = nil;
+        size_t poolSize = 0;
+        size_t slotCap = kDefaultStagingSlotBytes;
+        {
+            std::lock_guard<std::mutex> lk(s.mu);
+            dev = s.device;
+            queue = static_cast<id<MTLIOCommandQueue>>(s.ioQueue);
+            poolSize = s.stagingPool.size();
+            slotCap = s.slotBytes;
+        }
+        if (dev && queue && poolSize > 0) {
+            // Drain matching async prefetch entries first so we never double-read the same slice.
+            std::vector<bool> reqDone(reqs.size(), false);
+            std::vector<uint64_t> reqFileSizes(reqs.size(), 0);
+            {
+                std::lock_guard<std::mutex> lk(s.mu);
+                for (size_t i = 0; i < reqs.size(); ++i) {
+                    uint64_t fsz = 0;
+                    (void)get_or_open_io_handle(s, reqs[i].path, &fsz);
+                    reqFileSizes[i] = fsz;
+                }
+            }
+            for (size_t i = 0; i < reqs.size(); ++i) {
+                PrefetchEntry hit;
+                bool found = false;
+                id<MTLBuffer> hitBuf = nil;
+                {
+                    std::lock_guard<std::mutex> lk(s.mu);
+                    for (auto & pf : s.prefetchRing) {
+                        if (pf.inUse && pf.path == reqs[i].path &&
+                            reqs[i].off >= pf.alignedOff &&
+                            (reqs[i].off + reqs[i].len) <= (pf.alignedOff + pf.alignedLen) &&
+                            pf.slotIdx < s.stagingPool.size()) {
+                            hit = pf;
+                            hitBuf = s.stagingPool[pf.slotIdx];
+                            pf.inUse = false;
+                            pf.cb = nil;
+                            pf.fence.reset();
+                            found = true;
+                            break;
+                        }
+                    }
+                }
+                if (found && hitBuf) {
+                    @autoreleasepool {
+                        const bool ok = hit.fence ? hit.fence->wait_ok() : false;
+                        hit.cb = nil;
+                        hit.fence.reset();
+                        if (ok) {
+                            const size_t copyOff = static_cast<size_t>(reqs[i].off - hit.alignedOff);
+                            std::memcpy(reqs[i].dst, static_cast<const uint8_t *>(hitBuf.contents) + copyOff, reqs[i].len);
+                            reqDone[i] = true;
+                        }
+                        {
+                            std::lock_guard<std::mutex> lk(s.mu);
+                            if (hit.slotIdx < s.slotBusy.size()) s.slotBusy[hit.slotIdx] = false;
+                        }
+                        s.slotCV.notify_one();
+                    }
+                }
+            }
+
+            std::vector<BatchReq> remReqs;
+            std::vector<uint64_t> remSizes;
+            for (size_t i = 0; i < reqs.size(); ++i) {
+                if (!reqDone[i]) {
+                    remReqs.push_back(reqs[i]);
+                    remSizes.push_back(reqFileSizes[i]);
+                }
+            }
+            if (remReqs.empty()) return 0;
+
+            // Coalesce adjacent/overlapping 4 KiB-aligned extents inside slotCap.
+            std::vector<CoalescedOp> ops = build_coalesced_ops(remReqs, remSizes, slotCap);
+
+            // Double-buffered pipelining with CompletionFence: keep two banks in flight so CPU memcpy
+            // of bank 0 overlaps NVMe DMA of bank 1 without draining queue depth to 0.
+            struct PendingBank {
+                id<MTLIOCommandBuffer> cb = nil;
+                std::shared_ptr<CompletionFence> fence;
+                std::vector<size_t> slots;
+                std::vector<id<MTLBuffer>> bufs;
+                std::vector<size_t> opIdx;
+            };
+
+            auto finish_bank = [&](PendingBank & bk) -> int32_t {
+                if (bk.opIdx.empty()) return 0;
+                bool ok = false;
+                @autoreleasepool {
+                    if (bk.fence) {
+                        ok = bk.fence->wait_ok();
+                        bk.fence.reset();
+                        bk.cb = nil;
+                    }
+                    if (ok) {
+                        for (size_t j = 0; j < bk.opIdx.size(); ++j) {
+                            const CoalescedOp & op = ops[bk.opIdx[j]];
+                            const uint8_t * base = static_cast<const uint8_t *>(bk.bufs[j].contents);
+                            for (size_t ri : op.reqIndices) {
+                                const BatchReq & r = remReqs[ri];
+                                const size_t copyOff = static_cast<size_t>(r.off - op.alignedOff);
+                                std::memcpy(r.dst, base + copyOff, r.len);
+                            }
+                        }
+                    }
+                }
+                {
+                    std::lock_guard<std::mutex> lk(s.mu);
+                    for (size_t sl : bk.slots) {
+                        if (sl < s.slotBusy.size()) s.slotBusy[sl] = false;
+                    }
+                }
+                s.slotCV.notify_all();
+                if (!ok) {
+                    for (size_t oi : bk.opIdx) {
+                        for (size_t ri : ops[oi].reqIndices) {
+                            const BatchReq & r = remReqs[ri];
+                            int32_t rc = pread_nocache_fallback(r.path, r.off, r.dst, r.len);
+                            if (rc != 0) return rc;
+                        }
+                    }
+                }
+                bk.slots.clear();
+                bk.bufs.clear();
+                bk.opIdx.clear();
+                return 0;
+            };
+
+            @autoreleasepool {
+                PendingBank banks[2];
+                int active = 0;
+                size_t nextOp = 0;
+                const size_t maxPerBank = std::max<size_t>(1, poolSize / 2);
+
+                while (nextOp < ops.size()) {
+                    PendingBank & cur = banks[active];
+                    if (!cur.opIdx.empty()) {
+                        int32_t rc = finish_bank(cur);
+                        if (rc != 0) {
+                            (void)finish_bank(banks[active ^ 1]);
+                            return rc;
+                        }
+                    }
+                    if (ops[nextOp].alignedLen > slotCap) {
+                        const CoalescedOp & big = ops[nextOp++];
+                        for (size_t ri : big.reqIndices) {
+                            const BatchReq & r = remReqs[ri];
+                            int32_t rc = mochi_mtlio_read_chunk(r.path, r.off, r.dst, r.len);
+                            if (rc != 0) {
+                                (void)finish_bank(banks[active ^ 1]);
+                                return rc;
+                            }
+                        }
+                        continue;
+                    }
+                    {
+                        std::unique_lock<std::mutex> lk(s.mu);
+                        s.slotCV.wait(lk, [&]() {
+                            for (bool busy : s.slotBusy) if (!busy) return true;
+                            return s.stagingPool.empty();
+                        });
+                        for (size_t sl = 0; sl < s.slotBusy.size() && nextOp < ops.size() && cur.opIdx.size() < maxPerBank; ++sl) {
+                            if (ops[nextOp].alignedLen > slotCap) break;
+                            if (!s.slotBusy[sl]) {
+                                s.slotBusy[sl] = true;
+                                cur.slots.push_back(sl);
+                                cur.bufs.push_back(s.stagingPool[sl]);
+                                cur.opIdx.push_back(nextOp++);
+                            }
+                        }
+                    }
+                    if (cur.opIdx.empty()) {
+                        continue;
+                    }
+                    id<MTLIOCommandBuffer> cb = [queue commandBuffer];
+                    bool allQueued = (cb != nil);
+                    for (size_t j = 0; j < cur.opIdx.size() && allQueued; ++j) {
+                        const CoalescedOp & op = ops[cur.opIdx[j]];
+                        id<MTLIOFileHandle> h = nil;
+                        {
+                            std::lock_guard<std::mutex> lk(s.mu);
+                            h = static_cast<id<MTLIOFileHandle>>(get_or_open_io_handle(s, op.path));
+                        }
+                        if (!h) { allQueued = false; break; }
+                        [cb loadBuffer:cur.bufs[j] offset:0 size:op.alignedLen sourceHandle:h sourceHandleOffset:op.alignedOff];
+                    }
+                    if (allQueued) {
+                        cur.fence = attach_fence(cb);
+                        [cb commit];
+                        cur.cb = cb;
+                    } else {
+                        cur.cb = nil;
+                        cur.fence.reset();
+                        int32_t rc = finish_bank(cur);
+                        if (rc != 0) {
+                            (void)finish_bank(banks[active ^ 1]);
+                            return rc;
+                        }
+                    }
+                    active ^= 1;
+                }
+                int32_t rc0 = finish_bank(banks[0]);
+                int32_t rc1 = finish_bank(banks[1]);
+                if (rc0 != 0) return rc0;
+                if (rc1 != 0) return rc1;
+            }
+            return 0;
+        }
+    }
+#endif
+    for (const auto & r : reqs) {
+        int32_t rc = pread_nocache_fallback(r.path, r.off, r.dst, r.len);
+        if (rc != 0) return rc;
+    }
+    return 0;
+}
+
+int32_t mochi_mtlio_prefetch_async(const char * path, const uint64_t * offsets, const size_t * lengths, int32_t count) {
+    if (!path || !offsets || !lengths || count <= 0) {
+        return 0;
+    }
+    if (current_thermal_u8() >= 3) {
+        return 0;
+    }
+    MTLIOState & s = state();
+    bool needInit = false;
+    {
+        std::lock_guard<std::mutex> lk(s.mu);
+        needInit = !s.initialized;
+    }
+    if (needInit) mochi_mtlio_init();
+
+    // Real non-blocking batched prefetch into bounded stagingPool slots (reserves foreground sync
+    // slots; skips advisory page-cache reads on uncached file descriptors).
+#if !TARGET_OS_SIMULATOR
+    if (@available(iOS 16.0, macOS 13.0, *)) {
+        int32_t issued = 0;
+        struct StagedPrefetch {
+            uint64_t reqOff = 0;
+            size_t reqLen = 0;
+            uint64_t alignedOff = 0;
+            size_t headPad = 0;
+            size_t alignedLen = 0;
+            size_t slotIdx = SIZE_MAX;
+            id<MTLBuffer> buf = nil;
+            uint64_t stamp = 0;
+        };
+        @autoreleasepool {
+            id<MTLIOCommandQueue> queue = nil;
+            id<MTLIOFileHandle> handle = nil;
+            std::vector<StagedPrefetch> batch;
+            batch.reserve(static_cast<size_t>(count));
+            {
+                std::lock_guard<std::mutex> lk(s.mu);
+                const size_t reserveSlots = clamp_reserve_slots(s.stagingPool.size(), s.reserveSyncSlots);
+                if (!s.device || !s.ioQueue || s.stagingPool.size() <= reserveSlots) {
+                    return 0;
+                }
+                uint64_t fsz = 0;
+                queue = static_cast<id<MTLIOCommandQueue>>(s.ioQueue);
+                handle = static_cast<id<MTLIOFileHandle>>(get_or_open_io_handle(s, path, &fsz));
+                if (!handle) {
+                    return 0;
+                }
+                for (int32_t i = 0; i < count; ++i) {
+                    if (lengths[i] == 0) continue;
+                    bool dup = false;
+                    for (const auto & pf : s.prefetchRing) {
+                        if (pf.inUse && pf.path == path &&
+                            offsets[i] >= pf.alignedOff &&
+                            (offsets[i] + lengths[i]) <= (pf.alignedOff + pf.alignedLen)) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup) {
+                        for (const auto & sp : batch) {
+                            if (offsets[i] >= sp.alignedOff &&
+                                (offsets[i] + lengths[i]) <= (sp.alignedOff + sp.alignedLen)) {
+                                dup = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (dup) { issued++; continue; }
+
+                    uint64_t aoff = offsets[i];
+                    size_t headPad = 0;
+                    size_t alen = lengths[i];
+                    if (!align_extent_4k(offsets[i], lengths[i], fsz, &aoff, &headPad, &alen) || alen > s.slotBytes) {
+                        continue;
+                    }
+                    size_t freeCnt = 0;
+                    for (bool b : s.slotBusy) if (!b) freeCnt++;
+                    if (freeCnt <= reserveSlots) {
+                        size_t evictIdx = SIZE_MAX;
+                        uint64_t oldStamp = UINT64_MAX;
+                        for (size_t pi = 0; pi < s.prefetchRing.size(); ++pi) {
+                            const auto & pf = s.prefetchRing[pi];
+                            if (pf.inUse && pf.fence && pf.fence->done.load(std::memory_order_acquire) && pf.stamp < oldStamp) {
+                                oldStamp = pf.stamp;
+                                evictIdx = pi;
+                            }
+                        }
+                        if (evictIdx == SIZE_MAX) break;
+                        auto & ev = s.prefetchRing[evictIdx];
+                        if (ev.slotIdx < s.slotBusy.size()) s.slotBusy[ev.slotIdx] = false;
+                        ev.inUse = false;
+                        ev.cb = nil;
+                        ev.fence.reset();
+                    }
+                    size_t slotIdx = SIZE_MAX;
+                    id<MTLBuffer> stageBuf = nil;
+                    for (size_t sl = 0; sl < s.slotBusy.size(); ++sl) {
+                        if (!s.slotBusy[sl]) {
+                            s.slotBusy[sl] = true;
+                            slotIdx = sl;
+                            stageBuf = s.stagingPool[sl];
+                            break;
+                        }
+                    }
+                    if (slotIdx == SIZE_MAX || !stageBuf) break;
+                    batch.push_back({offsets[i], lengths[i], aoff, headPad, alen, slotIdx, stageBuf, ++s.prefetchClock});
+                }
+            }
+            if (batch.empty()) return issued;
+
+            id<MTLIOCommandBuffer> cb = [queue commandBuffer];
+            if (!cb) {
+                std::lock_guard<std::mutex> lk(s.mu);
+                for (const auto & sp : batch) {
+                    if (sp.slotIdx < s.slotBusy.size()) s.slotBusy[sp.slotIdx] = false;
+                }
+                s.slotCV.notify_all();
+                return issued;
+            }
+            for (const auto & sp : batch) {
+                [cb loadBuffer:sp.buf offset:0 size:sp.alignedLen sourceHandle:handle sourceHandleOffset:sp.alignedOff];
+            }
+            std::shared_ptr<CompletionFence> fence = attach_fence(cb);
+            [cb commit];
+            {
+                std::lock_guard<std::mutex> lk(s.mu);
+                for (const auto & sp : batch) {
+                    PrefetchEntry entry;
+                    entry.path = path;
+                    entry.reqOff = sp.reqOff;
+                    entry.reqLen = sp.reqLen;
+                    entry.alignedOff = sp.alignedOff;
+                    entry.headPad = sp.headPad;
+                    entry.alignedLen = sp.alignedLen;
+                    entry.slotIdx = sp.slotIdx;
+                    entry.cb = cb;
+                    entry.fence = fence;
+                    entry.stamp = sp.stamp;
+                    entry.inUse = true;
+                    bool placed = false;
+                    for (auto & pf : s.prefetchRing) {
+                        if (!pf.inUse) { pf = std::move(entry); placed = true; break; }
+                    }
+                    if (!placed) s.prefetchRing.push_back(std::move(entry));
+                    issued++;
+                }
+            }
+        }
+        return issued;
+    }
+#endif
+    return 0;
+}
+
+int32_t mochi_mtlio_prefetch_multi_async(
+    const char * const * paths,
+    const uint64_t * offsets,
+    const size_t * lengths,
+    int32_t count
+) {
+    if (!paths || !offsets || !lengths || count <= 0) {
+        return 0;
+    }
+    if (current_thermal_u8() >= 3) {
+        return 0;
+    }
+    MTLIOState & s = state();
+    bool needInit = false;
+    {
+        std::lock_guard<std::mutex> lk(s.mu);
+        needInit = !s.initialized;
+    }
+    if (needInit) mochi_mtlio_init();
+
+#if !TARGET_OS_SIMULATOR
+    if (@available(iOS 16.0, macOS 13.0, *)) {
+        struct MultiItem {
+            std::string path;
+            uint64_t off;
+            size_t len;
+        };
+        std::vector<MultiItem> items;
+        items.reserve(static_cast<size_t>(count));
+        for (int32_t i = 0; i < count; ++i) {
+            if (paths[i] && paths[i][0] != '\0' && lengths[i] > 0) {
+                items.push_back({paths[i], offsets[i], lengths[i]});
+            }
+        }
+        std::sort(items.begin(), items.end(), [](const MultiItem & a, const MultiItem & b) {
+            return (a.path != b.path) ? (a.path < b.path) : (a.off < b.off);
+        });
+        int32_t totalIssued = 0;
+        size_t i = 0;
+        while (i < items.size()) {
+            size_t j = i + 1;
+            while (j < items.size() && items[j].path == items[i].path) ++j;
+            std::vector<uint64_t> offs;
+            std::vector<size_t> lens;
+            offs.reserve(j - i);
+            lens.reserve(j - i);
+            for (size_t k = i; k < j; ++k) {
+                offs.push_back(items[k].off);
+                lens.push_back(items[k].len);
+            }
+            totalIssued += mochi_mtlio_prefetch_async(items[i].path.c_str(), offs.data(), lens.data(), static_cast<int32_t>(j - i));
+            i = j;
+        }
+        return totalIssued;
+    }
+#endif
+    return 0;
+}
+
+int32_t mochi_mtlio_submit_batch_async(
+    const char * const * paths,
+    const uint64_t * offsets,
+    void * const * dsts,
+    const size_t * lengths,
+    int32_t count
+) {
+    if (!paths || !offsets || !dsts || !lengths || count <= 0) return -1;
+    if (current_thermal_u8() >= 3) return -2;
+
+    MTLIOState & s = state();
+    bool needInit = false;
+    {
+        std::lock_guard<std::mutex> lk(s.mu);
+        needInit = !s.initialized;
+    }
+    if (needInit) mochi_mtlio_init();
+
+#if !TARGET_OS_SIMULATOR
+    if (@available(iOS 16.0, macOS 13.0, *)) {
+        int32_t tid = -1;
+        id<MTLIOCommandQueue> queue = nil;
+        std::vector<std::string> ownedPaths(static_cast<size_t>(count));
+        std::vector<BatchReq> reqs;
+        reqs.reserve(static_cast<size_t>(count));
+        std::vector<uint64_t> reqSizes(static_cast<size_t>(count), 0);
+
+        {
+            std::lock_guard<std::mutex> lk(s.mu);
+            if (!s.device || !s.ioQueue) return -2;
+            for (int32_t i = 0; i < kMaxAsyncTickets; ++i) {
+                if (!s.tickets[i].active) { tid = i; break; }
+            }
+            if (tid < 0) return -3;
+            queue = static_cast<id<MTLIOCommandQueue>>(s.ioQueue);
+            for (int32_t i = 0; i < count; ++i) {
+                if (!paths[i] || !dsts[i] || lengths[i] == 0) return -1;
+                ownedPaths[static_cast<size_t>(i)] = paths[i];
+                reqs.push_back({ownedPaths[static_cast<size_t>(i)].c_str(), offsets[i], dsts[i], lengths[i]});
+                uint64_t fsz = 0;
+                if (!get_or_open_io_handle(s, ownedPaths[static_cast<size_t>(i)], &fsz)) return -2;
+                reqSizes[static_cast<size_t>(i)] = fsz;
+            }
+        }
+
+        std::vector<size_t> order(reqs.size());
+        for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+            int cmp = std::strcmp(reqs[a].path, reqs[b].path);
+            return (cmp != 0) ? (cmp < 0) : (reqs[a].off < reqs[b].off);
+        });
+        std::vector<BatchReq> sortedReqs;
+        std::vector<uint64_t> sortedSizes;
+        sortedReqs.reserve(reqs.size());
+        sortedSizes.reserve(reqs.size());
+        for (size_t idx : order) {
+            sortedReqs.push_back(reqs[idx]);
+            sortedSizes.push_back(reqSizes[idx]);
+        }
+        size_t slotCap = kDefaultStagingSlotBytes;
+        {
+            std::lock_guard<std::mutex> lk(s.mu);
+            slotCap = s.slotBytes;
+        }
+        std::vector<CoalescedOp> ops = build_coalesced_ops(sortedReqs, sortedSizes, slotCap);
+        for (const auto & op : ops) {
+            if (op.alignedLen > slotCap) return -4;
+        }
+
+        @autoreleasepool {
+            std::vector<size_t> acquired;
+            std::vector<id<MTLBuffer>> acquiredBufs;
+            {
+                std::lock_guard<std::mutex> lk(s.mu);
+                size_t freeCnt = 0;
+                for (bool busy : s.slotBusy) if (!busy) freeCnt++;
+                if (freeCnt < ops.size()) return -3;
+                for (size_t sl = 0; sl < s.slotBusy.size() && acquired.size() < ops.size(); ++sl) {
+                    if (!s.slotBusy[sl]) {
+                        s.slotBusy[sl] = true;
+                        acquired.push_back(sl);
+                        acquiredBufs.push_back(s.stagingPool[sl]);
+                    }
+                }
+            }
+            id<MTLIOCommandBuffer> cb = [queue commandBuffer];
+            bool ok = (cb != nil);
+            for (size_t j = 0; j < ops.size() && ok; ++j) {
+                id<MTLIOFileHandle> h = nil;
+                {
+                    std::lock_guard<std::mutex> lk(s.mu);
+                    h = static_cast<id<MTLIOFileHandle>>(get_or_open_io_handle(s, ops[j].path));
+                }
+                if (!h) { ok = false; break; }
+                [cb loadBuffer:acquiredBufs[j] offset:0 size:ops[j].alignedLen sourceHandle:h sourceHandleOffset:ops[j].alignedOff];
+            }
+            if (!ok) {
+                std::lock_guard<std::mutex> lk(s.mu);
+                for (size_t sl : acquired) s.slotBusy[sl] = false;
+                s.slotCV.notify_all();
+                return -5;
+            }
+            std::shared_ptr<CompletionFence> fence = attach_fence(cb);
+            [cb commit];
+            {
+                std::lock_guard<std::mutex> lk(s.mu);
+                AsyncTicket & tk = s.tickets[tid];
+                tk.active = true;
+                tk.pathOwned = std::move(ownedPaths);
+                tk.reqs = std::move(sortedReqs);
+                tk.ops = std::move(ops);
+                tk.bound.clear();
+                for (size_t j = 0; j < acquired.size(); ++j) {
+                    tk.bound.push_back({j, acquired[j], acquiredBufs[j], (j == 0) ? cb : nil, (j == 0) ? fence : nullptr});
+                }
+            }
+        }
+        return tid;
+    }
+#endif
+    return -2;
+}
+
+int32_t mochi_mtlio_wait_ticket(int32_t ticket) {
+    if (ticket < 0 || ticket >= kMaxAsyncTickets) return -1;
+    MTLIOState & s = state();
+    AsyncTicket tk;
+    {
+        std::lock_guard<std::mutex> lk(s.mu);
+        if (!s.tickets[ticket].active) return -1;
+        tk = std::move(s.tickets[ticket]);
+        s.tickets[ticket] = AsyncTicket{};
+    }
+    bool ok = false;
+    @autoreleasepool {
+#if !TARGET_OS_SIMULATOR
+        if (@available(iOS 16.0, macOS 13.0, *)) {
+            if (!tk.bound.empty() && tk.bound[0].fence) {
+                ok = tk.bound[0].fence->wait_ok();
+                tk.bound[0].cb = nil;
+                tk.bound[0].fence.reset();
+            } else if (!tk.bound.empty() && tk.bound[0].cb) {
+                id<MTLIOCommandBuffer> cb = static_cast<id<MTLIOCommandBuffer>>(tk.bound[0].cb);
+                [cb waitUntilCompleted];
+                ok = (cb.status == MTLIOStatusComplete && cb.error == nil);
+                tk.bound[0].cb = nil;
+            }
+        }
+#endif
+        if (ok) {
+            for (const auto & b : tk.bound) {
+                const CoalescedOp & op = tk.ops[b.opIdx];
+                const uint8_t * base = static_cast<const uint8_t *>(b.buf.contents);
+                for (size_t ri : op.reqIndices) {
+                    const BatchReq & r = tk.reqs[ri];
+                    const size_t copyOff = static_cast<size_t>(r.off - op.alignedOff);
+                    std::memcpy(r.dst, base + copyOff, r.len);
+                }
+            }
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(s.mu);
+        for (const auto & b : tk.bound) {
+            if (b.slotIdx < s.slotBusy.size()) s.slotBusy[b.slotIdx] = false;
+        }
+    }
+    s.slotCV.notify_all();
+    if (!ok) {
+        for (const auto & r : tk.reqs) {
+            int32_t rc = pread_nocache_fallback(r.path, r.off, r.dst, r.len);
+            if (rc != 0) return rc;
+        }
+    }
+    return 0;
+}
+
+void mochi_mtlio_drain_prefetch(void) {
+    MTLIOState & s = state();
+    std::vector<PrefetchEntry> active;
+    {
+        std::lock_guard<std::mutex> lk(s.mu);
+        for (auto & pf : s.prefetchRing) {
+            if (pf.inUse) {
+                active.push_back(std::move(pf));
+                pf = PrefetchEntry{};
+            }
+        }
+    }
+    @autoreleasepool {
+#if !TARGET_OS_SIMULATOR
+        if (@available(iOS 16.0, macOS 13.0, *)) {
+            for (auto & pf : active) {
+                id<MTLIOCommandBuffer> cb = static_cast<id<MTLIOCommandBuffer>>(pf.cb);
+                // Explicit drain sync barrier.
+                if (cb) [cb waitUntilCompleted];
+                pf.cb = nil;
+                pf.fence.reset();
+            }
+        }
+#endif
+    }
+    {
+        std::lock_guard<std::mutex> lk(s.mu);
+        for (const auto & pf : active) {
+            if (pf.slotIdx < s.slotBusy.size()) s.slotBusy[pf.slotIdx] = false;
+        }
+    }
+    s.slotCV.notify_all();
+}
+
+int32_t mochi_mtlio_bench_random_237m(
+    const char * model_dir,
+    uint32_t n_reads,
+    uint32_t queue_depth,
+    MochiMTLIOBenchResult * out
+) {
+    if (!out) return -1;
+    std::memset(out, 0, sizeof(*out));
+    mochi_mtlio_init();
+
+    const uint32_t effReads = std::clamp<uint32_t>(n_reads ? n_reads : 64, 8, 256);
+    const uint32_t effQD = std::clamp<uint32_t>(queue_depth ? queue_depth : 16, 1, 32);
+
+    MTLIOState & s = state();
+#if !TARGET_OS_SIMULATOR
+    if (@available(iOS 16.0, macOS 13.0, *)) {
+        id<MTLDevice> dev = nil;
+        id<MTLIOCommandQueue> queue = nil;
+        {
+            std::lock_guard<std::mutex> lk(s.mu);
+            dev = s.device;
+            queue = static_cast<id<MTLIOCommandQueue>>(s.ioQueue);
+        }
+        if (!dev || !queue || !model_dir || model_dir[0] == '\0') {
+            mochi_mtlio_snapshot_telemetry(&out->avail_jetsam_mib, &out->phys_footprint_mib, &out->thermal_state);
+            return -2;
+        }
+
+        @autoreleasepool {
+            // Discover large DS4.1 shards (> 1 GB, i.e., shards 00004..00007 holding routed experts)
+            NSString * dirStr = [NSString stringWithUTF8String:model_dir];
+            NSArray<NSString *> * items = [NSFileManager.defaultManager contentsOfDirectoryAtPath:dirStr error:nil];
+            struct ShardInfo { std::string path; uint64_t size; id<MTLIOFileHandle> handle; };
+            std::vector<ShardInfo> shards;
+            for (NSString * fn in items) {
+                if (![fn.lowercaseString hasSuffix:@".gguf"]) continue;
+                NSString * full = [dirStr stringByAppendingPathComponent:fn];
+                struct stat st{};
+                if (stat(full.UTF8String, &st) == 0 && static_cast<uint64_t>(st.st_size) > (1ULL << 30)) {
+                    id<MTLIOFileHandle> h = nil;
+                    {
+                        std::lock_guard<std::mutex> lk(s.mu);
+                        h = static_cast<id<MTLIOFileHandle>>(get_or_open_io_handle(s, full.UTF8String));
+                    }
+                    if (h) {
+                        shards.push_back({full.UTF8String, static_cast<uint64_t>(st.st_size), h});
+                    }
+                }
+            }
+            if (shards.empty()) {
+                mochi_mtlio_snapshot_telemetry(&out->avail_jetsam_mib, &out->phys_footprint_mib, &out->thermal_state);
+                return -3;
+            }
+
+            // Allocate bounded ring buffer (effQD * 2.46 MiB <= 60 MiB at cap 24)
+            const uint32_t ringN = std::min<uint32_t>(effQD, 24);
+            std::vector<id<MTLBuffer>> ring;
+            ring.reserve(ringN);
+            for (uint32_t i = 0; i < ringN; ++i) {
+                id<MTLBuffer> b = [dev newBufferWithLength:kBenchChunkBytes options:MTLResourceStorageModeShared];
+                if (!b) break;
+                ring.push_back(b);
+            }
+            if (ring.empty()) {
+                mochi_mtlio_snapshot_telemetry(&out->avail_jetsam_mib, &out->phys_footprint_mib, &out->thermal_state);
+                return -4;
+            }
+
+            // Deterministic xorshift64 random 4K-aligned offsets across real routed-expert shards
+            uint64_t rng = 0x9E3779B97F4A7C15ULL ^ static_cast<uint64_t>(effReads);
+            auto next_u64 = [&]() {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                return rng;
+            };
+
+            const auto t0 = std::chrono::steady_clock::now();
+            uint32_t done = 0;
+            uint32_t issued = 0;
+            while (issued < effReads) {
+                const uint32_t batch = std::min<uint32_t>(static_cast<uint32_t>(ring.size()), effReads - issued);
+                id<MTLIOCommandBuffer> cb = [queue commandBuffer];
+                if (!cb) break;
+                for (uint32_t j = 0; j < batch; ++j) {
+                    const ShardInfo & sh = shards[next_u64() % shards.size()];
+                    const uint64_t maxOff = (sh.size - kBenchChunkBytes) & ~(static_cast<uint64_t>(kPageAlign) - 1);
+                    const uint64_t off = (next_u64() % std::max<uint64_t>(1, maxOff / kPageAlign)) * kPageAlign;
+                    [cb loadBuffer:ring[j] offset:0 size:kBenchChunkBytes sourceHandle:sh.handle sourceHandleOffset:off];
+                }
+                std::shared_ptr<CompletionFence> fence = attach_fence(cb);
+                [cb commit];
+                if (!fence->wait_ok()) {
+                    break;
+                }
+                done += batch;
+                issued += batch;
+            }
+            const auto t1 = std::chrono::steady_clock::now();
+            const uint64_t elapsedUs = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count()
+            );
+            const double totalMB = (static_cast<double>(done) * static_cast<double>(kBenchChunkBytes)) / 1e6;
+            const double mbps = (elapsedUs > 0) ? (totalMB / (static_cast<double>(elapsedUs) / 1e6)) : 0.0;
+
+            out->reads_done = done;
+            out->elapsed_us = static_cast<uint32_t>(std::min<uint64_t>(elapsedUs, UINT32_MAX));
+            out->mbps_x10 = static_cast<uint32_t>(mbps * 10.0 + 0.5);
+            out->ok = (done == effReads) ? 1 : 0;
+            mochi_mtlio_snapshot_telemetry(&out->avail_jetsam_mib, &out->phys_footprint_mib, &out->thermal_state);
+            return out->ok ? 0 : -5;
+        }
+    }
+#endif
+    (void)effReads;
+    (void)effQD;
+    (void)model_dir;
+    mochi_mtlio_snapshot_telemetry(&out->avail_jetsam_mib, &out->phys_footprint_mib, &out->thermal_state);
+    return -2;
+}
+
+void mochi_mtlio_shutdown(void) {
+    llama_moe_set_apple_io_reader(nullptr);
+    llama_moe_set_apple_io_batch_reader(nullptr);
+    llama_moe_set_apple_io_prefetch(nullptr);
+    llama_moe_set_apple_purgeable_ops(nullptr);
+    mochi_mtlio_drain_prefetch();
+    MTLIOState & s = state();
+    std::vector<id> pendingCbs;
+    {
+        std::lock_guard<std::mutex> lk(s.mu);
+        for (int32_t i = 0; i < kMaxAsyncTickets; ++i) {
+            if (s.tickets[i].active) {
+                if (!s.tickets[i].bound.empty() && s.tickets[i].bound[0].cb) {
+                    pendingCbs.push_back(s.tickets[i].bound[0].cb);
+                }
+                s.tickets[i] = AsyncTicket{};
+            }
+        }
+    }
+    @autoreleasepool {
+#if !TARGET_OS_SIMULATOR
+        if (@available(iOS 16.0, macOS 13.0, *)) {
+            for (id rawCb in pendingCbs) {
+                id<MTLIOCommandBuffer> cb = static_cast<id<MTLIOCommandBuffer>>(rawCb);
+                // Explicit shutdown sync barrier.
+                if (cb) [cb waitUntilCompleted];
+            }
+        }
+#endif
+        pendingCbs.clear();
+    }
+    std::lock_guard<std::mutex> lk(s.mu);
+    for (auto & kv : s.nocacheFds) {
+        if (kv.second >= 0) close(kv.second);
+    }
+    s.nocacheFds.clear();
+    s.handles.clear();
+    s.fileSizes.clear();
+    s.prefetchRing.clear();
+    s.stagingPool.clear();
+    s.slotBusy.clear();
+    s.ioQueue = nil;
+    s.device = nil;
+    s.initialized = false;
+}
+
+}  // extern "C"

@@ -1,0 +1,185 @@
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// Must match ws_q4_gemm.metal ABI verbatim (arm64 / metal3.0).
+#define MOCHI_Q4_WS_QK_K        256
+#define MOCHI_Q4_WS_MAX_TOK     16
+#define MOCHI_Q4_WS_MAX_BUCKETS 128
+#define MOCHI_Q4_WS_MAX_PAIRS   16
+#define MOCHI_Q4_WS_T1_BUFS     16
+
+typedef struct MochiQ4ExpLoc {
+    uint32_t byte_off;
+    uint32_t buf_id; // 0: src0_fb, 1: stg_buf, 2: t2_buf, 3..18: t1_0..t1_15
+} MochiQ4ExpLoc;
+
+typedef struct MochiQ4WSBucket {
+    int32_t  expert_id;
+    uint32_t count;
+    uint32_t pairs[MOCHI_Q4_WS_MAX_PAIRS]; // packed: (tok << 4) | k
+} MochiQ4WSBucket;
+
+typedef struct MochiQ4WSBucketTable {
+    uint32_t        n_unique; // total bucket count including split buckets
+    uint32_t        overflow; // 1 if > MOCHI_Q4_WS_MAX_BUCKETS needed
+    MochiQ4WSBucket buckets[MOCHI_Q4_WS_MAX_BUCKETS];
+} MochiQ4WSBucketTable;
+
+typedef struct MochiQ4WSKargs {
+    int32_t  ne00;
+    int32_t  ne01;
+    int32_t  ne02;
+    uint64_t nb01;
+    uint64_t nb02;
+    int32_t  ne11;
+    uint64_t nb11;
+    uint64_t nb12;
+    int32_t  ne20;
+    int32_t  ne21;
+    uint64_t nb21;
+    uint64_t dst_nb1;
+    uint64_t dst_nb2;
+} MochiQ4WSKargs;
+
+#ifdef __cplusplus
+static_assert(sizeof(MochiQ4ExpLoc) == 8, "MochiQ4ExpLoc size mismatch");
+static_assert(sizeof(MochiQ4WSBucket) == 72, "MochiQ4WSBucket size mismatch");
+static_assert(sizeof(MochiQ4WSBucketTable) == 9224, "MochiQ4WSBucketTable size mismatch");
+static_assert(sizeof(MochiQ4WSKargs) == 88, "MochiQ4WSKargs size mismatch");
+static_assert(offsetof(MochiQ4WSKargs, ne00) == 0, "kargs.ne00");
+static_assert(offsetof(MochiQ4WSKargs, ne01) == 4, "kargs.ne01");
+static_assert(offsetof(MochiQ4WSKargs, ne02) == 8, "kargs.ne02");
+static_assert(offsetof(MochiQ4WSKargs, nb01) == 16, "kargs.nb01");
+static_assert(offsetof(MochiQ4WSKargs, nb02) == 24, "kargs.nb02");
+static_assert(offsetof(MochiQ4WSKargs, ne11) == 32, "kargs.ne11");
+static_assert(offsetof(MochiQ4WSKargs, nb11) == 40, "kargs.nb11");
+static_assert(offsetof(MochiQ4WSKargs, nb12) == 48, "kargs.nb12");
+static_assert(offsetof(MochiQ4WSKargs, ne20) == 56, "kargs.ne20");
+static_assert(offsetof(MochiQ4WSKargs, ne21) == 60, "kargs.ne21");
+static_assert(offsetof(MochiQ4WSKargs, nb21) == 64, "kargs.nb21");
+static_assert(offsetof(MochiQ4WSKargs, dst_nb1) == 72, "kargs.dst_nb1");
+static_assert(offsetof(MochiQ4WSKargs, dst_nb2) == 80, "kargs.dst_nb2");
+#else
+_Static_assert(sizeof(MochiQ4ExpLoc) == 8, "MochiQ4ExpLoc size mismatch");
+_Static_assert(sizeof(MochiQ4WSBucket) == 72, "MochiQ4WSBucket size mismatch");
+_Static_assert(sizeof(MochiQ4WSBucketTable) == 9224, "MochiQ4WSBucketTable size mismatch");
+_Static_assert(sizeof(MochiQ4WSKargs) == 88, "MochiQ4WSKargs size mismatch");
+#endif
+
+// CPU-prepack routed (tok, k) -> expert_id assignments into split-safe WS-GEMM buckets.
+// - Splits any expert with >16 pairs across multiple buckets so every (tok, k) appears <= 1 time.
+// - Sets out_tbl->overflow = 1 and returns 0 if >128 buckets are needed.
+// - Sets *out_has_invalid = 1 if any (tok, k) holds an expert_id outside [0, ne02).
+// - Caller skips GPU dispatch if out_tbl->n_unique == 0.
+static inline int32_t mochi_q4_ws_pack_buckets(
+    const uint8_t * ids_base,
+    int32_t ne02,
+    int32_t ne20,
+    int32_t ne21,
+    uint64_t nb20,
+    uint64_t nb21,
+    MochiQ4WSBucketTable * out_tbl,
+    int32_t * out_has_invalid
+) {
+    if (out_has_invalid) *out_has_invalid = 0;
+    if (!out_tbl) return 0;
+    out_tbl->n_unique = 0;
+    out_tbl->overflow = 0;
+
+    if (!ids_base || ne02 <= 0 || ne02 > 256 ||
+        ne20 <= 0 || ne20 > MOCHI_Q4_WS_MAX_PAIRS ||
+        ne21 <= 0 || ne21 > MOCHI_Q4_WS_MAX_TOK ||
+        nb20 < 4ULL || nb21 < (uint64_t)ne20 * nb20) {
+        out_tbl->overflow = 1;
+        return 0;
+    }
+
+    int32_t open_bkt[256];
+    for (int32_t e = 0; e < 256; ++e) open_bkt[e] = -1;
+
+    int32_t has_invalid = 0;
+    uint32_t n_bkt = 0;
+    for (int32_t tok = 0; tok < ne21; ++tok) {
+        const uint8_t * row = ids_base + (uint64_t)tok * nb21;
+        for (int32_t k = 0; k < ne20; ++k) {
+            int32_t eid = -1;
+            memcpy(&eid, row + (uint64_t)k * nb20, sizeof(eid));
+            if (eid < 0 || eid >= ne02) {
+                has_invalid = 1;
+                continue;
+            }
+            int32_t bi = open_bkt[eid];
+            if (bi < 0 || out_tbl->buckets[bi].count >= MOCHI_Q4_WS_MAX_PAIRS) {
+                if (n_bkt >= MOCHI_Q4_WS_MAX_BUCKETS) {
+                    out_tbl->n_unique = 0;
+                    out_tbl->overflow = 1;
+                    if (out_has_invalid) *out_has_invalid = has_invalid;
+                    return 0;
+                }
+                bi = (int32_t)n_bkt++;
+                out_tbl->buckets[bi].expert_id = eid;
+                out_tbl->buckets[bi].count = 0;
+                open_bkt[eid] = bi;
+            }
+            MochiQ4WSBucket * b = &out_tbl->buckets[bi];
+            b->pairs[b->count++] = (((uint32_t)tok) << 4) | (uint32_t)k;
+        }
+    }
+    out_tbl->n_unique = n_bkt;
+    if (out_has_invalid) *out_has_invalid = has_invalid;
+    return 1;
+}
+
+#if defined(__OBJC__)
+// Initialize compiled ws_q4_gemm.metallib pipelines (falls back to bundled ws_q4_gemm.metal source).
+// Returns 0 on success, non-zero on failure.
+int32_t mochi_q4_ws_init(void * mtl_device_ptr);
+
+// Release pipeline states and bucket ring buffer.
+void mochi_q4_ws_shutdown(void);
+
+// Encode a Qwen4 weight-stationary IQ4_XS (type 23) or Q4_K (type 12) MUL_MAT_ID dispatch
+// onto an active id<MTLComputeCommandEncoder>.
+// Supports both native ne02 <= 256 tensors (using caller-supplied locs) and contiguous cache banks
+// with ne02 > 256 (when locs == NULL, compactly remapping up to 256 active slot IDs into buf_id 0).
+// Validates all bounds, alignment, buffer lengths, non-aliasing, and zero overflow before encoding.
+// Returns 1 if dispatched, 0 if caller must fall back cleanly to stock Metal kernel.
+int32_t mochi_q4_ws_encode(
+    void * mtl_encoder_ptr,
+    int32_t src0_type,
+    const MochiQ4WSKargs * args,
+    void * src0_fb_buf, size_t src0_fb_off,
+    void * src1_buf, size_t src1_off,
+    const void * ids_host_ptr,
+    void * dst_buf, size_t dst_off,
+    const MochiQ4ExpLoc * locs,
+    void * stg_buf,
+    void * t2_buf,
+    void * const * t1_bufs, // array of MOCHI_Q4_WS_T1_BUFS (16) id<MTLBuffer> pointers (nullable)
+    int32_t has_src3
+);
+
+struct ggml_tensor;
+
+// Callback matching tandem.cpp ggml_metal_q4_ws_gemm_fn signature (for contiguous cache banks / tensors).
+int32_t mochi_q4_ws_encode_ggml(
+    void * mtl_encoder_ptr,
+    const struct ggml_tensor * op,
+    void * src0_fb_buf, size_t src0_fb_off,
+    void * src1_buf,    size_t src1_off,
+    const void * ids_host_ptr,
+    void * dst_buf,     size_t dst_off,
+    int32_t has_src3
+);
+#endif
+
+#ifdef __cplusplus
+}
+#endif

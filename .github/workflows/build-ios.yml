@@ -1,0 +1,296 @@
+name: Build Mochi iOS
+
+on:
+  push:
+    branches: [job-b-ios]
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: 'GitHub-hosted macOS runner label'
+        required: false
+        default: 'macos-15'
+        type: choice
+        options:
+          - macos-15
+          - macos-26
+          - macos-latest
+
+jobs:
+  build-ios:
+    runs-on: ${{ inputs.runner || 'macos-15' }}
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Restore vendor XCFrameworks cache
+        id: cache-vendor
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            vendor/ios/CoreKiwix.xcframework
+            vendor/ios/piper_plus.xcframework
+            vendor/ios/onnxruntime.xcframework
+            Resources/open_jtalk_dic
+          key: vendor-xcf-kiwix14.2.1-piper2.1.0-ort1.20.0-ojt1.11
+
+      - name: Install build tools (xcodegen, Zig 0.17.0, CoreKiwix, PiperPlus, ONNX Runtime)
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/xcodegen_dl /tmp/zig-0.17.0 vendor/ios /tmp/kiwix_extract /tmp/piper_extract /tmp/ort_extract
+
+          curl -fsSL --retry 4 --retry-delay 3 \
+            https://github.com/yonaskolb/XcodeGen/releases/download/2.49.0/xcodegen.zip \
+            -o /tmp/xcodegen_dl/xcodegen.zip
+          unzip -q /tmp/xcodegen_dl/xcodegen.zip -d /tmp/xcodegen_dl
+          (cd /tmp/xcodegen_dl/xcodegen && ./install.sh)
+          xcodegen --version
+
+          ARCH="$(uname -m)"
+          if [ "$ARCH" = "arm64" ]; then
+            ZIG_URL="https://ziglang.org/download/0.17.0/zig-aarch64-macos-0.17.0.tar.xz"
+          else
+            ZIG_URL="https://ziglang.org/download/0.17.0/zig-x86_64-macos-0.17.0.tar.xz"
+          fi
+          curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors "$ZIG_URL" | tar -xJ --strip-components=1 -C /tmp/zig-0.17.0
+          /tmp/zig-0.17.0/zig version
+
+          if [ ! -d vendor/ios/CoreKiwix.xcframework ]; then
+            curl -fsSL --retry 3 --retry-delay 4 \
+              https://mirrors.dotsrc.org/kiwix/release/libkiwix/libkiwix_xcframework-14.2.1-2.tar.gz \
+              -o /tmp/kiwix_extract/kiwix.tar.gz || \
+            curl -fsSL --retry 5 --retry-delay 8 --retry-all-errors \
+              -A "MochiBuilder/1.0" \
+              https://download.kiwix.org/release/libkiwix/libkiwix_xcframework-14.2.1-2.tar.gz \
+              -o /tmp/kiwix_extract/kiwix.tar.gz
+            tar -xzf /tmp/kiwix_extract/kiwix.tar.gz -C /tmp/kiwix_extract
+            XC_PATH="$(find /tmp/kiwix_extract -name 'CoreKiwix.xcframework' -type d | head -n 1)"
+            test -n "$XC_PATH"
+            cp -R "$XC_PATH" vendor/ios/CoreKiwix.xcframework
+          fi
+
+          if [ ! -d vendor/ios/piper_plus.xcframework ]; then
+            curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors \
+              https://github.com/ayutaz/piper-plus/releases/download/v2.1.0/libpiper_plus-ios-v2.1.0.xcframework.zip \
+              -o /tmp/piper_extract/piper_plus.zip
+            unzip -q /tmp/piper_extract/piper_plus.zip -d /tmp/piper_extract
+            PP_XC="$(find /tmp/piper_extract -name 'piper_plus.xcframework' -type d | head -n 1)"
+            test -n "$PP_XC"
+            cp -R "$PP_XC" vendor/ios/piper_plus.xcframework
+          fi
+
+          if [ ! -d vendor/ios/onnxruntime.xcframework ]; then
+            curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors \
+              https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.20.0/microsoft.ml.onnxruntime.1.20.0.nupkg \
+              -o /tmp/ort_extract/ort.nupkg
+            unzip -q /tmp/ort_extract/ort.nupkg 'runtimes/ios/native/onnxruntime.xcframework.zip' -d /tmp/ort_extract
+            unzip -q /tmp/ort_extract/runtimes/ios/native/onnxruntime.xcframework.zip -d /tmp/ort_extract/xc
+            ORT_XC="$(find /tmp/ort_extract/xc -name 'onnxruntime.xcframework' -type d | head -n 1)"
+            test -n "$ORT_XC"
+            cp -R "$ORT_XC" vendor/ios/onnxruntime.xcframework
+          fi
+
+          if [ ! -f Resources/open_jtalk_dic/sys.dic ]; then
+            mkdir -p /tmp/ojt_extract Resources/open_jtalk_dic
+            curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors \
+              https://github.com/r9y9/open_jtalk/releases/download/v1.11.1/open_jtalk_dic_utf_8-1.11.tar.gz \
+              -o /tmp/ojt_extract/ojt.tar.gz
+            tar -xzf /tmp/ojt_extract/ojt.tar.gz -C /tmp/ojt_extract
+            cp -R /tmp/ojt_extract/open_jtalk_dic_utf_8-1.11/* Resources/open_jtalk_dic/
+            test -f Resources/open_jtalk_dic/sys.dic
+          fi
+
+          file vendor/ios/onnxruntime.xcframework/ios-arm64/onnxruntime.framework/onnxruntime || true
+          ls -la vendor/ios
+
+      - name: Save vendor XCFrameworks cache
+        if: steps.cache-vendor.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            vendor/ios/CoreKiwix.xcframework
+            vendor/ios/piper_plus.xcframework
+            vendor/ios/onnxruntime.xcframework
+            Resources/open_jtalk_dic
+          key: vendor-xcf-kiwix14.2.1-piper2.1.0-ort1.20.0-ojt1.11
+
+      - name: Restore TensorFold iOS Qwen4 Metal library cache
+        id: cache-tf
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            vendor/ios/libtfqwen4.a
+            vendor/ios/tfqwen4.h
+          key: tfqwen4-6b52e30ce-${{ hashFiles('patches/apply_qwen4_patch.py') }}
+
+      - name: Build TensorFold iOS Qwen4 Metal library (libtfqwen4.a)
+        if: steps.cache-tf.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          git clone --branch phone-preview --single-branch https://github.com/ThinkOffApp/TensorFold.git /tmp/TensorFold
+          cd /tmp/TensorFold
+          git checkout 6b52e30ce
+
+          python3 "${GITHUB_WORKSPACE}/patches/apply_qwen4_patch.py" /tmp/TensorFold
+
+          ZIG=/tmp/zig-0.17.0/zig
+          LIB=$("$ZIG" env | sed -n 's/.*\.lib_dir = "\(.*\)".*/\1/p')
+          tools/ios/zig_lib_ios.sh "$LIB" /tmp/zig-lib-ios
+
+          "$ZIG" build qwen4-app-lib -Dios-zig-lib=/tmp/zig-lib-ios
+          cp zig-out/ios/libtfqwen4.a "${GITHUB_WORKSPACE}/vendor/ios/libtfqwen4.a"
+          cp zig-out/ios/tfqwen4.h "${GITHUB_WORKSPACE}/vendor/ios/tfqwen4.h"
+
+          nm -gU "${GITHUB_WORKSPACE}/vendor/ios/libtfqwen4.a" | grep -E "tf_qwen4_(open|chat|chat_role|set_system|set_thinking|set_sampling|seed_turn)"
+
+      - name: Save TensorFold iOS Qwen4 Metal library cache
+        if: steps.cache-tf.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            vendor/ios/libtfqwen4.a
+            vendor/ios/tfqwen4.h
+          key: tfqwen4-6b52e30ce-${{ hashFiles('patches/apply_qwen4_patch.py') }}
+
+      - name: Restore tandem.cpp iOS Metal library cache
+        id: cache-llama-ds4
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            vendor/ios/libllama_ds4.a
+            vendor/ios/llama_include
+          key: tandem-q4-8a4d3518-ios-arm64-${{ hashFiles('patches/apply_tandem_ios_patch.py', 'metal_kernels/ws_q4_gemm.metal', 'Resources/ws_q4_gemm.metal') }}
+
+      - name: Build tandem.cpp iOS Metal library (libllama_ds4.a)
+        if: steps.cache-llama-ds4.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/llama_ds4
+          git clone --filter=blob:none --no-checkout https://github.com/ewhacc/tandem.cpp.git /tmp/llama_ds4
+          cd /tmp/llama_ds4
+          git fetch --depth 1 origin 8a4d3518991f087e087a18d7a988af05f3be41bc
+          git checkout 8a4d3518991f087e087a18d7a988af05f3be41bc
+          WS_SRC=""
+          if [ -f "${GITHUB_WORKSPACE}/metal_kernels/ws_q4_gemm.metal" ]; then
+            WS_SRC="${GITHUB_WORKSPACE}/metal_kernels/ws_q4_gemm.metal"
+          elif [ -f "${GITHUB_WORKSPACE}/Resources/ws_q4_gemm.metal" ]; then
+            WS_SRC="${GITHUB_WORKSPACE}/Resources/ws_q4_gemm.metal"
+          fi
+          if [ -n "$WS_SRC" ]; then
+            python3 "${GITHUB_WORKSPACE}/patches/apply_tandem_ios_patch.py" /tmp/llama_ds4 --ws-metal "$WS_SRC"
+          else
+            python3 "${GITHUB_WORKSPACE}/patches/apply_tandem_ios_patch.py" /tmp/llama_ds4
+          fi
+
+          cmake -B build-ios-device -G Xcode \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=17.0 \
+            -DCMAKE_C_FLAGS="-march=armv8.2-a+fp16+dotprod" \
+            -DCMAKE_CXX_FLAGS="-march=armv8.2-a+fp16+dotprod" \
+            -DCMAKE_XCODE_ATTRIBUTE_SUPPORTED_PLATFORMS=iphoneos \
+            -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO \
+            -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_REQUIRED=NO \
+            -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGN_IDENTITY="" \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DGGML_METAL=ON \
+            -DGGML_METAL_EMBED_LIBRARY=ON \
+            -DGGML_METAL_TARGET_OS=ios \
+            -DGGML_BLAS_DEFAULT=ON \
+            -DGGML_NATIVE=OFF \
+            -DGGML_OPENMP=OFF \
+            -DLLAMA_BUILD_COMMON=OFF \
+            -DLLAMA_BUILD_TESTS=OFF \
+            -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_TOOLS=OFF \
+            -DLLAMA_BUILD_SERVER=OFF
+
+          cmake --build build-ios-device --config Release --target llama -j "$(sysctl -n hw.ncpu)" -- -quiet
+
+          STATIC_LIBS=($(find build-ios-device -path '*/Release-iphoneos/*.a' ! -name '*test*' | sort))
+          echo "Combining ${#STATIC_LIBS[@]} static libs: ${STATIC_LIBS[*]}"
+          test "${#STATIC_LIBS[@]}" -ge 5
+          mkdir -p "${GITHUB_WORKSPACE}/vendor/ios/llama_include"
+          xcrun libtool -static -o "${GITHUB_WORKSPACE}/vendor/ios/libllama_ds4.a" "${STATIC_LIBS[@]}"
+          cp include/*.h ggml/include/*.h "${GITHUB_WORKSPACE}/vendor/ios/llama_include/"
+          ls -lh "${GITHUB_WORKSPACE}/vendor/ios/libllama_ds4.a"
+
+      - name: Save tandem.cpp iOS Metal library cache
+        if: steps.cache-llama-ds4.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            vendor/ios/libllama_ds4.a
+            vendor/ios/llama_include
+          key: tandem-q4-8a4d3518-ios-arm64-${{ hashFiles('patches/apply_tandem_ios_patch.py', 'metal_kernels/ws_q4_gemm.metal', 'Resources/ws_q4_gemm.metal') }}
+
+      - name: Verify MochiCore unit tests & Python MCHV1 vault compatibility
+        run: |
+          set -euo pipefail
+          python3 -m venv /tmp/vault_venv
+          /tmp/vault_venv/bin/python3 -m pip install --quiet cryptography
+          rm -rf /tmp/vault_fix
+          /tmp/vault_venv/bin/python3 scripts/make_python_vault_fixture.py create /tmp/vault_fix "test-mochi-pass-123"
+          MOCHI_VAULT_TEST_DIR=/tmp/vault_fix MOCHI_VAULT_TEST_PW="test-mochi-pass-123" swift test
+          /tmp/vault_venv/bin/python3 scripts/make_python_vault_fixture.py verify /tmp/vault_fix "test-mochi-pass-123"
+
+      - name: Generate Xcode project & compile Mochi.app (iphoneos arm64)
+        run: |
+          set -euo pipefail
+          xcodegen generate --quiet
+          xcodebuild \
+            -project Mochi.xcodeproj \
+            -scheme Mochi \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            SYMROOT=/tmp/mochi_build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+          APP_PATH="/tmp/mochi_build/Release-iphoneos/Mochi.app"
+          test -f "$APP_PATH/Mochi"
+          file "$APP_PATH/Mochi"
+          otool -L "$APP_PATH/Mochi"
+
+          # Compile Qwen4 WS-GEMM Metal shader cleanly into Mochi.app bundle (iOS arm64 metallib).
+          WS_SRC=""
+          if [ -f "${GITHUB_WORKSPACE}/metal_kernels/ws_q4_gemm.metal" ]; then
+            WS_SRC="${GITHUB_WORKSPACE}/metal_kernels/ws_q4_gemm.metal"
+          elif [ -f "${GITHUB_WORKSPACE}/Resources/ws_q4_gemm.metal" ]; then
+            WS_SRC="${GITHUB_WORKSPACE}/Resources/ws_q4_gemm.metal"
+          fi
+          test -n "$WS_SRC"
+          xcrun -sdk iphoneos metal -std=metal3.0 -O2 -mtargetos=ios17.0 -Wall -Werror -c "$WS_SRC" -o /tmp/ws_q4_gemm.air
+          xcrun -sdk iphoneos metallib /tmp/ws_q4_gemm.air -o "$APP_PATH/ws_q4_gemm.metallib"
+          cp "$WS_SRC" "$APP_PATH/ws_q4_gemm.metal"
+          test -s "$APP_PATH/ws_q4_gemm.metallib"
+
+          # Audit compiled Mochi binary for native Qwen4 discovery & DFlash2 wiring (fail closed).
+          strings "$APP_PATH/Mochi" | grep -q "Qwen4-35B-A3B (4-bit Dynamic)"
+          strings "$APP_PATH/Mochi" | grep -q "qwen4_moe"
+          strings "$APP_PATH/Mochi" | grep -q "dspark.gguf"
+          strings "$APP_PATH/Mochi" | grep -q "q4_warmlist.bin"
+          nm -gU "$APP_PATH/Mochi" 2>/dev/null | grep -E "ds4_open|mochi_mtlio_init" || true
+          echo "PASS: Mochi binary contains Qwen4 discovery strings and ws_q4_gemm.metallib"
+
+          ls -la "$APP_PATH"
+          ls -la "$APP_PATH/Frameworks" 2>/dev/null || true
+
+          codesign --force --sign - --entitlements Resources/Mochi.entitlements "$APP_PATH"
+          codesign -d --entitlements :- "$APP_PATH/Mochi"
+
+          mkdir -p /tmp/ipa_stage/Payload "${GITHUB_WORKSPACE}/dist"
+          cp -R "$APP_PATH" /tmp/ipa_stage/Payload/Mochi.app
+          (cd /tmp/ipa_stage && zip -qry "${GITHUB_WORKSPACE}/dist/Mochi-iOS.ipa" Payload)
+          ls -lh "${GITHUB_WORKSPACE}/dist/Mochi-iOS.ipa"
+
+      - name: Upload Mochi-iOS.ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Mochi-iOS-ipa
+          path: dist/Mochi-iOS.ipa
+          if-no-files-found: error
