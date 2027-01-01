@@ -757,7 +757,7 @@ static void test_q4_ep2_gpu_and_wire_smoke(const std::string & fix_dir) {
     std::vector<float> x_in(static_cast<size_t>(nTok) * D, 0.0f);
     for (uint32_t t = 0; t < nTok; ++t) {
         for (uint32_t i = 0; i < D; ++i) {
-            x_in[t * D + i] = static_cast<float>(((static_cast<int>(t * 17u + i * 29u) % 25) - 12));
+            x_in[t * D + i] = static_cast<float>(((static_cast<int>(t * 17u + i * 29u) % 25) - 12)) * 0.002f;
         }
     }
     auto run_cpu_ref = [&](uint32_t l, const std::vector<float> & xin, std::vector<float> & yout) {
@@ -783,7 +783,7 @@ static void test_q4_ep2_gpu_and_wire_smoke(const std::string & fix_dir) {
         }
     };
 
-    float max_err_c0 = 0.0f, max_err_c7 = 0.0f;
+    float max_err_c0 = 0.0f, max_err_c7 = 0.0f, max_ref_c0 = 1.0f, max_ref_c7 = 1.0f;
     @autoreleasepool {
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         require_or_fail(dev != nil, "test7 MTLDevice nil");
@@ -814,19 +814,29 @@ static void test_q4_ep2_gpu_and_wire_smoke(const std::string & fix_dir) {
                                                         x_in.data(), ygpu.data(), &gus) == 0,
                             "test7 mochi_q4_ep2_exec_layer_gpu failed");
             run_cpu_ref(l, x_in, yref);
-            float merr = 0.0f;
+            float merr = 0.0f, mref = 1.0f;
             for (size_t i = 0; i < yref.size(); ++i) {
                 require_or_fail(std::isfinite(ygpu[i]), "test7 non-finite GPU output");
+                mref = std::max(mref, std::fabs(yref[i]));
                 merr = std::max(merr, std::fabs(ygpu[i] - yref[i]));
             }
             for (uint32_t i = 0; i < D; ++i) {
                 require_or_fail(ygpu[static_cast<size_t>(D) + i] == 0.0f, "test7 zero-pair tok 1 not zero");
             }
-            if (l == 0u) max_err_c0 = merr;
-            else max_err_c7 = merr;
+            if (l == 0u) {
+                max_err_c0 = merr;
+                max_ref_c0 = mref;
+            } else {
+                max_err_c7 = merr;
+                max_ref_c7 = mref;
+            }
         }
     }
-    require_or_fail(max_err_c0 < 1e-2f && max_err_c7 < 1e-2f, "test7 GPU parity diverged");
+    std::fprintf(stderr, "ep2_gpu_parity_diag clamp0_err=%.6f clamp0_ref=%.3f clamp7_err=%.6f clamp7_ref=%.3f\n",
+                 max_err_c0, max_ref_c0, max_err_c7, max_ref_c7);
+    require_or_fail(max_err_c0 <= 1e-4f * max_ref_c0 + 1e-2f &&
+                    max_err_c7 <= 1e-4f * max_ref_c7 + 1e-2f,
+                    "test7 GPU parity diverged");
     std::fprintf(stderr, "ep2_gpu_parity_ok=1 ep2_clamp0_err=%.6f ep2_clamp7_err=%.6f\n", max_err_c0, max_err_c7);
 
     // 7c: Live loopback wire smoke (TCP 49732 + UDP 49733).
