@@ -14,8 +14,9 @@
 //   - Kernels only write dst slots listed in tbl->buckets[0..n_unique-1].
 //     Caller must zero (or ignore) any tail output rows [eff_ne21, full_ne21)
 //     and any slots corresponding to invalid expert IDs (e < 0 || e >= ne02).
-//   - src1 activation rows must be 16-byte aligned (guaranteed when ne00 % 256 == 0
-//     and src1 base/strides are 16-byte aligned).
+//   - Alignment: src1 activation rows and Q4_K expert/row bases must be
+//     16-byte aligned; IQ4_XS expert/row bases must be 8-byte aligned
+//     (satisfied by all standard ggml tensors with ne00 % 256 == 0 and Metal buffers).
 //
 // Buffer bindings (both kernels):
 //   buffer(0)     : constant q4_ws_kargs & args           (88 B, arm64 C layout)
@@ -27,19 +28,27 @@
 //   buffer(6)     : device const char * stg_buf           (buf_id == 1)
 //   buffer(7..22) : device const char * t1_0 .. t1_15     (buf_id == 3..18)
 //   buffer(23)    : device const char * t2_buf            (buf_id == 2)
+//
+// v2 design (post Cloud Mac Job A profiling):
+//   - Zero threadgroup shared memory & zero threadgroup_barrier stalls:
+//     activations (64 KiB IQ4_XS / 128 KiB Q4_K at B=8) stay L1/L2-resident and
+//     broadcast natively across simdgroups without cooperative staging.
+//   - Pass bucket by device pointer (not 72 B value copy) and process the 2 rows
+//     per simdgroup sequentially with Q4_P_TILE=4 scalar accumulators so register
+//     pressure drops sharply (targeting maxTotalThreadsPerThreadgroup = 1024).
+//   - Uses 64-bit uint2 loads for IQ4_XS qs (8 B aligned) and 128-bit uint4 loads
+//     for Q4_K qs (16 B aligned).
 
 #include <metal_stdlib>
 using namespace metal;
 
-#define QK_K               256
-#define Q4_MAX_TOK         16
-#define Q4_MAX_BUCKETS     128
-#define Q4_MAX_PAIRS       16
-#define Q4_WS_NR0          2
-#define Q4_WS_NSG          4
-#define Q4_P_TILE          8u
-#define Q4_IQ4XS_TG_STRIDE 9u // padded from 8 to reduce shared-memory bank conflicts
-#define Q4_Q4K_TG_STRIDE   5u // padded from 4 to reduce shared-memory bank conflicts
+#define QK_K           256
+#define Q4_MAX_TOK     16
+#define Q4_MAX_BUCKETS 128
+#define Q4_MAX_PAIRS   16
+#define Q4_WS_NR0      2
+#define Q4_WS_NSG      4
+#define Q4_P_TILE      4u
 
 constant float kvalues_iq4nl_f[16] = {
     -127.f, -104.f, -83.f, -65.f, -49.f, -35.f, -22.f, -10.f,
@@ -109,6 +118,10 @@ static inline bool q4_args_valid(constant q4_ws_kargs & args) {
            args.ne11 > 0 &&
            args.ne20 > 0 && args.ne20 <= 16 &&
            args.ne21 > 0 && args.ne21 <= Q4_MAX_TOK;
+}
+
+static inline bool q4_pair_valid(uint32_t pair, constant q4_ws_kargs & args) {
+    return ((pair >> 4) < (uint32_t)args.ne21) && ((pair & 0xFu) < (uint32_t)args.ne20);
 }
 
 static inline device const float * q4_x_ptr(
@@ -183,6 +196,19 @@ static inline float q4_dot_iq4xs_4(uint32_t q, uint32_t shift, float4 x) {
                       kvalues_iq4nl_f[(a >> 24) & 0xFu]), x);
 }
 
+static inline float q4_dot_iq4xs_sub32(uint2 qlo, uint2 qhi, device const float4 * x4) {
+    // Split lo (x0..x3) before hi (x4..x7) to keep live vector registers low.
+    float s = q4_dot_iq4xs_4(qlo.x, 0u, x4[0]);
+    s += q4_dot_iq4xs_4(qlo.y, 0u, x4[1]);
+    s += q4_dot_iq4xs_4(qhi.x, 0u, x4[2]);
+    s += q4_dot_iq4xs_4(qhi.y, 0u, x4[3]);
+    s += q4_dot_iq4xs_4(qlo.x, 4u, x4[4]);
+    s += q4_dot_iq4xs_4(qlo.y, 4u, x4[5]);
+    s += q4_dot_iq4xs_4(qhi.x, 4u, x4[6]);
+    s += q4_dot_iq4xs_4(qhi.y, 4u, x4[7]);
+    return s;
+}
+
 static inline float q4_dot_q4k_4(uint32_t q, uint32_t shift, float4 x) {
     const uint32_t a = (q >> shift) & 0x0F0F0F0Fu;
     return dot(float4(float( a        & 0xFu),
@@ -191,137 +217,175 @@ static inline float q4_dot_q4k_4(uint32_t q, uint32_t shift, float4 x) {
                       float((a >> 24) & 0xFu)), x);
 }
 
-static inline void q4_stage_x32(threadgroup float4 * tg_x,
-                                device const float * xp,
-                                uint32_t sb_base, uint32_t n_sb,
-                                ushort tiisg, ushort sgitg) {
-    const uint32_t sb = sb_base + tiisg;
-    if (sb < n_sb) {
-        device const float4 * src4 = (device const float4 *)(xp + sb * 32u);
-        threadgroup float4 * dst4 = tg_x + (uint32_t)tiisg * Q4_IQ4XS_TG_STRIDE;
-        dst4[(uint32_t)sgitg * 2u + 0u] = src4[(uint32_t)sgitg * 2u + 0u];
-        dst4[(uint32_t)sgitg * 2u + 1u] = src4[(uint32_t)sgitg * 2u + 1u];
-    }
+static inline float q4_dot_q4k_sub16(
+        uint4 qv, uint32_t shift, float dl, float ml, device const float4 * x4) {
+    float4 xv = x4[0];
+    float xsum = (xv.x + xv.y) + (xv.z + xv.w);
+    float dp = q4_dot_q4k_4(qv.x, shift, xv);
+    xv = x4[1];
+    xsum += (xv.x + xv.y) + (xv.z + xv.w);
+    dp += q4_dot_q4k_4(qv.y, shift, xv);
+    xv = x4[2];
+    xsum += (xv.x + xv.y) + (xv.z + xv.w);
+    dp += q4_dot_q4k_4(qv.z, shift, xv);
+    xv = x4[3];
+    xsum += (xv.x + xv.y) + (xv.z + xv.w);
+    dp += q4_dot_q4k_4(qv.w, shift, xv);
+    return dl * dp - ml * xsum;
 }
 
-static inline void q4_stage_x16(threadgroup float4 * tg_x,
-                                device const float * xp,
-                                uint32_t hsb_base, uint32_t n_hsb,
-                                ushort tiisg, ushort sgitg) {
-    const uint32_t hsb = hsb_base + tiisg;
-    if (hsb < n_hsb) {
-        device const float4 * src4 = (device const float4 *)(xp + hsb * 16u);
-        tg_x[(uint32_t)tiisg * Q4_Q4K_TG_STRIDE + (uint32_t)sgitg] = src4[(uint32_t)sgitg];
-    }
-}
-
-static inline void q4_iq4xs_pair_accum(
-        threadgroup float4 * tg_x,
-        device const float * xp,
-        uint32_t sb_base, uint32_t n_sb,
-        bool active,
-        ushort tiisg, ushort sgitg,
-        float d0, float d1,
-        uint32_t q00, uint32_t q01, uint32_t q02, uint32_t q03,
-        uint32_t q10, uint32_t q11, uint32_t q12, uint32_t q13,
-        thread float & acc0, thread float & acc1) {
-    q4_stage_x32(tg_x, xp, sb_base, n_sb, tiisg, sgitg);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (active) {
-        threadgroup const float4 * xr = tg_x + (uint32_t)tiisg * Q4_IQ4XS_TG_STRIDE;
-        float s0 = 0.0f;
-        float s1 = 0.0f;
-        // Split lo (x0..x3) before loading hi (x4..x7); stream 1 float4 at a time.
-        float4 xv = xr[0];
-        s0 += q4_dot_iq4xs_4(q00, 0u, xv);
-        s1 += q4_dot_iq4xs_4(q10, 0u, xv);
-        xv = xr[1];
-        s0 += q4_dot_iq4xs_4(q01, 0u, xv);
-        s1 += q4_dot_iq4xs_4(q11, 0u, xv);
-        xv = xr[2];
-        s0 += q4_dot_iq4xs_4(q02, 0u, xv);
-        s1 += q4_dot_iq4xs_4(q12, 0u, xv);
-        xv = xr[3];
-        s0 += q4_dot_iq4xs_4(q03, 0u, xv);
-        s1 += q4_dot_iq4xs_4(q13, 0u, xv);
-
-        xv = xr[4];
-        s0 += q4_dot_iq4xs_4(q00, 4u, xv);
-        s1 += q4_dot_iq4xs_4(q10, 4u, xv);
-        xv = xr[5];
-        s0 += q4_dot_iq4xs_4(q01, 4u, xv);
-        s1 += q4_dot_iq4xs_4(q11, 4u, xv);
-        xv = xr[6];
-        s0 += q4_dot_iq4xs_4(q02, 4u, xv);
-        s1 += q4_dot_iq4xs_4(q12, 4u, xv);
-        xv = xr[7];
-        s0 += q4_dot_iq4xs_4(q03, 4u, xv);
-        s1 += q4_dot_iq4xs_4(q13, 4u, xv);
-
-        acc0 += d0 * s0;
-        acc1 += d1 * s1;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-}
-
-static inline void q4_q4k_pair_accum(
-        threadgroup float4 * tg_x,
-        device const float * xp,
-        uint32_t hsb_base, uint32_t n_hsb,
-        bool active,
-        ushort tiisg, ushort sgitg,
-        uint32_t shift,
-        float dl0, float ml0, float dl1, float ml1,
-        uint32_t q00, uint32_t q01, uint32_t q02, uint32_t q03,
-        uint32_t q10, uint32_t q11, uint32_t q12, uint32_t q13,
-        thread float & acc0, thread float & acc1) {
-    q4_stage_x16(tg_x, xp, hsb_base, n_hsb, tiisg, sgitg);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (active) {
-        threadgroup const float4 * xr = tg_x + (uint32_t)tiisg * Q4_Q4K_TG_STRIDE;
-        float xsum = 0.0f;
-        float dp0 = 0.0f;
-        float dp1 = 0.0f;
-
-        float4 xv = xr[0];
-        xsum += (xv.x + xv.y) + (xv.z + xv.w);
-        dp0 += q4_dot_q4k_4(q00, shift, xv);
-        dp1 += q4_dot_q4k_4(q10, shift, xv);
-        xv = xr[1];
-        xsum += (xv.x + xv.y) + (xv.z + xv.w);
-        dp0 += q4_dot_q4k_4(q01, shift, xv);
-        dp1 += q4_dot_q4k_4(q11, shift, xv);
-        xv = xr[2];
-        xsum += (xv.x + xv.y) + (xv.z + xv.w);
-        dp0 += q4_dot_q4k_4(q02, shift, xv);
-        dp1 += q4_dot_q4k_4(q12, shift, xv);
-        xv = xr[3];
-        xsum += (xv.x + xv.y) + (xv.z + xv.w);
-        dp0 += q4_dot_q4k_4(q03, shift, xv);
-        dp1 += q4_dot_q4k_4(q13, shift, xv);
-
-        acc0 += dl0 * dp0 - ml0 * xsum;
-        acc1 += dl1 * dp1 - ml1 * xsum;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-}
-
-static inline void q4_store_pair(
+static inline void q4_store_one(
         device char * dst,
         constant q4_ws_kargs & args,
         uint32_t pair,
-        int32_t r0_base,
+        int32_t row,
         ushort tiisg,
-        float acc0, float acc1) {
-    const uint32_t tok = pair >> 4;
-    const uint32_t k   = pair & 0xFu;
-    if (tok >= (uint32_t)args.ne21 || k >= (uint32_t)args.ne20) return;
-    const float sum0 = simd_sum(acc0);
-    const float sum1 = simd_sum(acc1);
+        float acc) {
+    const float sum = simd_sum(acc);
     if (tiisg == 0) {
-        device float * d_ptr = (device float *)(dst + (uint64_t)tok * args.dst_nb2 + (uint64_t)k * args.dst_nb1);
-        if (r0_base < args.ne01)     d_ptr[r0_base]     = sum0;
-        if (r0_base + 1 < args.ne01) d_ptr[r0_base + 1] = sum1;
+        const uint32_t tok = pair >> 4;
+        const uint32_t k   = pair & 0xFu;
+        ((device float *)(dst + (uint64_t)tok * args.dst_nb2 + (uint64_t)k * args.dst_nb1))[row] = sum;
+    }
+}
+
+static inline void q4_run_iq4xs_row(
+        device const char * w_row,
+        device const char * src1,
+        device const q4_ws_bucket * bk,
+        device char * dst,
+        constant q4_ws_kargs & args,
+        uint32_t c_e,
+        uint32_t n_sb,
+        int32_t row,
+        ushort tiisg) {
+    if (c_e == 1u) {
+        const uint32_t pair0 = bk->pairs[0];
+        if (!q4_pair_valid(pair0, args)) return;
+        device const float * xp = q4_x_ptr(src1, args, pair0);
+        float acc = 0.0f;
+        for (uint32_t sb = tiisg; sb < n_sb; sb += 32u) {
+            const int32_t ib   = (int32_t)(sb >> 3);
+            const int32_t ib32 = (int32_t)(sb & 7u);
+            device const block_iq4_xs * b = (device const block_iq4_xs *)w_row + ib;
+            const float d0 = q4_iq4xs_scale(b, ib32);
+            device const uint2 * qp = (device const uint2 *)(b->qs + 16 * ib32);
+            device const float4 * x4 = (device const float4 *)(xp + sb * 32u);
+            acc += d0 * q4_dot_iq4xs_sub32(qp[0], qp[1], x4);
+        }
+        q4_store_one(dst, args, pair0, row, tiisg, acc);
+        return;
+    }
+
+    for (uint32_t p0 = 0u; p0 < c_e; p0 += Q4_P_TILE) {
+        const uint32_t np = min(Q4_P_TILE, c_e - p0);
+        const uint32_t pr0 = bk->pairs[p0 + 0u];
+        const uint32_t pr1 = (np > 1u) ? bk->pairs[p0 + 1u] : 0u;
+        const uint32_t pr2 = (np > 2u) ? bk->pairs[p0 + 2u] : 0u;
+        const uint32_t pr3 = (np > 3u) ? bk->pairs[p0 + 3u] : 0u;
+        const bool ok0 = q4_pair_valid(pr0, args);
+        const bool ok1 = (np > 1u) && q4_pair_valid(pr1, args);
+        const bool ok2 = (np > 2u) && q4_pair_valid(pr2, args);
+        const bool ok3 = (np > 3u) && q4_pair_valid(pr3, args);
+        device const float * xp0 = ok0 ? q4_x_ptr(src1, args, pr0) : nullptr;
+        device const float * xp1 = ok1 ? q4_x_ptr(src1, args, pr1) : nullptr;
+        device const float * xp2 = ok2 ? q4_x_ptr(src1, args, pr2) : nullptr;
+        device const float * xp3 = ok3 ? q4_x_ptr(src1, args, pr3) : nullptr;
+
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        for (uint32_t sb = tiisg; sb < n_sb; sb += 32u) {
+            const int32_t ib   = (int32_t)(sb >> 3);
+            const int32_t ib32 = (int32_t)(sb & 7u);
+            device const block_iq4_xs * b = (device const block_iq4_xs *)w_row + ib;
+            const float d0 = q4_iq4xs_scale(b, ib32);
+            device const uint2 * qp = (device const uint2 *)(b->qs + 16 * ib32);
+            const uint2 qlo = qp[0];
+            const uint2 qhi = qp[1];
+            const uint32_t xoff = sb * 32u;
+            if (ok0) a0 += d0 * q4_dot_iq4xs_sub32(qlo, qhi, (device const float4 *)(xp0 + xoff));
+            if (ok1) a1 += d0 * q4_dot_iq4xs_sub32(qlo, qhi, (device const float4 *)(xp1 + xoff));
+            if (ok2) a2 += d0 * q4_dot_iq4xs_sub32(qlo, qhi, (device const float4 *)(xp2 + xoff));
+            if (ok3) a3 += d0 * q4_dot_iq4xs_sub32(qlo, qhi, (device const float4 *)(xp3 + xoff));
+        }
+        if (ok0) q4_store_one(dst, args, pr0, row, tiisg, a0);
+        if (ok1) q4_store_one(dst, args, pr1, row, tiisg, a1);
+        if (ok2) q4_store_one(dst, args, pr2, row, tiisg, a2);
+        if (ok3) q4_store_one(dst, args, pr3, row, tiisg, a3);
+    }
+}
+
+static inline void q4_run_q4k_row(
+        device const char * w_row,
+        device const char * src1,
+        device const q4_ws_bucket * bk,
+        device char * dst,
+        constant q4_ws_kargs & args,
+        uint32_t c_e,
+        uint32_t n_hsb,
+        int32_t row,
+        ushort tiisg) {
+    if (c_e == 1u) {
+        const uint32_t pair0 = bk->pairs[0];
+        if (!q4_pair_valid(pair0, args)) return;
+        device const float * xp = q4_x_ptr(src1, args, pair0);
+        float acc = 0.0f;
+        for (uint32_t hsb = tiisg; hsb < n_hsb; hsb += 32u) {
+            const int32_t ib  = (int32_t)(hsb >> 4);
+            const int32_t il  = (int32_t)(hsb & 15u);
+            const int32_t is  = (il >> 2) * 2;
+            const int32_t il2 = il & 3;
+            const uint32_t shift = (il2 < 2) ? 0u : 4u;
+            const int32_t qs_off = (il >> 2) * 32 + 16 * (il & 1);
+            device const block_q4_K * b = (device const block_q4_K *)w_row + ib;
+            const uchar2 sc = q4_get_scale_min_k4(is, il2 >> 1, b->scales);
+            const float dl = float(b->d) * float(sc[0]);
+            const float ml = float(b->dmin) * float(sc[1]);
+            const uint4 qv = *(device const uint4 *)(b->qs + qs_off);
+            device const float4 * x4 = (device const float4 *)(xp + hsb * 16u);
+            acc += q4_dot_q4k_sub16(qv, shift, dl, ml, x4);
+        }
+        q4_store_one(dst, args, pair0, row, tiisg, acc);
+        return;
+    }
+
+    for (uint32_t p0 = 0u; p0 < c_e; p0 += Q4_P_TILE) {
+        const uint32_t np = min(Q4_P_TILE, c_e - p0);
+        const uint32_t pr0 = bk->pairs[p0 + 0u];
+        const uint32_t pr1 = (np > 1u) ? bk->pairs[p0 + 1u] : 0u;
+        const uint32_t pr2 = (np > 2u) ? bk->pairs[p0 + 2u] : 0u;
+        const uint32_t pr3 = (np > 3u) ? bk->pairs[p0 + 3u] : 0u;
+        const bool ok0 = q4_pair_valid(pr0, args);
+        const bool ok1 = (np > 1u) && q4_pair_valid(pr1, args);
+        const bool ok2 = (np > 2u) && q4_pair_valid(pr2, args);
+        const bool ok3 = (np > 3u) && q4_pair_valid(pr3, args);
+        device const float * xp0 = ok0 ? q4_x_ptr(src1, args, pr0) : nullptr;
+        device const float * xp1 = ok1 ? q4_x_ptr(src1, args, pr1) : nullptr;
+        device const float * xp2 = ok2 ? q4_x_ptr(src1, args, pr2) : nullptr;
+        device const float * xp3 = ok3 ? q4_x_ptr(src1, args, pr3) : nullptr;
+
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        for (uint32_t hsb = tiisg; hsb < n_hsb; hsb += 32u) {
+            const int32_t ib  = (int32_t)(hsb >> 4);
+            const int32_t il  = (int32_t)(hsb & 15u);
+            const int32_t is  = (il >> 2) * 2;
+            const int32_t il2 = il & 3;
+            const uint32_t shift = (il2 < 2) ? 0u : 4u;
+            const int32_t qs_off = (il >> 2) * 32 + 16 * (il & 1);
+            device const block_q4_K * b = (device const block_q4_K *)w_row + ib;
+            const uchar2 sc = q4_get_scale_min_k4(is, il2 >> 1, b->scales);
+            const float dl = float(b->d) * float(sc[0]);
+            const float ml = float(b->dmin) * float(sc[1]);
+            const uint4 qv = *(device const uint4 *)(b->qs + qs_off);
+            const uint32_t xoff = hsb * 16u;
+            if (ok0) a0 += q4_dot_q4k_sub16(qv, shift, dl, ml, (device const float4 *)(xp0 + xoff));
+            if (ok1) a1 += q4_dot_q4k_sub16(qv, shift, dl, ml, (device const float4 *)(xp1 + xoff));
+            if (ok2) a2 += q4_dot_q4k_sub16(qv, shift, dl, ml, (device const float4 *)(xp2 + xoff));
+            if (ok3) a3 += q4_dot_q4k_sub16(qv, shift, dl, ml, (device const float4 *)(xp3 + xoff));
+        }
+        if (ok0) q4_store_one(dst, args, pr0, row, tiisg, a0);
+        if (ok1) q4_store_one(dst, args, pr1, row, tiisg, a1);
+        if (ok2) q4_store_one(dst, args, pr2, row, tiisg, a2);
+        if (ok3) q4_store_one(dst, args, pr3, row, tiisg, a3);
     }
 }
 
@@ -358,12 +422,13 @@ kernel void kernel_mul_mm_id_iq4_xs_ws_f32(
     if (!q4_args_valid(args) || tbl->overflow != 0u) return;
     const uint32_t n_u = min(tbl->n_unique, (uint32_t)Q4_MAX_BUCKETS);
     if (tgpig.y >= n_u) return;
-    const q4_ws_bucket bk = tbl->buckets[tgpig.y];
-    const uint32_t c_e = min(bk.count, (uint32_t)Q4_MAX_PAIRS);
-    if (c_e == 0u || bk.expert_id < 0 || bk.expert_id >= args.ne02) return;
+    device const q4_ws_bucket * bk = &tbl->buckets[tgpig.y];
+    const uint32_t c_e = min(bk->count, (uint32_t)Q4_MAX_PAIRS);
+    const int32_t expert_id = bk->expert_id;
+    if (c_e == 0u || expert_id < 0 || expert_id >= args.ne02) return;
 
     device const char * w_exp = q4_resolve_exp_ptr(
-        locs[bk.expert_id], bk.expert_id, args.nb02,
+        locs[expert_id], expert_id, args.nb02,
         src0_fb, stg_buf,
         t1_0, t1_1, t1_2, t1_3, t1_4, t1_5, t1_6, t1_7,
         t1_8, t1_9, t1_10, t1_11, t1_12, t1_13, t1_14, t1_15,
@@ -371,106 +436,12 @@ kernel void kernel_mul_mm_id_iq4_xs_ws_f32(
 
     const int32_t r0_base = (int32_t)((tgpig.x * Q4_WS_NSG + sgitg) * Q4_WS_NR0);
     const uint32_t n_sb = (uint32_t)(args.ne00 / 32);
-    const bool has_r0 = (r0_base < args.ne01);
-    const bool has_r1 = (r0_base + 1 < args.ne01);
 
-    // Fast path: single routed pair skips tg_x staging and threadgroup barriers.
-    if (c_e == 1u) {
-        const uint32_t pair0 = bk.pairs[0];
-        if ((pair0 >> 4) >= (uint32_t)args.ne21 || (pair0 & 0xFu) >= (uint32_t)args.ne20) return;
-        device const float * xp = q4_x_ptr(src1, args, pair0);
-        float acc0 = 0.0f;
-        float acc1 = 0.0f;
-        for (uint32_t sb = tiisg; sb < n_sb; sb += 32u) {
-            const int32_t ib   = (int32_t)(sb >> 3);
-            const int32_t ib32 = (int32_t)(sb & 7u);
-            device const float4 * x4 = (device const float4 *)(xp + sb * 32u);
-            if (has_r0) {
-                device const block_iq4_xs * b0 =
-                    (device const block_iq4_xs *)(w_exp + (uint64_t)r0_base * args.nb01) + ib;
-                const float d0 = q4_iq4xs_scale(b0, ib32);
-                device const uint32_t * qp0 = (device const uint32_t *)b0->qs + 4 * ib32;
-                float s0 = 0.0f;
-                for (uint32_t j = 0u; j < 4u; ++j) s0 += q4_dot_iq4xs_4(qp0[j], 0u, x4[j]);
-                for (uint32_t j = 0u; j < 4u; ++j) s0 += q4_dot_iq4xs_4(qp0[j], 4u, x4[j + 4u]);
-                acc0 += d0 * s0;
-            }
-            if (has_r1) {
-                device const block_iq4_xs * b1 =
-                    (device const block_iq4_xs *)(w_exp + (uint64_t)(r0_base + 1) * args.nb01) + ib;
-                const float d1 = q4_iq4xs_scale(b1, ib32);
-                device const uint32_t * qp1 = (device const uint32_t *)b1->qs + 4 * ib32;
-                float s1 = 0.0f;
-                for (uint32_t j = 0u; j < 4u; ++j) s1 += q4_dot_iq4xs_4(qp1[j], 0u, x4[j]);
-                for (uint32_t j = 0u; j < 4u; ++j) s1 += q4_dot_iq4xs_4(qp1[j], 4u, x4[j + 4u]);
-                acc1 += d1 * s1;
-            }
-        }
-        q4_store_pair(dst, args, pair0, r0_base, tiisg, acc0, acc1);
-        return;
+    if (r0_base < args.ne01) {
+        q4_run_iq4xs_row(w_exp + (uint64_t)r0_base * args.nb01, src1, bk, dst, args, c_e, n_sb, r0_base, tiisg);
     }
-
-    // Padded [32][9] shared buffer (4,608 B) reduces bank conflicts vs [32][8].
-    threadgroup float4 tg_x[32u * Q4_IQ4XS_TG_STRIDE];
-
-    for (uint32_t p0 = 0u; p0 < c_e; p0 += Q4_P_TILE) {
-        const uint32_t np = min(Q4_P_TILE, c_e - p0);
-        float acc0[Q4_P_TILE];
-        float acc1[Q4_P_TILE];
-        #pragma unroll
-        for (uint32_t lp = 0u; lp < Q4_P_TILE; ++lp) {
-            acc0[lp] = 0.0f;
-            acc1[lp] = 0.0f;
-        }
-
-        for (uint32_t sb_base = 0u; sb_base < n_sb; sb_base += 32u) {
-            const uint32_t sb = sb_base + tiisg;
-            const bool active = (sb < n_sb);
-            const int32_t ib   = (int32_t)(sb >> 3);
-            const int32_t ib32 = (int32_t)(sb & 7u);
-
-            float d0 = 0.0f, d1 = 0.0f;
-            uint32_t q00 = 0u, q01 = 0u, q02 = 0u, q03 = 0u;
-            uint32_t q10 = 0u, q11 = 0u, q12 = 0u, q13 = 0u;
-
-            if (active) {
-                if (has_r0) {
-                    device const block_iq4_xs * b0 =
-                        (device const block_iq4_xs *)(w_exp + (uint64_t)r0_base * args.nb01) + ib;
-                    d0 = q4_iq4xs_scale(b0, ib32);
-                    device const uint32_t * qp0 = (device const uint32_t *)b0->qs + 4 * ib32;
-                    q00 = qp0[0]; q01 = qp0[1]; q02 = qp0[2]; q03 = qp0[3];
-                }
-                if (has_r1) {
-                    device const block_iq4_xs * b1 =
-                        (device const block_iq4_xs *)(w_exp + (uint64_t)(r0_base + 1) * args.nb01) + ib;
-                    d1 = q4_iq4xs_scale(b1, ib32);
-                    device const uint32_t * qp1 = (device const uint32_t *)b1->qs + 4 * ib32;
-                    q10 = qp1[0]; q11 = qp1[1]; q12 = qp1[2]; q13 = qp1[3];
-                }
-            }
-
-            #pragma unroll
-            for (uint32_t lp = 0u; lp < Q4_P_TILE; ++lp) {
-                if (lp < np) {
-                    const uint32_t pair = bk.pairs[p0 + lp];
-                    if ((pair >> 4) < (uint32_t)args.ne21 && (pair & 0xFu) < (uint32_t)args.ne20) {
-                        q4_iq4xs_pair_accum(
-                            tg_x, q4_x_ptr(src1, args, pair), sb_base, n_sb,
-                            active, tiisg, sgitg,
-                            d0, d1, q00, q01, q02, q03, q10, q11, q12, q13,
-                            acc0[lp], acc1[lp]);
-                    }
-                }
-            }
-        }
-
-        #pragma unroll
-        for (uint32_t lp = 0u; lp < Q4_P_TILE; ++lp) {
-            if (lp < np) {
-                q4_store_pair(dst, args, bk.pairs[p0 + lp], r0_base, tiisg, acc0[lp], acc1[lp]);
-            }
-        }
+    if (r0_base + 1 < args.ne01) {
+        q4_run_iq4xs_row(w_exp + (uint64_t)(r0_base + 1) * args.nb01, src1, bk, dst, args, c_e, n_sb, r0_base + 1, tiisg);
     }
 }
 
@@ -508,12 +479,13 @@ kernel void kernel_mul_mm_id_q4_k_ws_f32(
     if (!q4_args_valid(args) || tbl->overflow != 0u) return;
     const uint32_t n_u = min(tbl->n_unique, (uint32_t)Q4_MAX_BUCKETS);
     if (tgpig.y >= n_u) return;
-    const q4_ws_bucket bk = tbl->buckets[tgpig.y];
-    const uint32_t c_e = min(bk.count, (uint32_t)Q4_MAX_PAIRS);
-    if (c_e == 0u || bk.expert_id < 0 || bk.expert_id >= args.ne02) return;
+    device const q4_ws_bucket * bk = &tbl->buckets[tgpig.y];
+    const uint32_t c_e = min(bk->count, (uint32_t)Q4_MAX_PAIRS);
+    const int32_t expert_id = bk->expert_id;
+    if (c_e == 0u || expert_id < 0 || expert_id >= args.ne02) return;
 
     device const char * w_exp = q4_resolve_exp_ptr(
-        locs[bk.expert_id], bk.expert_id, args.nb02,
+        locs[expert_id], expert_id, args.nb02,
         src0_fb, stg_buf,
         t1_0, t1_1, t1_2, t1_3, t1_4, t1_5, t1_6, t1_7,
         t1_8, t1_9, t1_10, t1_11, t1_12, t1_13, t1_14, t1_15,
@@ -521,127 +493,11 @@ kernel void kernel_mul_mm_id_q4_k_ws_f32(
 
     const int32_t r0_base = (int32_t)((tgpig.x * Q4_WS_NSG + sgitg) * Q4_WS_NR0);
     const uint32_t n_hsb = (uint32_t)(args.ne00 / 16);
-    const bool has_r0 = (r0_base < args.ne01);
-    const bool has_r1 = (r0_base + 1 < args.ne01);
 
-    // Fast path: single routed pair skips tg_x staging and threadgroup barriers.
-    if (c_e == 1u) {
-        const uint32_t pair0 = bk.pairs[0];
-        if ((pair0 >> 4) >= (uint32_t)args.ne21 || (pair0 & 0xFu) >= (uint32_t)args.ne20) return;
-        device const float * xp = q4_x_ptr(src1, args, pair0);
-        float acc0 = 0.0f;
-        float acc1 = 0.0f;
-        for (uint32_t hsb = tiisg; hsb < n_hsb; hsb += 32u) {
-            const int32_t ib  = (int32_t)(hsb >> 4);
-            const int32_t il  = (int32_t)(hsb & 15u);
-            const int32_t is  = (il >> 2) * 2;
-            const int32_t il2 = il & 3;
-            const uint32_t shift = (il2 < 2) ? 0u : 4u;
-            const int32_t qs_off = (il >> 2) * 32 + 16 * (il & 1);
-            device const float4 * x4 = (device const float4 *)(xp + hsb * 16u);
-
-            float xsum = 0.0f;
-            float dp0 = 0.0f, dp1 = 0.0f;
-            float dl0 = 0.0f, ml0 = 0.0f, dl1 = 0.0f, ml1 = 0.0f;
-            device const uint32_t * qp0 = nullptr;
-            device const uint32_t * qp1 = nullptr;
-            if (has_r0) {
-                device const block_q4_K * b0 =
-                    (device const block_q4_K *)(w_exp + (uint64_t)r0_base * args.nb01) + ib;
-                const uchar2 sc0 = q4_get_scale_min_k4(is, il2 >> 1, b0->scales);
-                dl0 = float(b0->d) * float(sc0[0]);
-                ml0 = float(b0->dmin) * float(sc0[1]);
-                qp0 = (device const uint32_t *)(b0->qs + qs_off);
-            }
-            if (has_r1) {
-                device const block_q4_K * b1 =
-                    (device const block_q4_K *)(w_exp + (uint64_t)(r0_base + 1) * args.nb01) + ib;
-                const uchar2 sc1 = q4_get_scale_min_k4(is, il2 >> 1, b1->scales);
-                dl1 = float(b1->d) * float(sc1[0]);
-                ml1 = float(b1->dmin) * float(sc1[1]);
-                qp1 = (device const uint32_t *)(b1->qs + qs_off);
-            }
-            for (uint32_t j = 0u; j < 4u; ++j) {
-                const float4 xv = x4[j];
-                xsum += (xv.x + xv.y) + (xv.z + xv.w);
-                if (has_r0) dp0 += q4_dot_q4k_4(qp0[j], shift, xv);
-                if (has_r1) dp1 += q4_dot_q4k_4(qp1[j], shift, xv);
-            }
-            if (has_r0) acc0 += dl0 * dp0 - ml0 * xsum;
-            if (has_r1) acc1 += dl1 * dp1 - ml1 * xsum;
-        }
-        q4_store_pair(dst, args, pair0, r0_base, tiisg, acc0, acc1);
-        return;
+    if (r0_base < args.ne01) {
+        q4_run_q4k_row(w_exp + (uint64_t)r0_base * args.nb01, src1, bk, dst, args, c_e, n_hsb, r0_base, tiisg);
     }
-
-    // Padded [32][5] shared buffer (2,560 B) reduces bank conflicts vs [32][4].
-    threadgroup float4 tg_x[32u * Q4_Q4K_TG_STRIDE];
-
-    for (uint32_t p0 = 0u; p0 < c_e; p0 += Q4_P_TILE) {
-        const uint32_t np = min(Q4_P_TILE, c_e - p0);
-        float acc0[Q4_P_TILE];
-        float acc1[Q4_P_TILE];
-        #pragma unroll
-        for (uint32_t lp = 0u; lp < Q4_P_TILE; ++lp) {
-            acc0[lp] = 0.0f;
-            acc1[lp] = 0.0f;
-        }
-
-        for (uint32_t hsb_base = 0u; hsb_base < n_hsb; hsb_base += 32u) {
-            const uint32_t hsb = hsb_base + tiisg;
-            const bool active = (hsb < n_hsb);
-            const int32_t ib  = (int32_t)(hsb >> 4);
-            const int32_t il  = (int32_t)(hsb & 15u);
-            const int32_t is  = (il >> 2) * 2;
-            const int32_t il2 = il & 3;
-            const uint32_t shift = (il2 < 2) ? 0u : 4u;
-            const int32_t qs_off = (il >> 2) * 32 + 16 * (il & 1);
-
-            float dl0 = 0.0f, ml0 = 0.0f, dl1 = 0.0f, ml1 = 0.0f;
-            uint32_t q00 = 0u, q01 = 0u, q02 = 0u, q03 = 0u;
-            uint32_t q10 = 0u, q11 = 0u, q12 = 0u, q13 = 0u;
-
-            if (active) {
-                if (has_r0) {
-                    device const block_q4_K * b0 =
-                        (device const block_q4_K *)(w_exp + (uint64_t)r0_base * args.nb01) + ib;
-                    const uchar2 sc0 = q4_get_scale_min_k4(is, il2 >> 1, b0->scales);
-                    dl0 = float(b0->d) * float(sc0[0]);
-                    ml0 = float(b0->dmin) * float(sc0[1]);
-                    device const uint32_t * qp0 = (device const uint32_t *)(b0->qs + qs_off);
-                    q00 = qp0[0]; q01 = qp0[1]; q02 = qp0[2]; q03 = qp0[3];
-                }
-                if (has_r1) {
-                    device const block_q4_K * b1 =
-                        (device const block_q4_K *)(w_exp + (uint64_t)(r0_base + 1) * args.nb01) + ib;
-                    const uchar2 sc1 = q4_get_scale_min_k4(is, il2 >> 1, b1->scales);
-                    dl1 = float(b1->d) * float(sc1[0]);
-                    ml1 = float(b1->dmin) * float(sc1[1]);
-                    device const uint32_t * qp1 = (device const uint32_t *)(b1->qs + qs_off);
-                    q10 = qp1[0]; q11 = qp1[1]; q12 = qp1[2]; q13 = qp1[3];
-                }
-            }
-
-            #pragma unroll
-            for (uint32_t lp = 0u; lp < Q4_P_TILE; ++lp) {
-                if (lp < np) {
-                    const uint32_t pair = bk.pairs[p0 + lp];
-                    if ((pair >> 4) < (uint32_t)args.ne21 && (pair & 0xFu) < (uint32_t)args.ne20) {
-                        q4_q4k_pair_accum(
-                            tg_x, q4_x_ptr(src1, args, pair), hsb_base, n_hsb,
-                            active, tiisg, sgitg, shift,
-                            dl0, ml0, dl1, ml1, q00, q01, q02, q03, q10, q11, q12, q13,
-                            acc0[lp], acc1[lp]);
-                    }
-                }
-            }
-        }
-
-        #pragma unroll
-        for (uint32_t lp = 0u; lp < Q4_P_TILE; ++lp) {
-            if (lp < np) {
-                q4_store_pair(dst, args, bk.pairs[p0 + lp], r0_base, tiisg, acc0[lp], acc1[lp]);
-            }
-        }
+    if (r0_base + 1 < args.ne01) {
+        q4_run_q4k_row(w_exp + (uint64_t)(r0_base + 1) * args.nb01, src1, bk, dst, args, c_e, n_hsb, r0_base + 1, tiisg);
     }
 }

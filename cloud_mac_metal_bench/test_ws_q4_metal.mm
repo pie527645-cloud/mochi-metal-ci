@@ -426,6 +426,307 @@ kernel void kernel_page_probe_xor(
     const uint32_t folded = (uint32_t)(v ^ (v >> 32));
     atomic_fetch_xor_explicit(out_xor, folded, memory_order_relaxed);
 }
+
+// --- Benchmark-only micro-ablation kernels (zero impact on ws_q4_gemm.metal) ---
+struct ab_bucket {
+    int32_t  expert_id;
+    uint32_t count;
+    uint32_t pairs[16];
+};
+struct ab_bucket_table {
+    uint32_t  n_unique;
+    uint32_t  overflow;
+    ab_bucket buckets[128];
+};
+
+static inline float ab_lut_bit(uint32_t n) {
+    const uint32_t w = (n & 8u) ? ((n & 4u) ? 0x71594535u : 0x26190D01u)
+                                : ((n & 4u) ? 0xF6EADDCFu : 0xBFAD9881u);
+    return float((int32_t)as_type<char>(uchar(w >> ((n & 3u) << 3))));
+}
+
+static inline float ab_dot_iq4xs_bit(uint32_t q, uint32_t shift, float4 x) {
+    const uint32_t a = (q >> shift) & 0x0F0F0F0Fu;
+    return dot(float4(ab_lut_bit(a & 0xFu), ab_lut_bit((a >> 8) & 0xFu),
+                      ab_lut_bit((a >> 16) & 0xFu), ab_lut_bit((a >> 24) & 0xFu)), x);
+}
+
+static inline float ab_dot_iq4xs_shf(uint32_t q, uint32_t shift, float4 x, float lut_lane) {
+    const uint32_t a = (q >> shift) & 0x0F0F0F0Fu;
+    return dot(float4(simd_shuffle(lut_lane, ushort(a & 0xFu)),
+                      simd_shuffle(lut_lane, ushort((a >> 8) & 0xFu)),
+                      simd_shuffle(lut_lane, ushort((a >> 16) & 0xFu)),
+                      simd_shuffle(lut_lane, ushort((a >> 24) & 0xFu))), x);
+}
+
+static inline float ab_dot_iq4xs_const(uint32_t q, uint32_t shift, float4 x) {
+    const uint32_t a = (q >> shift) & 0x0F0F0F0Fu;
+    return dot(float4(kvalues_iq4nl_f[a & 0xFu], kvalues_iq4nl_f[(a >> 8) & 0xFu],
+                      kvalues_iq4nl_f[(a >> 16) & 0xFu], kvalues_iq4nl_f[(a >> 24) & 0xFu]), x);
+}
+
+static inline float ab_iq4xs_scale(device const block_iq4_xs * b, int32_t ib32) {
+    const int32_t ls = (int32_t)((((uint32_t)b->scales_l[ib32 >> 1] >> (4u * (uint32_t)(ib32 & 1))) & 0xFu) |
+                                 ((((uint32_t)b->scales_h >> (2u * (uint32_t)ib32)) & 0x3u) << 4));
+    return float(b->d) * float(ls - 32);
+}
+
+static inline device const float * ab_x_ptr(device const char * src1, constant q4_ws_kargs & args, uint32_t pair) {
+    const uint32_t tok = pair >> 4;
+    const uint32_t k   = pair & 0xFu;
+    const uint32_t i11 = (args.ne11 <= 1) ? 0u : min(k, (uint32_t)(args.ne11 - 1));
+    return (device const float *)(src1 + (uint64_t)tok * args.nb12 + (uint64_t)i11 * args.nb11);
+}
+
+// NR0=1, tg=(32,8,1), constant LUT, uint2 qs loads
+kernel void ab_iq4xs_nr1_tg8(
+        constant q4_ws_kargs & args        [[buffer(0)]],
+        device const char * src0           [[buffer(1)]],
+        device const char * src1           [[buffer(2)]],
+        device const ab_bucket_table * tbl [[buffer(3)]],
+        device char * dst                  [[buffer(4)]],
+        uint3 tgpig                        [[threadgroup_position_in_grid]],
+        ushort tiisg                       [[thread_index_in_simdgroup]],
+        ushort sgitg                       [[simdgroup_index_in_threadgroup]]) {
+    const int32_t row = (int32_t)(tgpig.x * 8u + sgitg);
+    if (tgpig.y >= tbl->n_unique || row >= args.ne01) return;
+    device const ab_bucket * bk = &tbl->buckets[tgpig.y];
+    const uint32_t c_e = min(bk->count, 16u);
+    device const char * w_row = src0 + (uint64_t)bk->expert_id * args.nb02 + (uint64_t)row * args.nb01;
+    const uint32_t n_sb = (uint32_t)(args.ne00 / 32);
+    for (uint32_t p0 = 0u; p0 < c_e; p0 += 4u) {
+        const uint32_t np = min(4u, c_e - p0);
+        device const float * xp0 = ab_x_ptr(src1, args, bk->pairs[p0]);
+        device const float * xp1 = (np > 1u) ? ab_x_ptr(src1, args, bk->pairs[p0 + 1u]) : nullptr;
+        device const float * xp2 = (np > 2u) ? ab_x_ptr(src1, args, bk->pairs[p0 + 2u]) : nullptr;
+        device const float * xp3 = (np > 3u) ? ab_x_ptr(src1, args, bk->pairs[p0 + 3u]) : nullptr;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        for (uint32_t sb = tiisg; sb < n_sb; sb += 32u) {
+            device const block_iq4_xs * b = (device const block_iq4_xs *)w_row + (sb >> 3);
+            const int32_t ib32 = (int32_t)(sb & 7u);
+            const float d0 = ab_iq4xs_scale(b, ib32);
+            device const uint2 * qp = (device const uint2 *)(b->qs + 16 * ib32);
+            const uint2 qlo = qp[0], qhi = qp[1];
+            const uint32_t xo = sb * 32u;
+            if (np == 1u) {
+                device const float4 * x4 = (device const float4 *)(xp0 + xo);
+                a0 += d0 * (ab_dot_iq4xs_const(qlo.x, 0u, x4[0]) + ab_dot_iq4xs_const(qlo.y, 0u, x4[1]) +
+                            ab_dot_iq4xs_const(qhi.x, 0u, x4[2]) + ab_dot_iq4xs_const(qhi.y, 0u, x4[3]) +
+                            ab_dot_iq4xs_const(qlo.x, 4u, x4[4]) + ab_dot_iq4xs_const(qlo.y, 4u, x4[5]) +
+                            ab_dot_iq4xs_const(qhi.x, 4u, x4[6]) + ab_dot_iq4xs_const(qhi.y, 4u, x4[7]));
+            } else {
+                device const float4 * x4 = (device const float4 *)(xp0 + xo);
+                a0 += d0 * (ab_dot_iq4xs_const(qlo.x, 0u, x4[0]) + ab_dot_iq4xs_const(qlo.y, 0u, x4[1]) +
+                            ab_dot_iq4xs_const(qhi.x, 0u, x4[2]) + ab_dot_iq4xs_const(qhi.y, 0u, x4[3]) +
+                            ab_dot_iq4xs_const(qlo.x, 4u, x4[4]) + ab_dot_iq4xs_const(qlo.y, 4u, x4[5]) +
+                            ab_dot_iq4xs_const(qhi.x, 4u, x4[6]) + ab_dot_iq4xs_const(qhi.y, 4u, x4[7]));
+                if (np > 1u) { x4 = (device const float4 *)(xp1 + xo);
+                    a1 += d0 * (ab_dot_iq4xs_const(qlo.x, 0u, x4[0]) + ab_dot_iq4xs_const(qlo.y, 0u, x4[1]) +
+                                ab_dot_iq4xs_const(qhi.x, 0u, x4[2]) + ab_dot_iq4xs_const(qhi.y, 0u, x4[3]) +
+                                ab_dot_iq4xs_const(qlo.x, 4u, x4[4]) + ab_dot_iq4xs_const(qlo.y, 4u, x4[5]) +
+                                ab_dot_iq4xs_const(qhi.x, 4u, x4[6]) + ab_dot_iq4xs_const(qhi.y, 4u, x4[7])); }
+                if (np > 2u) { x4 = (device const float4 *)(xp2 + xo);
+                    a2 += d0 * (ab_dot_iq4xs_const(qlo.x, 0u, x4[0]) + ab_dot_iq4xs_const(qlo.y, 0u, x4[1]) +
+                                ab_dot_iq4xs_const(qhi.x, 0u, x4[2]) + ab_dot_iq4xs_const(qhi.y, 0u, x4[3]) +
+                                ab_dot_iq4xs_const(qlo.x, 4u, x4[4]) + ab_dot_iq4xs_const(qlo.y, 4u, x4[5]) +
+                                ab_dot_iq4xs_const(qhi.x, 4u, x4[6]) + ab_dot_iq4xs_const(qhi.y, 4u, x4[7])); }
+                if (np > 3u) { x4 = (device const float4 *)(xp3 + xo);
+                    a3 += d0 * (ab_dot_iq4xs_const(qlo.x, 0u, x4[0]) + ab_dot_iq4xs_const(qlo.y, 0u, x4[1]) +
+                                ab_dot_iq4xs_const(qhi.x, 0u, x4[2]) + ab_dot_iq4xs_const(qhi.y, 0u, x4[3]) +
+                                ab_dot_iq4xs_const(qlo.x, 4u, x4[4]) + ab_dot_iq4xs_const(qlo.y, 4u, x4[5]) +
+                                ab_dot_iq4xs_const(qhi.x, 4u, x4[6]) + ab_dot_iq4xs_const(qhi.y, 4u, x4[7])); }
+            }
+        }
+        float s = simd_sum(a0); if (tiisg == 0) { uint32_t pr = bk->pairs[p0]; ((device float *)(dst + (uint64_t)(pr >> 4) * args.dst_nb2 + (uint64_t)(pr & 0xFu) * args.dst_nb1))[row] = s; }
+        if (np > 1u) { s = simd_sum(a1); if (tiisg == 0) { uint32_t pr = bk->pairs[p0 + 1u]; ((device float *)(dst + (uint64_t)(pr >> 4) * args.dst_nb2 + (uint64_t)(pr & 0xFu) * args.dst_nb1))[row] = s; } }
+        if (np > 2u) { s = simd_sum(a2); if (tiisg == 0) { uint32_t pr = bk->pairs[p0 + 2u]; ((device float *)(dst + (uint64_t)(pr >> 4) * args.dst_nb2 + (uint64_t)(pr & 0xFu) * args.dst_nb1))[row] = s; } }
+        if (np > 3u) { s = simd_sum(a3); if (tiisg == 0) { uint32_t pr = bk->pairs[p0 + 3u]; ((device float *)(dst + (uint64_t)(pr >> 4) * args.dst_nb2 + (uint64_t)(pr & 0xFu) * args.dst_nb1))[row] = s; } }
+    }
+}
+
+// NR0=1, tg=(32,8,1), bit-packed register IQ4_NL LUT
+kernel void ab_iq4xs_bitlut_nr1_tg8(
+        constant q4_ws_kargs & args        [[buffer(0)]],
+        device const char * src0           [[buffer(1)]],
+        device const char * src1           [[buffer(2)]],
+        device const ab_bucket_table * tbl [[buffer(3)]],
+        device char * dst                  [[buffer(4)]],
+        uint3 tgpig                        [[threadgroup_position_in_grid]],
+        ushort tiisg                       [[thread_index_in_simdgroup]],
+        ushort sgitg                       [[simdgroup_index_in_threadgroup]]) {
+    const int32_t row = (int32_t)(tgpig.x * 8u + sgitg);
+    if (tgpig.y >= tbl->n_unique || row >= args.ne01) return;
+    device const ab_bucket * bk = &tbl->buckets[tgpig.y];
+    const uint32_t c_e = min(bk->count, 16u);
+    device const char * w_row = src0 + (uint64_t)bk->expert_id * args.nb02 + (uint64_t)row * args.nb01;
+    const uint32_t n_sb = (uint32_t)(args.ne00 / 32);
+    for (uint32_t p0 = 0u; p0 < c_e; p0 += 4u) {
+        const uint32_t np = min(4u, c_e - p0);
+        device const float * xp0 = ab_x_ptr(src1, args, bk->pairs[p0]);
+        device const float * xp1 = (np > 1u) ? ab_x_ptr(src1, args, bk->pairs[p0 + 1u]) : nullptr;
+        device const float * xp2 = (np > 2u) ? ab_x_ptr(src1, args, bk->pairs[p0 + 2u]) : nullptr;
+        device const float * xp3 = (np > 3u) ? ab_x_ptr(src1, args, bk->pairs[p0 + 3u]) : nullptr;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        for (uint32_t sb = tiisg; sb < n_sb; sb += 32u) {
+            device const block_iq4_xs * b = (device const block_iq4_xs *)w_row + (sb >> 3);
+            const int32_t ib32 = (int32_t)(sb & 7u);
+            const float d0 = ab_iq4xs_scale(b, ib32);
+            device const uint2 * qp = (device const uint2 *)(b->qs + 16 * ib32);
+            const uint2 qlo = qp[0], qhi = qp[1];
+            const uint32_t xo = sb * 32u;
+            device const float4 * x4 = (device const float4 *)(xp0 + xo);
+            a0 += d0 * (ab_dot_iq4xs_bit(qlo.x, 0u, x4[0]) + ab_dot_iq4xs_bit(qlo.y, 0u, x4[1]) +
+                        ab_dot_iq4xs_bit(qhi.x, 0u, x4[2]) + ab_dot_iq4xs_bit(qhi.y, 0u, x4[3]) +
+                        ab_dot_iq4xs_bit(qlo.x, 4u, x4[4]) + ab_dot_iq4xs_bit(qlo.y, 4u, x4[5]) +
+                        ab_dot_iq4xs_bit(qhi.x, 4u, x4[6]) + ab_dot_iq4xs_bit(qhi.y, 4u, x4[7]));
+            if (np > 1u) { x4 = (device const float4 *)(xp1 + xo);
+                a1 += d0 * (ab_dot_iq4xs_bit(qlo.x, 0u, x4[0]) + ab_dot_iq4xs_bit(qlo.y, 0u, x4[1]) +
+                            ab_dot_iq4xs_bit(qhi.x, 0u, x4[2]) + ab_dot_iq4xs_bit(qhi.y, 0u, x4[3]) +
+                            ab_dot_iq4xs_bit(qlo.x, 4u, x4[4]) + ab_dot_iq4xs_bit(qlo.y, 4u, x4[5]) +
+                            ab_dot_iq4xs_bit(qhi.x, 4u, x4[6]) + ab_dot_iq4xs_bit(qhi.y, 4u, x4[7])); }
+            if (np > 2u) { x4 = (device const float4 *)(xp2 + xo);
+                a2 += d0 * (ab_dot_iq4xs_bit(qlo.x, 0u, x4[0]) + ab_dot_iq4xs_bit(qlo.y, 0u, x4[1]) +
+                            ab_dot_iq4xs_bit(qhi.x, 0u, x4[2]) + ab_dot_iq4xs_bit(qhi.y, 0u, x4[3]) +
+                            ab_dot_iq4xs_bit(qlo.x, 4u, x4[4]) + ab_dot_iq4xs_bit(qlo.y, 4u, x4[5]) +
+                            ab_dot_iq4xs_bit(qhi.x, 4u, x4[6]) + ab_dot_iq4xs_bit(qhi.y, 4u, x4[7])); }
+            if (np > 3u) { x4 = (device const float4 *)(xp3 + xo);
+                a3 += d0 * (ab_dot_iq4xs_bit(qlo.x, 0u, x4[0]) + ab_dot_iq4xs_bit(qlo.y, 0u, x4[1]) +
+                            ab_dot_iq4xs_bit(qhi.x, 0u, x4[2]) + ab_dot_iq4xs_bit(qhi.y, 0u, x4[3]) +
+                            ab_dot_iq4xs_bit(qlo.x, 4u, x4[4]) + ab_dot_iq4xs_bit(qlo.y, 4u, x4[5]) +
+                            ab_dot_iq4xs_bit(qhi.x, 4u, x4[6]) + ab_dot_iq4xs_bit(qhi.y, 4u, x4[7])); }
+        }
+        float s = simd_sum(a0); if (tiisg == 0) { uint32_t pr = bk->pairs[p0]; ((device float *)(dst + (uint64_t)(pr >> 4) * args.dst_nb2 + (uint64_t)(pr & 0xFu) * args.dst_nb1))[row] = s; }
+        if (np > 1u) { s = simd_sum(a1); if (tiisg == 0) { uint32_t pr = bk->pairs[p0 + 1u]; ((device float *)(dst + (uint64_t)(pr >> 4) * args.dst_nb2 + (uint64_t)(pr & 0xFu) * args.dst_nb1))[row] = s; } }
+        if (np > 2u) { s = simd_sum(a2); if (tiisg == 0) { uint32_t pr = bk->pairs[p0 + 2u]; ((device float *)(dst + (uint64_t)(pr >> 4) * args.dst_nb2 + (uint64_t)(pr & 0xFu) * args.dst_nb1))[row] = s; } }
+        if (np > 3u) { s = simd_sum(a3); if (tiisg == 0) { uint32_t pr = bk->pairs[p0 + 3u]; ((device float *)(dst + (uint64_t)(pr >> 4) * args.dst_nb2 + (uint64_t)(pr & 0xFu) * args.dst_nb1))[row] = s; } }
+    }
+}
+
+// NR0=1, tg=(32,8,1), simd_shuffle IQ4_NL LUT (requires n_sb multiple of 32, e.g. K=2048)
+kernel void ab_iq4xs_shflut_nr1_tg8(
+        constant q4_ws_kargs & args        [[buffer(0)]],
+        device const char * src0           [[buffer(1)]],
+        device const char * src1           [[buffer(2)]],
+        device const ab_bucket_table * tbl [[buffer(3)]],
+        device char * dst                  [[buffer(4)]],
+        uint3 tgpig                        [[threadgroup_position_in_grid]],
+        ushort tiisg                       [[thread_index_in_simdgroup]],
+        ushort sgitg                       [[simdgroup_index_in_threadgroup]]) {
+    const int32_t row = (int32_t)(tgpig.x * 8u + sgitg);
+    if (tgpig.y >= tbl->n_unique || row >= args.ne01) return;
+    const float lut_lane = kvalues_iq4nl_f[tiisg & 15u];
+    device const ab_bucket * bk = &tbl->buckets[tgpig.y];
+    const uint32_t c_e = min(bk->count, 16u);
+    device const char * w_row = src0 + (uint64_t)bk->expert_id * args.nb02 + (uint64_t)row * args.nb01;
+    const uint32_t n_sb = (uint32_t)(args.ne00 / 32);
+    for (uint32_t p0 = 0u; p0 < c_e; p0 += 4u) {
+        const uint32_t np = min(4u, c_e - p0);
+        device const float * xp0 = ab_x_ptr(src1, args, bk->pairs[p0]);
+        device const float * xp1 = (np > 1u) ? ab_x_ptr(src1, args, bk->pairs[p0 + 1u]) : nullptr;
+        device const float * xp2 = (np > 2u) ? ab_x_ptr(src1, args, bk->pairs[p0 + 2u]) : nullptr;
+        device const float * xp3 = (np > 3u) ? ab_x_ptr(src1, args, bk->pairs[p0 + 3u]) : nullptr;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        for (uint32_t sb = tiisg; sb < n_sb; sb += 32u) {
+            device const block_iq4_xs * b = (device const block_iq4_xs *)w_row + (sb >> 3);
+            const int32_t ib32 = (int32_t)(sb & 7u);
+            const float d0 = ab_iq4xs_scale(b, ib32);
+            device const uint2 * qp = (device const uint2 *)(b->qs + 16 * ib32);
+            const uint2 qlo = qp[0], qhi = qp[1];
+            const uint32_t xo = sb * 32u;
+            device const float4 * x4 = (device const float4 *)(xp0 + xo);
+            a0 += d0 * (ab_dot_iq4xs_shf(qlo.x, 0u, x4[0], lut_lane) + ab_dot_iq4xs_shf(qlo.y, 0u, x4[1], lut_lane) +
+                        ab_dot_iq4xs_shf(qhi.x, 0u, x4[2], lut_lane) + ab_dot_iq4xs_shf(qhi.y, 0u, x4[3], lut_lane) +
+                        ab_dot_iq4xs_shf(qlo.x, 4u, x4[4], lut_lane) + ab_dot_iq4xs_shf(qlo.y, 4u, x4[5], lut_lane) +
+                        ab_dot_iq4xs_shf(qhi.x, 4u, x4[6], lut_lane) + ab_dot_iq4xs_shf(qhi.y, 4u, x4[7], lut_lane));
+            if (np > 1u) { x4 = (device const float4 *)(xp1 + xo);
+                a1 += d0 * (ab_dot_iq4xs_shf(qlo.x, 0u, x4[0], lut_lane) + ab_dot_iq4xs_shf(qlo.y, 0u, x4[1], lut_lane) +
+                            ab_dot_iq4xs_shf(qhi.x, 0u, x4[2], lut_lane) + ab_dot_iq4xs_shf(qhi.y, 0u, x4[3], lut_lane) +
+                            ab_dot_iq4xs_shf(qlo.x, 4u, x4[4], lut_lane) + ab_dot_iq4xs_shf(qlo.y, 4u, x4[5], lut_lane) +
+                            ab_dot_iq4xs_shf(qhi.x, 4u, x4[6], lut_lane) + ab_dot_iq4xs_shf(qhi.y, 4u, x4[7], lut_lane)); }
+            if (np > 2u) { x4 = (device const float4 *)(xp2 + xo);
+                a2 += d0 * (ab_dot_iq4xs_shf(qlo.x, 0u, x4[0], lut_lane) + ab_dot_iq4xs_shf(qlo.y, 0u, x4[1], lut_lane) +
+                            ab_dot_iq4xs_shf(qhi.x, 0u, x4[2], lut_lane) + ab_dot_iq4xs_shf(qhi.y, 0u, x4[3], lut_lane) +
+                            ab_dot_iq4xs_shf(qlo.x, 4u, x4[4], lut_lane) + ab_dot_iq4xs_shf(qlo.y, 4u, x4[5], lut_lane) +
+                            ab_dot_iq4xs_shf(qhi.x, 4u, x4[6], lut_lane) + ab_dot_iq4xs_shf(qhi.y, 4u, x4[7], lut_lane)); }
+            if (np > 3u) { x4 = (device const float4 *)(xp3 + xo);
+                a3 += d0 * (ab_dot_iq4xs_shf(qlo.x, 0u, x4[0], lut_lane) + ab_dot_iq4xs_shf(qlo.y, 0u, x4[1], lut_lane) +
+                            ab_dot_iq4xs_shf(qhi.x, 0u, x4[2], lut_lane) + ab_dot_iq4xs_shf(qhi.y, 0u, x4[3], lut_lane) +
+                            ab_dot_iq4xs_shf(qlo.x, 4u, x4[4], lut_lane) + ab_dot_iq4xs_shf(qlo.y, 4u, x4[5], lut_lane) +
+                            ab_dot_iq4xs_shf(qhi.x, 4u, x4[6], lut_lane) + ab_dot_iq4xs_shf(qhi.y, 4u, x4[7], lut_lane)); }
+        }
+        float s = simd_sum(a0); if (tiisg == 0) { uint32_t pr = bk->pairs[p0]; ((device float *)(dst + (uint64_t)(pr >> 4) * args.dst_nb2 + (uint64_t)(pr & 0xFu) * args.dst_nb1))[row] = s; }
+        if (np > 1u) { s = simd_sum(a1); if (tiisg == 0) { uint32_t pr = bk->pairs[p0 + 1u]; ((device float *)(dst + (uint64_t)(pr >> 4) * args.dst_nb2 + (uint64_t)(pr & 0xFu) * args.dst_nb1))[row] = s; } }
+        if (np > 2u) { s = simd_sum(a2); if (tiisg == 0) { uint32_t pr = bk->pairs[p0 + 2u]; ((device float *)(dst + (uint64_t)(pr >> 4) * args.dst_nb2 + (uint64_t)(pr & 0xFu) * args.dst_nb1))[row] = s; } }
+        if (np > 3u) { s = simd_sum(a3); if (tiisg == 0) { uint32_t pr = bk->pairs[p0 + 3u]; ((device float *)(dst + (uint64_t)(pr >> 4) * args.dst_nb2 + (uint64_t)(pr & 0xFu) * args.dst_nb1))[row] = s; } }
+    }
+}
+
+static inline float ab_dot_q4k_sub16(
+        uint4 qv, uint32_t shift, float dl, float ml, device const float4 * x4) {
+    float xsum = 0.0f, dp = 0.0f;
+    float4 xv = x4[0];
+    xsum += (xv.x + xv.y) + (xv.z + xv.w);
+    uint32_t a = (qv.x >> shift) & 0x0F0F0F0Fu;
+    dp += dot(float4(float(a & 0xFu), float((a >> 8) & 0xFu), float((a >> 16) & 0xFu), float((a >> 24) & 0xFu)), xv);
+    xv = x4[1];
+    xsum += (xv.x + xv.y) + (xv.z + xv.w);
+    a = (qv.y >> shift) & 0x0F0F0F0Fu;
+    dp += dot(float4(float(a & 0xFu), float((a >> 8) & 0xFu), float((a >> 16) & 0xFu), float((a >> 24) & 0xFu)), xv);
+    xv = x4[2];
+    xsum += (xv.x + xv.y) + (xv.z + xv.w);
+    a = (qv.z >> shift) & 0x0F0F0F0Fu;
+    dp += dot(float4(float(a & 0xFu), float((a >> 8) & 0xFu), float((a >> 16) & 0xFu), float((a >> 24) & 0xFu)), xv);
+    xv = x4[3];
+    xsum += (xv.x + xv.y) + (xv.z + xv.w);
+    a = (qv.w >> shift) & 0x0F0F0F0Fu;
+    dp += dot(float4(float(a & 0xFu), float((a >> 8) & 0xFu), float((a >> 16) & 0xFu), float((a >> 24) & 0xFu)), xv);
+    return dl * dp - ml * xsum;
+}
+
+// NR0=1, tg=(32,8,1), Q4_K uint4 qs load
+kernel void ab_q4k_nr1_tg8(
+        constant q4_ws_kargs & args        [[buffer(0)]],
+        device const char * src0           [[buffer(1)]],
+        device const char * src1           [[buffer(2)]],
+        device const ab_bucket_table * tbl [[buffer(3)]],
+        device char * dst                  [[buffer(4)]],
+        uint3 tgpig                        [[threadgroup_position_in_grid]],
+        ushort tiisg                       [[thread_index_in_simdgroup]],
+        ushort sgitg                       [[simdgroup_index_in_threadgroup]]) {
+    const int32_t row = (int32_t)(tgpig.x * 8u + sgitg);
+    if (tgpig.y >= tbl->n_unique || row >= args.ne01) return;
+    device const ab_bucket * bk = &tbl->buckets[tgpig.y];
+    const uint32_t c_e = min(bk->count, 16u);
+    device const char * w_row = src0 + (uint64_t)bk->expert_id * args.nb02 + (uint64_t)row * args.nb01;
+    const uint32_t n_hsb = (uint32_t)(args.ne00 / 16);
+    for (uint32_t p0 = 0u; p0 < c_e; p0 += 4u) {
+        const uint32_t np = min(4u, c_e - p0);
+        device const float * xp0 = ab_x_ptr(src1, args, bk->pairs[p0]);
+        device const float * xp1 = (np > 1u) ? ab_x_ptr(src1, args, bk->pairs[p0 + 1u]) : nullptr;
+        device const float * xp2 = (np > 2u) ? ab_x_ptr(src1, args, bk->pairs[p0 + 2u]) : nullptr;
+        device const float * xp3 = (np > 3u) ? ab_x_ptr(src1, args, bk->pairs[p0 + 3u]) : nullptr;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        for (uint32_t hsb = tiisg; hsb < n_hsb; hsb += 32u) {
+            const int32_t ib = (int32_t)(hsb >> 4), il = (int32_t)(hsb & 15u);
+            const int32_t is = (il >> 2) * 2, il2 = il & 3;
+            const uint32_t shift = (il2 < 2) ? 0u : 4u;
+            device const block_q4_K * b = (device const block_q4_K *)w_row + ib;
+            const uchar2 sc = naive_get_scale_min_k4(is, il2 >> 1, b->scales);
+            const float dl = float(b->d) * float(sc[0]);
+            const float ml = float(b->dmin) * float(sc[1]);
+            const uint4 qv = *(device const uint4 *)(b->qs + (il >> 2) * 32 + 16 * (il & 1));
+            const uint32_t xo = hsb * 16u;
+            a0 += ab_dot_q4k_sub16(qv, shift, dl, ml, (device const float4 *)(xp0 + xo));
+            if (np > 1u) a1 += ab_dot_q4k_sub16(qv, shift, dl, ml, (device const float4 *)(xp1 + xo));
+            if (np > 2u) a2 += ab_dot_q4k_sub16(qv, shift, dl, ml, (device const float4 *)(xp2 + xo));
+            if (np > 3u) a3 += ab_dot_q4k_sub16(qv, shift, dl, ml, (device const float4 *)(xp3 + xo));
+        }
+        float s = simd_sum(a0); if (tiisg == 0) { uint32_t pr = bk->pairs[p0]; ((device float *)(dst + (uint64_t)(pr >> 4) * args.dst_nb2 + (uint64_t)(pr & 0xFu) * args.dst_nb1))[row] = s; }
+        if (np > 1u) { s = simd_sum(a1); if (tiisg == 0) { uint32_t pr = bk->pairs[p0 + 1u]; ((device float *)(dst + (uint64_t)(pr >> 4) * args.dst_nb2 + (uint64_t)(pr & 0xFu) * args.dst_nb1))[row] = s; } }
+        if (np > 2u) { s = simd_sum(a2); if (tiisg == 0) { uint32_t pr = bk->pairs[p0 + 2u]; ((device float *)(dst + (uint64_t)(pr >> 4) * args.dst_nb2 + (uint64_t)(pr & 0xFu) * args.dst_nb1))[row] = s; } }
+        if (np > 3u) { s = simd_sum(a3); if (tiisg == 0) { uint32_t pr = bk->pairs[p0 + 3u]; ((device float *)(dst + (uint64_t)(pr >> 4) * args.dst_nb2 + (uint64_t)(pr & 0xFu) * args.dst_nb1))[row] = s; } }
+    }
+}
 )MSL";
 
 static double percentile_sorted(const std::vector<double> & sorted, double p) {
@@ -814,6 +1115,38 @@ static double mach_time_us(uint64_t ticks, const mach_timebase_info_data_t & tb)
     return ((double)ticks * (double)tb.numer / (double)tb.denom) / 1000.0;
 }
 
+static const char * vm_state_name(int s) {
+    switch (s & VM_PURGABLE_STATE_MASK) {
+        case VM_PURGABLE_NONVOLATILE: return "NONVOLATILE";
+        case VM_PURGABLE_VOLATILE:    return "VOLATILE";
+        case VM_PURGABLE_EMPTY:       return "EMPTY";
+        case VM_PURGABLE_DENY:        return "DENY";
+        default:                      return "OTHER";
+    }
+}
+
+static const char * mtl_state_name(NSUInteger s) {
+    switch ((MTLPurgeableState)s) {
+        case MTLPurgeableStateKeepCurrent: return "KeepCurrent";
+        case MTLPurgeableStateNonVolatile: return "NonVolatile";
+        case MTLPurgeableStateVolatile:    return "Volatile";
+        case MTLPurgeableStateEmpty:       return "Empty";
+        default:                           return "Unknown";
+    }
+}
+
+static void print_vm_snap(const char * tag, const task_vm_info_data_t & vm) {
+    auto mib = [](uint64_t b) -> double { return (double)b / (1024.0 * 1024.0); };
+    printf("  [%s] phys_fp=%.1f internal=%.1f comp=%.1f ext=%.1f reuse=%.1f res=%.1f p_pmap=%.1f p_res=%.1f p_virt=%.1f led_nv=%.1f led_vol=%.1f led_vol_c=%.1f\n",
+           tag,
+           mib(vm.phys_footprint), mib(vm.internal), mib(vm.compressed),
+           mib(vm.external), mib(vm.reusable), mib(vm.resident_size),
+           mib(vm.purgeable_volatile_pmap), mib(vm.purgeable_volatile_resident),
+           mib(vm.purgeable_volatile_virtual),
+           mib(vm.ledger_purgeable_nonvolatile), mib(vm.ledger_purgeable_volatile),
+           mib(vm.ledger_purgeable_volatile_compressed));
+}
+
 static void run_tier2_probe(
         id<MTLDevice> dev,
         id<MTLCommandQueue> queue,
@@ -853,16 +1186,24 @@ static void run_tier2_probe(
 
     auto mib = [](uint64_t b) -> double { return (double)b / (1024.0 * 1024.0); };
 
+    printf("\n=== XNU Tier-2 Purgeability Probe (128 MiB slab, full task_vm_info ledger) ===\n");
+    printf("note: constants VM_PURGABLE_{NONVOLATILE=%d,VOLATILE=%d,EMPTY=%d} MTLPurgeableState{Keep=%lu,NV=%lu,Vol=%lu,Empty=%lu}\n",
+           VM_PURGABLE_NONVOLATILE, VM_PURGABLE_VOLATILE, VM_PURGABLE_EMPTY,
+           (unsigned long)MTLPurgeableStateKeepCurrent, (unsigned long)MTLPurgeableStateNonVolatile,
+           (unsigned long)MTLPurgeableStateVolatile, (unsigned long)MTLPurgeableStateEmpty);
+
     // Probe 1: vm_allocate(VM_FLAGS_PURGABLE) + vm_purgable_control + newBufferWithBytesNoCopy.
     bool p1_ok = false, p1_gpu_before = false, p1_gpu_after = false, p1_purged = false;
     double p1_base = 0, p1_dirty = 0, p1_vol = 0, p1_vol_50ms = 0, p1_rest = 0, p1_drop = 0;
-    double p1_pmap_vol = 0, p1_res_dirty = 0, p1_res_vol = 0;
-    int p1_prev_state = -1;
-    kern_return_t kr_alloc = KERN_FAILURE, kr_vol = KERN_FAILURE, kr_rest = KERN_FAILURE;
+    int p1_get_state = -1, p1_prev_state = -1;
+    task_vm_info_data_t p1_vm1 = {}, p1_vm2b = {};
+    kern_return_t kr_alloc = KERN_FAILURE, kr_vol = KERN_FAILURE, kr_get = KERN_FAILURE, kr_rest = KERN_FAILURE;
     {
-        task_vm_info_data_t vm0, vm1, vm2, vm2b, vm3;
+        task_vm_info_data_t vm0, vm2, vm3;
         query_vm_info(&vm0);
         p1_base = mib(vm0.phys_footprint);
+        printf("Probe1 vm_allocate(VM_FLAGS_PURGABLE)+bytesNoCopy:\n");
+        print_vm_snap("P1_base", vm0);
 
         vm_address_t addr = 0;
         kr_alloc = vm_allocate(mach_task_self(), &addr, slab_sz, VM_FLAGS_ANYWHERE | VM_FLAGS_PURGABLE);
@@ -874,21 +1215,24 @@ static void run_tier2_probe(
                                                   deallocator:nil];
             uint32_t xor0 = 0u;
             p1_gpu_before = (buf != nil) && run_gpu_xor(buf, &xor0) && (xor0 == expected);
-            query_vm_info(&vm1);
-            p1_dirty = mib(vm1.phys_footprint);
-            p1_res_dirty = mib(vm1.resident_size);
+            query_vm_info(&p1_vm1);
+            p1_dirty = mib(p1_vm1.phys_footprint);
+            print_vm_snap("P1_dirty", p1_vm1);
 
             int state = VM_PURGABLE_VOLATILE | VM_PURGABLE_ORDERING_OBSOLETE;
             kr_vol = vm_purgable_control(mach_task_self(), addr, VM_PURGABLE_SET_STATE, &state);
+            int gstate = 0;
+            kr_get = vm_purgable_control(mach_task_self(), addr, VM_PURGABLE_GET_STATE, &gstate);
+            p1_get_state = gstate;
             query_vm_info(&vm2);
             p1_vol = mib(vm2.phys_footprint);
-            p1_pmap_vol = mib(vm2.purgeable_volatile_pmap);
-            p1_res_vol = mib(vm2.resident_size);
+            print_vm_snap("P1_vol_0ms", vm2);
 
             usleep(50000);
-            query_vm_info(&vm2b);
-            p1_vol_50ms = mib(vm2b.phys_footprint);
+            query_vm_info(&p1_vm2b);
+            p1_vol_50ms = mib(p1_vm2b.phys_footprint);
             p1_drop = p1_dirty - p1_vol_50ms;
+            print_vm_snap("P1_vol_50ms", p1_vm2b);
 
             int rstate = VM_PURGABLE_NONVOLATILE;
             kr_rest = vm_purgable_control(mach_task_self(), addr, VM_PURGABLE_SET_STATE, &rstate);
@@ -896,6 +1240,7 @@ static void run_tier2_probe(
             p1_purged = ((rstate & VM_PURGABLE_STATE_MASK) == VM_PURGABLE_EMPTY);
             query_vm_info(&vm3);
             p1_rest = mib(vm3.phys_footprint);
+            print_vm_snap("P1_restored", vm3);
 
             if (buf != nil) {
                 uint32_t xor1 = 0u;
@@ -906,42 +1251,50 @@ static void run_tier2_probe(
             vm_deallocate(mach_task_self(), addr, slab_sz);
             p1_ok = (kr_vol == KERN_SUCCESS && kr_rest == KERN_SUCCESS && p1_gpu_before && p1_gpu_after);
         }
+        printf("  P1_summary: kr=(alloc=%d,vol=%d,get=%d,rest=%d) get_state=%d(%s) prev_state=%d(%s) purged=%d drop=%.1fMiB gpu=(%d->%d)\n",
+               kr_alloc, kr_vol, kr_get, kr_rest,
+               p1_get_state, vm_state_name(p1_get_state),
+               p1_prev_state, vm_state_name(p1_prev_state),
+               (int)p1_purged, p1_drop, (int)p1_gpu_before, (int)p1_gpu_after);
     }
 
     // Probe 2: newBufferWithLength(StorageModeShared) + setPurgeableState.
     bool p2_ok = false, p2_gpu_before = false, p2_gpu_after = false, p2_purged = false;
     double p2_base = 0, p2_dirty = 0, p2_vol = 0, p2_vol_50ms = 0, p2_rest = 0, p2_drop = 0;
-    double p2_pmap_vol = 0, p2_res_dirty = 0, p2_res_vol = 0;
     NSUInteger p2_prev_state = 0;
+    task_vm_info_data_t p2_vm1 = {}, p2_vm2b = {};
     {
-        task_vm_info_data_t vm0, vm1, vm2, vm2b, vm3;
+        task_vm_info_data_t vm0, vm2, vm3;
         query_vm_info(&vm0);
         p2_base = mib(vm0.phys_footprint);
+        printf("Probe2 newBufferWithLength(StorageModeShared)+setPurgeableState:\n");
+        print_vm_snap("P2_base", vm0);
 
         id<MTLBuffer> buf = [dev newBufferWithLength:slab_sz options:MTLResourceStorageModeShared];
         if (buf != nil) {
             const uint32_t expected = fill_pattern(buf.contents);
             uint32_t xor0 = 0u;
             p2_gpu_before = run_gpu_xor(buf, &xor0) && (xor0 == expected);
-            query_vm_info(&vm1);
-            p2_dirty = mib(vm1.phys_footprint);
-            p2_res_dirty = mib(vm1.resident_size);
+            query_vm_info(&p2_vm1);
+            p2_dirty = mib(p2_vm1.phys_footprint);
+            print_vm_snap("P2_dirty", p2_vm1);
 
             [buf setPurgeableState:MTLPurgeableStateVolatile];
             query_vm_info(&vm2);
             p2_vol = mib(vm2.phys_footprint);
-            p2_pmap_vol = mib(vm2.purgeable_volatile_pmap);
-            p2_res_vol = mib(vm2.resident_size);
+            print_vm_snap("P2_vol_0ms", vm2);
 
             usleep(50000);
-            query_vm_info(&vm2b);
-            p2_vol_50ms = mib(vm2b.phys_footprint);
+            query_vm_info(&p2_vm2b);
+            p2_vol_50ms = mib(p2_vm2b.phys_footprint);
             p2_drop = p2_dirty - p2_vol_50ms;
+            print_vm_snap("P2_vol_50ms", p2_vm2b);
 
             p2_prev_state = (NSUInteger)[buf setPurgeableState:MTLPurgeableStateNonVolatile];
             p2_purged = (p2_prev_state == (NSUInteger)MTLPurgeableStateEmpty);
             query_vm_info(&vm3);
             p2_rest = mib(vm3.phys_footprint);
+            print_vm_snap("P2_restored", vm3);
 
             uint32_t xor1 = 0u;
             const bool gpu_ran = run_gpu_xor(buf, &xor1);
@@ -949,25 +1302,45 @@ static void run_tier2_probe(
             buf = nil;
             p2_ok = p2_gpu_before && p2_gpu_after;
         }
+        printf("  P2_summary: prev_state=%lu(%s) purged=%d drop=%.1fMiB gpu=(%d->%d)\n",
+               (unsigned long)p2_prev_state, mtl_state_name(p2_prev_state),
+               (int)p2_purged, p2_drop, (int)p2_gpu_before, (int)p2_gpu_after);
     }
 
     const bool p1_drops = p1_ok && (p1_drop >= 96.0);
     const bool p2_drops = p2_ok && (p2_drop >= 96.0);
+    const double p1_lvol_delta = mib(p1_vm2b.ledger_purgeable_volatile) - mib(p1_vm1.ledger_purgeable_volatile);
+    const double p2_lvol_delta = mib(p2_vm2b.ledger_purgeable_volatile) - mib(p2_vm1.ledger_purgeable_volatile);
+    const bool p1_ledger_tracks = p1_ok && (p1_lvol_delta >= 96.0 || mib(p1_vm2b.purgeable_volatile_pmap) >= 96.0);
+    const bool p2_ledger_tracks = p2_ok && (p2_lvol_delta >= 96.0 || mib(p2_vm2b.purgeable_volatile_pmap) >= 96.0);
+
     const char * winner = "NEITHER_DROPPED_FOOTPRINT";
     if (p1_drops && !p2_drops) winner = "VM_FLAGS_PURGABLE_BYTES_NO_COPY";
     else if (p2_drops && !p1_drops) winner = "MTLBUFFER_SET_PURGEABLE_STATE";
     else if (p1_drops && p2_drops) winner = (p1_drop >= p2_drop) ? "VM_FLAGS_PURGABLE_BYTES_NO_COPY" : "MTLBUFFER_SET_PURGEABLE_STATE";
+    else if (p1_ledger_tracks && !p2_ledger_tracks) winner = "VM_FLAGS_PURGABLE_LEDGER_TRACKED_ONLY";
+    else if (p2_ledger_tracks && !p1_ledger_tracks) winner = "MTLBUFFER_PURGEABLE_LEDGER_TRACKED_ONLY";
+    else if (p1_ledger_tracks && p2_ledger_tracks) winner = "BOTH_LEDGER_TRACKED_NO_FP_DROP";
 
-    printf("\n=== XNU Tier-2 Purgeability Probe (128 MiB slab) ===\n");
-    printf("Probe1 vm_allocate(VM_FLAGS_PURGABLE)+bytesNoCopy: kr=(%d,%d,%d) base=%.1f dirty=%.1f vol=%.1f vol50ms=%.1f drop=%.1f rest=%.1f pmap_vol=%.1f res=(%.1f->%.1f) prev=%d purged=%d gpu=(%d->%d)\n",
-           kr_alloc, kr_vol, kr_rest, p1_base, p1_dirty, p1_vol, p1_vol_50ms, p1_drop, p1_rest, p1_pmap_vol, p1_res_dirty, p1_res_vol, p1_prev_state, (int)p1_purged, (int)p1_gpu_before, (int)p1_gpu_after);
-    printf("Probe2 newBufferWithLength+setPurgeableState:      base=%.1f dirty=%.1f vol=%.1f vol50ms=%.1f drop=%.1f rest=%.1f pmap_vol=%.1f res=(%.1f->%.1f) prev=%lu purged=%d gpu=(%d->%d)\n",
-           p2_base, p2_dirty, p2_vol, p2_vol_50ms, p2_drop, p2_rest, p2_pmap_vol, p2_res_dirty, p2_res_vol, (unsigned long)p2_prev_state, (int)p2_purged, (int)p2_gpu_before, (int)p2_gpu_after);
     printf("TIER2_RECOMMENDATION=%s\n", winner);
-
-    printf("JSON_TIER2={\"slab_mib\":128,\"probe1_vm_purgable\":{\"ok\":%s,\"kr_alloc\":%d,\"kr_vol\":%d,\"kr_rest\":%d,\"base_mib\":%.2f,\"dirty_mib\":%.2f,\"vol_mib\":%.2f,\"vol_50ms_mib\":%.2f,\"footprint_drop_mib\":%.2f,\"restored_mib\":%.2f,\"pmap_vol_mib\":%.2f,\"res_dirty_mib\":%.2f,\"res_vol_mib\":%.2f,\"prev_state\":%d,\"purged\":%s,\"gpu_before_ok\":%s,\"gpu_after_ok\":%s},\"probe2_mtl_purgeable\":{\"ok\":%s,\"base_mib\":%.2f,\"dirty_mib\":%.2f,\"vol_mib\":%.2f,\"vol_50ms_mib\":%.2f,\"footprint_drop_mib\":%.2f,\"restored_mib\":%.2f,\"pmap_vol_mib\":%.2f,\"res_dirty_mib\":%.2f,\"res_vol_mib\":%.2f,\"prev_state\":%lu,\"purged\":%s,\"gpu_before_ok\":%s,\"gpu_after_ok\":%s},\"winner\":\"%s\"}\n",
-           p1_ok ? "true" : "false", kr_alloc, kr_vol, kr_rest, p1_base, p1_dirty, p1_vol, p1_vol_50ms, p1_drop, p1_rest, p1_pmap_vol, p1_res_dirty, p1_res_vol, p1_prev_state, p1_purged ? "true" : "false", p1_gpu_before ? "true" : "false", p1_gpu_after ? "true" : "false",
-           p2_ok ? "true" : "false", p2_base, p2_dirty, p2_vol, p2_vol_50ms, p2_drop, p2_rest, p2_pmap_vol, p2_res_dirty, p2_res_vol, (unsigned long)p2_prev_state, p2_purged ? "true" : "false", p2_gpu_before ? "true" : "false", p2_gpu_after ? "true" : "false",
+    printf("JSON_TIER2={\"slab_mib\":128,\"probe1_vm_purgable\":{\"ok\":%s,\"kr_alloc\":%d,\"kr_vol\":%d,\"kr_get\":%d,\"kr_rest\":%d,\"base_mib\":%.2f,\"dirty_mib\":%.2f,\"vol_mib\":%.2f,\"vol_50ms_mib\":%.2f,\"footprint_drop_mib\":%.2f,\"restored_mib\":%.2f,\"internal_vol_mib\":%.2f,\"compressed_vol_mib\":%.2f,\"pmap_vol_mib\":%.2f,\"res_vol_mib\":%.2f,\"virt_vol_mib\":%.2f,\"ledger_nv_vol_mib\":%.2f,\"ledger_vol_dirty_mib\":%.2f,\"ledger_vol_mib\":%.2f,\"ledger_vol_comp_mib\":%.2f,\"get_state\":%d,\"get_state_name\":\"%s\",\"prev_state\":%d,\"prev_state_name\":\"%s\",\"purged\":%s,\"gpu_before_ok\":%s,\"gpu_after_ok\":%s},\"probe2_mtl_purgeable\":{\"ok\":%s,\"base_mib\":%.2f,\"dirty_mib\":%.2f,\"vol_mib\":%.2f,\"vol_50ms_mib\":%.2f,\"footprint_drop_mib\":%.2f,\"restored_mib\":%.2f,\"internal_vol_mib\":%.2f,\"compressed_vol_mib\":%.2f,\"pmap_vol_mib\":%.2f,\"res_vol_mib\":%.2f,\"virt_vol_mib\":%.2f,\"ledger_nv_vol_mib\":%.2f,\"ledger_vol_dirty_mib\":%.2f,\"ledger_vol_mib\":%.2f,\"ledger_vol_comp_mib\":%.2f,\"prev_state\":%lu,\"prev_state_name\":\"%s\",\"purged\":%s,\"gpu_before_ok\":%s,\"gpu_after_ok\":%s},\"winner\":\"%s\"}\n",
+           p1_ok ? "true" : "false", kr_alloc, kr_vol, kr_get, kr_rest,
+           p1_base, p1_dirty, p1_vol, p1_vol_50ms, p1_drop, p1_rest,
+           mib(p1_vm2b.internal), mib(p1_vm2b.compressed), mib(p1_vm2b.purgeable_volatile_pmap),
+           mib(p1_vm2b.purgeable_volatile_resident), mib(p1_vm2b.purgeable_volatile_virtual),
+           mib(p1_vm2b.ledger_purgeable_nonvolatile), mib(p1_vm1.ledger_purgeable_volatile),
+           mib(p1_vm2b.ledger_purgeable_volatile), mib(p1_vm2b.ledger_purgeable_volatile_compressed),
+           p1_get_state, vm_state_name(p1_get_state),
+           p1_prev_state, vm_state_name(p1_prev_state),
+           p1_purged ? "true" : "false", p1_gpu_before ? "true" : "false", p1_gpu_after ? "true" : "false",
+           p2_ok ? "true" : "false",
+           p2_base, p2_dirty, p2_vol, p2_vol_50ms, p2_drop, p2_rest,
+           mib(p2_vm2b.internal), mib(p2_vm2b.compressed), mib(p2_vm2b.purgeable_volatile_pmap),
+           mib(p2_vm2b.purgeable_volatile_resident), mib(p2_vm2b.purgeable_volatile_virtual),
+           mib(p2_vm2b.ledger_purgeable_nonvolatile), mib(p2_vm1.ledger_purgeable_volatile),
+           mib(p2_vm2b.ledger_purgeable_volatile), mib(p2_vm2b.ledger_purgeable_volatile_compressed),
+           (unsigned long)p2_prev_state, mtl_state_name(p2_prev_state),
+           p2_purged ? "true" : "false", p2_gpu_before ? "true" : "false", p2_gpu_after ? "true" : "false",
            winner);
 }
 
@@ -1048,9 +1421,9 @@ static void run_mtlio_bench(id<MTLDevice> dev) {
         mach_timebase_info_data_t tb;
         mach_timebase_info(&tb);
 
-        printf("note: 1 GiB temp file written with F_NOCACHE; on high-RAM runners OS/APFS page cache may still accelerate reads vs mobile NVMe.\n");
-        printf("%-14s %4s %-12s %10s %10s %10s\n", "chunk", "QD", "mode", "med_ms", "p90_ms", "GB/s");
-        printf("JSON_MTLIO={\"available\":true,\"file_bytes\":1073741824,\"cache_note\":\"1 GiB temp file written with F_NOCACHE; macOS may differ from cold mobile NVMe\",\"rows\":[");
+        printf("note: 1 GiB temp file written with F_NOCACHE; on 7 GiB macOS VM repeated reads may hit host/APFS page cache (pass0=first read before warmup).\n");
+        printf("%-14s %4s %-12s %10s %10s %10s %10s\n", "chunk", "QD", "mode", "pass0_ms", "med_ms", "p90_ms", "GB/s");
+        printf("JSON_MTLIO={\"available\":true,\"file_bytes\":1073741824,\"cache_note\":\"1 GiB temp file written with F_NOCACHE; pass0 is first pass, repeated passes may hit host/APFS page cache\",\"rows\":[");
         bool first_json = true;
 
         for (int si = 0; si < 2; ++si) {
@@ -1065,6 +1438,7 @@ static void run_mtlio_bench(id<MTLDevice> dev) {
                     const bool coalesced = (mode == 1);
                     std::vector<double> samples_ms;
                     samples_ms.reserve((size_t)n_iters);
+                    double pass0_ms = -1.0;
                     uint64_t rng = 0xC0FFEE00ULL ^ (uint64_t)(si * 97 + qd * 13 + mode);
                     bool io_ok = true;
 
@@ -1104,14 +1478,16 @@ static void run_mtlio_bench(id<MTLDevice> dev) {
                             io_ok = false;
                             break;
                         }
+                        const double dt_ms = mach_time_us(t1 - t0, tb) / 1000.0;
+                        if (it == -n_warmup) pass0_ms = dt_ms;
                         if (it >= 0) {
-                            samples_ms.push_back(mach_time_us(t1 - t0, tb) / 1000.0);
+                            samples_ms.push_back(dt_ms);
                         }
                     }
 
                     if (!io_ok || samples_ms.empty()) {
-                        printf("%-14s %4d %-12s %10s %10s %10s\n",
-                               labels[si], qd, coalesced ? "coalesced" : "uncoalesced", "ERR", "ERR", "ERR");
+                        printf("%-14s %4d %-12s %10s %10s %10s %10s\n",
+                               labels[si], qd, coalesced ? "coalesced" : "uncoalesced", "ERR", "ERR", "ERR", "ERR");
                         continue;
                     }
                     std::sort(samples_ms.begin(), samples_ms.end());
@@ -1119,12 +1495,12 @@ static void run_mtlio_bench(id<MTLDevice> dev) {
                     const double p90_ms = percentile_sorted(samples_ms, 0.90);
                     const double bytes = (double)qd * (double)chunk;
                     const double gbps = (med_ms > 0.0) ? (bytes / (med_ms * 1e6)) : 0.0;
-                    printf("%-14s %4d %-12s %10.3f %10.3f %10.2f\n",
-                           labels[si], qd, coalesced ? "coalesced" : "uncoalesced", med_ms, p90_ms, gbps);
+                    printf("%-14s %4d %-12s %10.3f %10.3f %10.3f %10.2f\n",
+                           labels[si], qd, coalesced ? "coalesced" : "uncoalesced", pass0_ms, med_ms, p90_ms, gbps);
                     if (!first_json) printf(",");
                     first_json = false;
-                    printf("{\"chunk\":\"%s\",\"chunk_bytes\":%zu,\"qd\":%d,\"mode\":\"%s\",\"med_ms\":%.4f,\"p90_ms\":%.4f,\"gbps\":%.3f}",
-                           labels[si], chunk, qd, coalesced ? "coalesced" : "uncoalesced", med_ms, p90_ms, gbps);
+                    printf("{\"chunk\":\"%s\",\"chunk_bytes\":%zu,\"qd\":%d,\"mode\":\"%s\",\"pass0_ms\":%.4f,\"med_ms\":%.4f,\"p90_ms\":%.4f,\"gbps\":%.3f}",
+                           labels[si], chunk, qd, coalesced ? "coalesced" : "uncoalesced", pass0_ms, med_ms, p90_ms, gbps);
                 }
             }
         }
@@ -1203,19 +1579,32 @@ int main(int argc, const char ** argv) {
         id<MTLComputePipelineState> pso_naive_iq4xs = make_pso(auxLib, @"kernel_naive_mul_mv_id_iq4_xs_f32");
         id<MTLComputePipelineState> pso_naive_q4k   = make_pso(auxLib, @"kernel_naive_mul_mv_id_q4_k_f32");
         id<MTLComputePipelineState> pso_xor   = make_pso(auxLib, @"kernel_page_probe_xor");
-        if (!pso_iq4xs || !pso_q4k || !pso_naive_iq4xs || !pso_naive_q4k || !pso_xor) {
+        id<MTLComputePipelineState> pso_ab_iq_nr1 = make_pso(auxLib, @"ab_iq4xs_nr1_tg8");
+        id<MTLComputePipelineState> pso_ab_iq_bit = make_pso(auxLib, @"ab_iq4xs_bitlut_nr1_tg8");
+        id<MTLComputePipelineState> pso_ab_iq_shf = make_pso(auxLib, @"ab_iq4xs_shflut_nr1_tg8");
+        id<MTLComputePipelineState> pso_ab_q4_nr1 = make_pso(auxLib, @"ab_q4k_nr1_tg8");
+        if (!pso_iq4xs || !pso_q4k || !pso_naive_iq4xs || !pso_naive_q4k || !pso_xor ||
+            !pso_ab_iq_nr1 || !pso_ab_iq_bit || !pso_ab_iq_shf || !pso_ab_q4_nr1) {
             return 4;
         }
 
         printf("\n=== PSO Occupancy Telemetry ===\n");
-        printf("iq4_xs_ws: max_tptg=%lu simd_w=%lu static_tg_bytes=%lu\n",
+        printf("iq4_xs_ws:   max_tptg=%lu simd_w=%lu static_tg_bytes=%lu\n",
                (unsigned long)pso_iq4xs.maxTotalThreadsPerThreadgroup,
                (unsigned long)pso_iq4xs.threadExecutionWidth,
                (unsigned long)pso_iq4xs.staticThreadgroupMemoryLength);
-        printf("q4_k_ws:   max_tptg=%lu simd_w=%lu static_tg_bytes=%lu\n",
+        printf("q4_k_ws:     max_tptg=%lu simd_w=%lu static_tg_bytes=%lu\n",
                (unsigned long)pso_q4k.maxTotalThreadsPerThreadgroup,
                (unsigned long)pso_q4k.threadExecutionWidth,
                (unsigned long)pso_q4k.staticThreadgroupMemoryLength);
+        printf("naive_iq4xs: max_tptg=%lu | naive_q4k: max_tptg=%lu\n",
+               (unsigned long)pso_naive_iq4xs.maxTotalThreadsPerThreadgroup,
+               (unsigned long)pso_naive_q4k.maxTotalThreadsPerThreadgroup);
+        printf("ab_iq_nr1:   max_tptg=%lu | ab_iq_bit: max_tptg=%lu | ab_iq_shf: max_tptg=%lu | ab_q4_nr1: max_tptg=%lu\n",
+               (unsigned long)pso_ab_iq_nr1.maxTotalThreadsPerThreadgroup,
+               (unsigned long)pso_ab_iq_bit.maxTotalThreadsPerThreadgroup,
+               (unsigned long)pso_ab_iq_shf.maxTotalThreadsPerThreadgroup,
+               (unsigned long)pso_ab_q4_nr1.maxTotalThreadsPerThreadgroup);
 
         // (b) Parity tests.
         printf("\n=== Metal GPU Parity Tests (exact ggml double reference, max_rel_l1 < 1e-6) ===\n");
@@ -1556,6 +1945,84 @@ int main(int argc, const char ** argv) {
                    r.speedup, r.cpu_pack_us);
         }
         printf("]}\n");
+
+        // Micro-ablation at B=1 and B=8: compare WS v2 vs NR0=1/tg8 and IQ4_NL LUT strategies.
+        printf("\n=== Micro-Ablation (B=1 uniq=8 & B=8 uniq=50, 10 warmup + 40 iters, 10 layers/iter) ===\n");
+        const int ab_B[2] = { 1, 8 };
+        const int ab_U[2] = { 8, 50 };
+        for (int ai = 0; ai < 2; ++ai) {
+            const int B = ab_B[ai];
+            const int target_u = ab_U[ai];
+            q4_ws_kargs a_gu = {
+                QWEN4_IQ4XS_K, QWEN4_IQ4XS_N, QWEN4_NE02,
+                iq4xs_nb01, QWEN4_IQ4XS_EXP_BYTES,
+                1, (uint64_t)QWEN4_IQ4XS_K * sizeof(float), (uint64_t)QWEN4_IQ4XS_K * sizeof(float),
+                QWEN4_TOP_K, B, (uint64_t)QWEN4_TOP_K * sizeof(int32_t),
+                (uint64_t)QWEN4_IQ4XS_N * sizeof(float), (uint64_t)QWEN4_TOP_K * QWEN4_IQ4XS_N * sizeof(float)
+            };
+            q4_ws_kargs a_dn = {
+                QWEN4_Q4K_K, QWEN4_Q4K_N, QWEN4_NE02,
+                q4k_nb01, QWEN4_Q4K_EXP_BYTES,
+                QWEN4_TOP_K, (uint64_t)QWEN4_Q4K_K * sizeof(float), (uint64_t)QWEN4_TOP_K * QWEN4_Q4K_K * sizeof(float),
+                QWEN4_TOP_K, B, (uint64_t)QWEN4_TOP_K * sizeof(int32_t),
+                (uint64_t)QWEN4_Q4K_N * sizeof(float), (uint64_t)QWEN4_TOP_K * QWEN4_Q4K_N * sizeof(float)
+            };
+            id<MTLBuffer> id_b[10];
+            id<MTLBuffer> tbl_b[10];
+            for (int l = 0; l < 10; ++l) {
+                std::vector<int32_t> ids = make_routing_ids(B, QWEN4_TOP_K, target_u, QWEN4_NE02, l);
+                id_b[l] = [dev newBufferWithLength:ids.size() * sizeof(int32_t) options:MTLResourceStorageModeShared];
+                memcpy(id_b[l].contents, ids.data(), ids.size() * sizeof(int32_t));
+                tbl_b[l] = [dev newBufferWithLength:sizeof(q4_ws_bucket_table) options:MTLResourceStorageModeShared];
+                q4_ws_pack_buckets((const uint8_t *)id_b[l].contents, a_gu, (q4_ws_bucket_table *)tbl_b[l].contents);
+            }
+            auto bench_ab = [&](id<MTLComputePipelineState> p_iq, id<MTLComputePipelineState> p_q4) -> double {
+                std::vector<double> s;
+                s.reserve(40);
+                const NSUInteger gx_gu = (NSUInteger)((QWEN4_IQ4XS_N + 7) / 8);
+                const NSUInteger gx_dn = (NSUInteger)((QWEN4_Q4K_N + 7) / 8);
+                for (int it = -10; it < 40; ++it) {
+                    id<MTLCommandBuffer> cb = [queue commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    for (int l = 0; l < 10; ++l) {
+                        const NSUInteger gy = (NSUInteger)((const q4_ws_bucket_table *)tbl_b[l].contents)->n_unique;
+                        if (p_iq) {
+                            [enc setComputePipelineState:p_iq];
+                            [enc setBytes:&a_gu length:sizeof(a_gu) atIndex:0];
+                            [enc setBuffer:w_gate offset:0 atIndex:1];
+                            [enc setBuffer:x_gu offset:0 atIndex:2];
+                            [enc setBuffer:tbl_b[l] offset:0 atIndex:3];
+                            [enc setBuffer:y_gu offset:0 atIndex:4];
+                            [enc dispatchThreadgroups:MTLSizeMake(gx_gu, gy, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+                            [enc setBuffer:w_up offset:0 atIndex:1];
+                            [enc dispatchThreadgroups:MTLSizeMake(gx_gu, gy, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+                        }
+                        if (p_q4) {
+                            [enc setComputePipelineState:p_q4];
+                            [enc setBytes:&a_dn length:sizeof(a_dn) atIndex:0];
+                            [enc setBuffer:w_down offset:0 atIndex:1];
+                            [enc setBuffer:x_dn offset:0 atIndex:2];
+                            [enc setBuffer:tbl_b[l] offset:0 atIndex:3];
+                            [enc setBuffer:y_dn offset:0 atIndex:4];
+                            [enc dispatchThreadgroups:MTLSizeMake(gx_dn, gy, 1) threadsPerThreadgroup:MTLSizeMake(32, 8, 1)];
+                        }
+                    }
+                    [enc endEncoding];
+                    const double ms = run_cb_gpu_ms(cb);
+                    if (ms >= 0.0 && it >= 0) s.push_back(ms / 10.0);
+                }
+                std::sort(s.begin(), s.end());
+                return percentile_sorted(s, 0.50);
+            };
+            const double t_nr1_const = bench_ab(pso_ab_iq_nr1, pso_ab_q4_nr1);
+            const double t_iq_const  = bench_ab(pso_ab_iq_nr1, nil);
+            const double t_iq_bit    = bench_ab(pso_ab_iq_bit, nil);
+            const double t_iq_shf    = bench_ab(pso_ab_iq_shf, nil);
+            const double t_q4_nr1    = bench_ab(nil, pso_ab_q4_nr1);
+            printf("B=%d uniq=%2d: nr1_tg8_full=%.4fms (gu=%.4fms, dn=%.4fms) | iq_bitlut=%.4fms | iq_shflut=%.4fms | ref_ws_v2=%.4fms | ref_naive=%.4fms\n",
+                   B, target_u, t_nr1_const, t_iq_const, t_q4_nr1, t_iq_bit, t_iq_shf,
+                   rows[ai == 0 ? 0 : 3].ws_layer_ms_med, rows[ai == 0 ? 0 : 3].naive_layer_ms_med);
+        }
         } // release 416 MiB benchmark buffers before XNU/MTLIO probes
 
         // (d) Live XNU Tier-2 purgeability probe.
