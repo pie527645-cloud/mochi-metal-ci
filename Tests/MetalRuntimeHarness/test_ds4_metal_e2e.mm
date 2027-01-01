@@ -30,10 +30,6 @@ static long long file_size(const std::string & p) {
     return static_cast<long long>(st.st_size);
 }
 
-static bool file_exists(const std::string & p) {
-    return file_size(p) > 0;
-}
-
 static void require_or_fail(bool cond, const char * msg) {
     if (!cond) {
         std::fprintf(stderr, "METAL_E2E_FAIL: %s\n", msg);
@@ -120,7 +116,7 @@ static void test_q4_ws_direct_gpu_parity() {
     const int32_t ne21 = 2;
     const int32_t ids[4] = { 0, 1, 1, 0 };
 
-    std::vector<float> src1(static_cast<size_t>(ne21) * static_cast<size_t>(K), 0.0f);
+    std::vector<float> src1(static_cast<size_t>(ne21 * K + 4), 0.0f);
     for (int32_t tok = 0; tok < ne21; ++tok) {
         for (int32_t i = 0; i < K; ++i) {
             src1[tok * K + i] = static_cast<float>(((tok * 37 + i * 13) % 29) - 14) * 0.03125f;
@@ -214,7 +210,7 @@ static void test_q4_ws_direct_gpu_parity() {
                                               length:w_q4.size() * sizeof(TestBlockQ4K)
                                              options:MTLResourceStorageModeShared];
         id<MTLBuffer> bX = [dev newBufferWithBytes:src1.data()
-                                            length:src1.size() * sizeof(float) + 16
+                                            length:src1.size() * sizeof(float)
                                            options:MTLResourceStorageModeShared];
         const size_t dst_bytes = static_cast<size_t>(ne21 * ne20 * N) * sizeof(float);
         id<MTLBuffer> bDstIQ = [dev newBufferWithLength:dst_bytes options:MTLResourceStorageModeShared];
@@ -464,7 +460,7 @@ int main(int argc, char ** argv) {
     ds4_close(s3r);
 
     // Verify Turn 1 effort=0 also hits disk-saved effort=1 system KV and matches a fresh effort=0 session.
-    MochiDS4Stats st3r0{}, st3f0{};
+    MochiDS4Stats st3r0{}, st3f0{}, st3p{};
     std::string out_fresh0;
     MochiDS4Session * s3r0 = ds4_open(gguf_path, 512, 8, &st3r0);
     require_or_fail(s3r0 != nullptr, "test3 reload0 ds4_open failed");
@@ -476,18 +472,6 @@ int main(int argc, char ** argv) {
                  rc3r0, st3r0.generated, st3r0.prompt_tokens, st3a.prompt_tokens);
     require_or_fail(rc3r0 == 0 && st3r0.generated >= 2, "test3 reload0 chat failed");
     require_or_fail(st3r0.prompt_tokens > 0 && st3r0.prompt_tokens < st3a.prompt_tokens, "test3 reload0 effort=0 missed effort=1 disk system KV");
-    // Verify effort 1->2 switch invalidates exact chain so "high." system header is re-evaluated.
-    require_or_fail(ds4_set_thinking(s3r0, 2) == 0, "test3 set_thinking(2) failed");
-    MochiDS4Stats st3e2{};
-    std::string out_e2;
-    int32_t rc3e2 = ds4_chat_role(s3r0, "user", 4, "check high effort", 17, 4, 0.0f, collect_piece, &out_e2, &st3e2);
-    const std::string tel3e2 = read_telemetry(s3r0);
-    long long e2_chain = -1;
-    require_or_fail(rc3e2 == 0 && st3e2.generated >= 2, "test3 effort12 chat failed");
-    require_or_fail(json_get_i64(tel3e2, "last_kv_exact_chain", e2_chain) && e2_chain == 0,
-                    "test3 effort 1->2 did not invalidate exact chain");
-    std::fprintf(stderr, "test3 effort12_chain=%lld\n", e2_chain);
-    ds4_close(s3r0);
 
     setenv("MOCHI_NO_SYSKV", "1", 1);
     MochiDS4Session * s3f0 = ds4_open(gguf_path, 512, 8, &st3f0);
@@ -495,6 +479,7 @@ int main(int argc, char ** argv) {
     require_or_fail(ds4_set_system(s3f0, sys_prompt.c_str(), sys_prompt.size()) == 0, "test3 fresh0 set_system failed");
     require_or_fail(ds4_set_thinking(s3f0, 0) == 0, "test3 fresh0 set_thinking(0) failed");
     require_or_fail(ds4_set_sampling(s3f0, 0.95f, 0.0f) == 0, "test3 fresh0 set_sampling failed");
+    require_or_fail(ds4_prime(s3f0, &st3p) == 0, "test3 fresh0 ds4_prime failed");
     int32_t rc3f0 = ds4_chat_role(s3f0, "user", 4, prompt, std::strlen(prompt), 4, 0.0f, collect_piece, &out_fresh0, &st3f0);
     const int r0_exact = (out_reload0 == out_fresh0) ? 1 : 0;
     std::fprintf(stderr, "test3 reload0_exact=%d fresh0_gen=%d reload0_gen=%d\n",
@@ -502,6 +487,20 @@ int main(int argc, char ** argv) {
     require_or_fail(rc3f0 == 0 && st3f0.generated == st3r0.generated && r0_exact == 1,
                     "test3 reload0 output diverged from fresh effort=0 reference");
     ds4_close(s3f0);
+
+    // Separate section so intentional effort 1->2 KV reset (rolled_back=0) does not trip TEST 3's rollback guard.
+    std::fprintf(stderr, "\n=== TEST 3b: Effort 1->2 exact-chain invalidation ===\n");
+    require_or_fail(ds4_set_thinking(s3r0, 2) == 0, "test3b set_thinking(2) failed");
+    MochiDS4Stats st3e2{};
+    std::string out_e2;
+    int32_t rc3e2 = ds4_chat_role(s3r0, "user", 4, "check high effort", 17, 4, 0.0f, collect_piece, &out_e2, &st3e2);
+    const std::string tel3e2 = read_telemetry(s3r0);
+    long long e2_chain = -1;
+    require_or_fail(rc3e2 == 0 && st3e2.generated >= 2, "test3b effort12 chat failed");
+    require_or_fail(json_get_i64(tel3e2, "last_kv_exact_chain", e2_chain) && e2_chain == 0,
+                    "test3b effort 1->2 did not invalidate exact chain");
+    std::fprintf(stderr, "test3b effort12_chain=%lld\n", e2_chain);
+    ds4_close(s3r0);
 
     // Test 4: Sampled temp=0.72 zero-sync GPU MTP chain + lossless rejection sampling.
     reset_e2e_env();

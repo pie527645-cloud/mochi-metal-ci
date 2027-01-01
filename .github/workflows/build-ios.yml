@@ -366,7 +366,9 @@ jobs:
           m_r0 = re.search(r"reload0 rc=0 gen=[0-9]+ prompt_new=([0-9]+) t1_prompt=([0-9]+)", s3)
           assert m_r0 and 0 < int(m_r0.group(1)) < int(m_r0.group(2)), f"FAIL: TEST 3 reload0 effort=0 missed effort=1 disk KV ({m_r0.group(0) if m_r0 else None})"
           assert "reload0_exact=1" in s3, "FAIL: TEST 3 reload0_exact=1 missing"
-          assert "effort12_chain=0" in s3, "FAIL: TEST 3 effort12_chain=0 missing"
+
+          s3b = req_sec("TEST 3b:")
+          assert "effort12_chain=0" in s3b, "FAIL: TEST 3b effort12_chain=0 missing"
 
           s4 = req_sec("TEST 4:")
           m_t4 = re.search(r"mtp_chain_calls=([0-9]+)", s4)

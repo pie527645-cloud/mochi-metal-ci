@@ -70,7 +70,7 @@ constexpr uint64_t kQ4DFlash2MiB = 265ULL;     // dspark.gguf DFlash2 draft mode
 constexpr uint64_t kQ4NativeMTPKV16KMiB = 22ULL; // blk.40 Q8_0 16K MTP KV (weights already loaded pre-avail)
 constexpr uint64_t kQ4MTLIORingMiB = 4ULL;     // 4 x 1 MiB staging fallback ring (aligned slices bypass ring)
 constexpr uint64_t kQ4MinSafeAvailMiB = 240ULL;// FG safety floor (post-load avail already excludes 2015.6 dense + 85 app)
-constexpr uint64_t kQ4MaxTier1MiB = 4096ULL;   // No DS-1214 1920 MiB cap!
+[[maybe_unused]] constexpr uint64_t kQ4MaxTier1MiB = 4096ULL;   // No DS-1214 1920 MiB cap!
 
 constexpr int32_t kDFlash2Chunk = 64;
 constexpr int32_t kDFlash2MaxBlock = 8;
@@ -1904,9 +1904,9 @@ MochiDS4Session *ds4_open(
     };
 
     int32_t safe_ngl = 99;
-    uint64_t avail_mib = 0ULL;
+    [[maybe_unused]] uint64_t avail_mib = 0ULL;
     bool mc5_streaming = false;
-    uint64_t mc5_gguf_bytes = 0ULL;
+    [[maybe_unused]] uint64_t mc5_gguf_bytes = 0ULL;
 #if defined(__APPLE__) && TARGET_OS_IPHONE
     const uint64_t mc5_kv_bpt = env_flag_enabled("MOCHI_MC5_KV_IQ4NL") ? 8064ULL
                               : (env_flag_enabled("MOCHI_MC5_KV_TAILQ8") ? 8576ULL : 15232ULL);
@@ -1993,7 +1993,7 @@ MochiDS4Session *ds4_open(
             : kv_16k;
         const uint64_t comp_mb = (eff_ubatch >= 512U) ? kQ4Compute512MiB : kQ4Compute256MiB;
         const uint64_t df_mb = want_native_mtp ? kQ4NativeMTPKV16KMiB : (has_dflash2 ? kQ4DFlash2MiB : 0ULL);
-        const uint64_t post_res_mb = kv_mb + comp_mb + df_mb + kQ4MTLIORingMiB + kQ4MinSafeAvailMiB;
+        [[maybe_unused]] const uint64_t post_res_mb = kv_mb + comp_mb + df_mb + kQ4MTLIORingMiB + kQ4MinSafeAvailMiB;
 #if defined(__APPLE__) && TARGET_OS_IPHONE
         const uint64_t post_avail_mib = static_cast<uint64_t>(os_proc_available_memory() / (1024ULL * 1024ULL));
         if (post_avail_mib > post_res_mb) {
