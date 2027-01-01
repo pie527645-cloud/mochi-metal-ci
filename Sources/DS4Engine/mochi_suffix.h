@@ -1,6 +1,8 @@
 #ifndef MOCHI_SUFFIX_H
 #define MOCHI_SUFFIX_H
 
+#include <stdint.h>
+
 /* Zero-overhead cross-turn + in-turn SuffixDecoding / SAM exact suffix drafter (< 200 KiB RAM). */
 
 #define MOCHI_SFX_RING_SIZE 32768U

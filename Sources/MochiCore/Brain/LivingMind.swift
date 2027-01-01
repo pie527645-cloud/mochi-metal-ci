@@ -149,12 +149,12 @@ public enum LivingMind {
         return defaultTargetLayers
     }
 
-    static let baseDA: Double = 0.45
-    static let baseNE: Double = 0.35
-    static let base5HT: Double = 0.58
-    static let baseACH: Double = 0.56
-    static let baseOXT: Double = 0.42
-    static let baseADO: Double = 0.14
+    public static let baseDA: Double = 0.45
+    public static let baseNE: Double = 0.35
+    public static let base5HT: Double = 0.58
+    public static let baseACH: Double = 0.56
+    public static let baseOXT: Double = 0.42
+    public static let baseADO: Double = 0.14
 
     private static let halfLifePhasicDAH: Double = 2.0
     private static let halfLifePhasicNEH: Double = 1.5
@@ -5122,7 +5122,7 @@ public struct ConativeDesireEngine: Sendable {
             topZeigarnik: topZ,
             tasteAffinity: 0.0,
             foragingPull: foraging,
-            obsessionSurfacePull: obsessionPull,
+            obsessionSurfacePull: obsPull,
             tastePushbackBias: 0.0,
             deliberateSilenceBias: 0.0,
             goNogoScore: Self.clamp(0.55 * foraging + 0.45 * obsPull, -1.0, 1.0),
