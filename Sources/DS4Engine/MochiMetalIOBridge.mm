@@ -590,7 +590,8 @@ int32_t mochi_mtlio_read_chunk(const char * path, uint64_t file_offset, void * d
                 for (auto & pf : s.prefetchRing) {
                     if (pf.inUse && pf.path == path &&
                         file_offset >= pf.alignedOff &&
-                        (file_offset + nbytes) <= (pf.alignedOff + pf.alignedLen) &&
+                        file_offset <= (pf.alignedOff + pf.alignedLen) &&
+                        nbytes <= (pf.alignedOff + pf.alignedLen) - file_offset &&
                         pf.slotIdx < s.stagingPool.size()) {
                         hit = pf;
                         hitBuf = s.stagingPool[pf.slotIdx];
@@ -788,7 +789,8 @@ int32_t mochi_mtlio_read_batch(
                     for (auto & pf : s.prefetchRing) {
                         if (pf.inUse && pf.path == reqs[i].path &&
                             reqs[i].off >= pf.alignedOff &&
-                            (reqs[i].off + reqs[i].len) <= (pf.alignedOff + pf.alignedLen) &&
+                            reqs[i].off <= (pf.alignedOff + pf.alignedLen) &&
+                            reqs[i].len <= (pf.alignedOff + pf.alignedLen) - reqs[i].off &&
                             pf.slotIdx < s.stagingPool.size()) {
                             hit = pf;
                             hitBuf = s.stagingPool[pf.slotIdx];
@@ -1029,8 +1031,21 @@ int32_t mochi_mtlio_read_batch(
                         }
                         continue;
                     }
-                    {
+                    for (;;) {
                         std::unique_lock<std::mutex> lk(s.mu);
+                        bool anyFree = false;
+                        for (bool busy : s.slotBusy) {
+                            if (!busy) {
+                                anyFree = true;
+                                break;
+                            }
+                        }
+                        if (!anyFree && !s.stagingPool.empty() && !banks[active ^ 1].opIdx.empty()) {
+                            lk.unlock();
+                            int32_t rc = finish_bank(banks[active ^ 1]);
+                            if (rc != 0) return rc;
+                            continue;
+                        }
                         s.slotCV.wait(lk, [&]() {
                             for (bool busy : s.slotBusy) if (!busy) return true;
                             return s.stagingPool.empty();
@@ -1044,6 +1059,7 @@ int32_t mochi_mtlio_read_batch(
                                 cur.opIdx.push_back(nextOp++);
                             }
                         }
+                        break;
                     }
                     if (cur.opIdx.empty()) {
                         continue;
@@ -1144,7 +1160,8 @@ int32_t mochi_mtlio_prefetch_async(const char * path, const uint64_t * offsets, 
                     for (const auto & pf : s.prefetchRing) {
                         if (pf.inUse && pf.path == path &&
                             offsets[i] >= pf.alignedOff &&
-                            (offsets[i] + lengths[i]) <= (pf.alignedOff + pf.alignedLen)) {
+                            offsets[i] <= (pf.alignedOff + pf.alignedLen) &&
+                            lengths[i] <= (pf.alignedOff + pf.alignedLen) - offsets[i]) {
                             dup = true;
                             break;
                         }
@@ -1152,7 +1169,8 @@ int32_t mochi_mtlio_prefetch_async(const char * path, const uint64_t * offsets, 
                     if (!dup) {
                         for (const auto & sp : batch) {
                             if (offsets[i] >= sp.alignedOff &&
-                                (offsets[i] + lengths[i]) <= (sp.alignedOff + sp.alignedLen)) {
+                                offsets[i] <= (sp.alignedOff + sp.alignedLen) &&
+                                lengths[i] <= (sp.alignedOff + sp.alignedLen) - offsets[i]) {
                                 dup = true;
                                 break;
                             }

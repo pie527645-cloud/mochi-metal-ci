@@ -5,10 +5,12 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
+#include <fcntl.h>
 #include <mach/mach.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -621,7 +623,54 @@ int main(int argc, char ** argv) {
     std::fprintf(stderr, "test6 ws_ready=%lld ring_mib=%lld ubatch=%lld exact=%d\n",
                  t6_ws_ready, t6_ring, t6_ub, (out_ws == out_base) ? 1 : 0);
     std::fprintf(stderr, "TEST6_TELEMETRY_JSON=%s\n", tel6.c_str());
+
+    const std::string gguf_s(gguf_path);
+    require_or_fail(file_size(gguf_s) >= 1048576LL, "test6 fixture < 1 MiB for MTLIO test");
+    const uint64_t pf_offs[2] = {0ULL, 131072ULL};
+    const size_t pf_lens[2] = {4096U, 4096U};
+    const int32_t pf_issued = mochi_mtlio_prefetch_async(gguf_path, pf_offs, pf_lens, 2);
+    require_or_fail(pf_issued == 2, "test6 expected mochi_mtlio_prefetch_async == 2");
+    require_or_fail(mochi_mtlio_configure_ring_ex(4U, 2U, 1024U * 1024U) == -3,
+                    "test6 expected configure_ring_ex == -3 while prefetch live");
+
+    const char * b_paths[4] = {gguf_path, gguf_path, gguf_path, gguf_path};
+    const uint64_t b_offs[4] = {262144ULL, 393216ULL, 524288ULL, 655360ULL};
+    const size_t b_lens[4] = {4096U, 4096U, 4096U, 4096U};
+    std::vector<unsigned char> raw_buf[4];
+    void * b_dsts[4];
+    for (int i = 0; i < 4; ++i) {
+        raw_buf[i].assign(4097U, 0);
+        b_dsts[i] = raw_buf[i].data() + 1;
+    }
+    const int32_t rb_rc = mochi_mtlio_read_batch(b_paths, b_offs, b_dsts, b_lens, 4);
+    require_or_fail(rb_rc == 0, "test6 staged read_batch failed under live prefetch");
+    const int fd_ref = open(gguf_path, O_RDONLY);
+    require_or_fail(fd_ref >= 0, "test6 open fixture failed");
+    for (int i = 0; i < 4; ++i) {
+        unsigned char ref[4096];
+        size_t got = 0;
+        while (got < 4096U) {
+            const ssize_t r = pread(fd_ref, ref + got, 4096U - got, static_cast<off_t>(b_offs[i] + got));
+            if (r > 0) {
+                got += static_cast<size_t>(r);
+            } else if (r < 0 && errno == EINTR) {
+                continue;
+            } else {
+                close(fd_ref);
+                require_or_fail(false, "test6 pread fixture failed");
+            }
+        }
+        if (std::memcmp(raw_buf[i].data() + 1, ref, 4096U) != 0) {
+            close(fd_ref);
+            require_or_fail(false, "test6 staged read_batch byte mismatch");
+        }
+    }
+    close(fd_ref);
+
     ds4_close(s6);
+    const int32_t rc_reconf = mochi_mtlio_configure_ring_ex(4U, 2U, 1024U * 1024U);
+    require_or_fail(rc_reconf == 0, "test6 expected configure_ring_ex == 0 after ds4_close drain");
+    std::fprintf(stderr, "test6 mtlio_deadlock_guard=1 mtlio_reconfig_rc=%d\n", rc_reconf);
 
     mochi_mtlio_shutdown();
     std::fprintf(stderr, "\nMETAL_E2E_ALL_PASS=1\n");

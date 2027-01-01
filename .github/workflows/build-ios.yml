@@ -393,6 +393,8 @@ jobs:
           assert "exact=1" in s6, "FAIL: TEST 6 missing exact=1"
           assert "fail_closed_src3=1" in s6, "FAIL: TEST 6 missing fail_closed_src3=1"
           assert "fail_closed_align=1" in s6, "FAIL: TEST 6 missing fail_closed_align=1"
+          assert "mtlio_deadlock_guard=1" in s6, "FAIL: TEST 6 missing mtlio_deadlock_guard=1"
+          assert "mtlio_reconfig_rc=0" in s6, "FAIL: TEST 6 missing mtlio_reconfig_rc=0"
           m_wsd = re.search(r"ws_dispatches=([0-9]+)", s6)
           assert m_wsd and int(m_wsd.group(1)) >= 2, f"FAIL: TEST 6 expected ws_dispatches >= 2 (got {m_wsd.group(1) if m_wsd else None})"
           m_iqe = re.search(r"ws_iq4_max_err=([0-9.]+)", s6)

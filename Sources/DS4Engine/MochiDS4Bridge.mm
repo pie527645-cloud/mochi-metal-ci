@@ -432,6 +432,7 @@ bool kv_cache_paths(std::string &out_bin, std::string &out_tmp, const char * suf
 
 std::once_flag g_llama_init_once;
 std::atomic<int32_t> g_q4_ws_sessions{0};
+std::atomic<int32_t> g_open_sessions{0};
 std::atomic<bool> g_q4_ws_hooked{false};
 
 void set_err(MochiDS4Stats *st, const char *name) {
@@ -2194,6 +2195,7 @@ MochiDS4Session *ds4_open(
         stats_out->load_seconds = s->last_load_seconds;
         stats_out->context_tokens = 0;
     }
+    g_open_sessions.fetch_add(1, std::memory_order_acq_rel);
     return s;
 }
 
@@ -3211,6 +3213,9 @@ void ds4_close(MochiDS4Session *session) {
     if (session->main_batch) {
         llama_batch_ext_free(session->main_batch);
         session->main_batch = nullptr;
+    }
+    if (g_open_sessions.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        mochi_mtlio_drain_prefetch();
     }
     if (session->ctx) {
         llama_free(session->ctx);
