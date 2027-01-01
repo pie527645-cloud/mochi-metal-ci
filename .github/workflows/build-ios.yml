@@ -1,8 +1,6 @@
 name: Build Mochi iOS
 
 on:
-  push:
-    branches: [job-b-ios]
   workflow_dispatch:
     inputs:
       runner:
@@ -269,13 +267,17 @@ jobs:
           cp "$WS_SRC" "$APP_PATH/ws_q4_gemm.metal"
           test -s "$APP_PATH/ws_q4_gemm.metallib"
 
-          # Audit compiled Mochi binary for native Qwen4 discovery & DFlash2 wiring (fail closed).
+          # Audit compiled Mochi binary for native Qwen4 discovery, DFlash2 & fast-path wiring (fail closed).
           strings "$APP_PATH/Mochi" | grep -q "Qwen4-35B-A3B (4-bit Dynamic)"
           strings "$APP_PATH/Mochi" | grep -q "qwen4_moe"
           strings "$APP_PATH/Mochi" | grep -q "dspark.gguf"
           strings "$APP_PATH/Mochi" | grep -q "q4_warmlist.bin"
+          strings "$APP_PATH/Mochi" | grep -q "LLAMA_MOE_SPEC_VERIFY_COLD_CAP"
+          strings "$APP_PATH/Mochi" | grep -q "LLAMA_MOE_COLD_TAIL_MAX_DROP"
+          strings "$APP_PATH/Mochi" | grep -q "LLAMA_MOE_MTLIO_DIRECT"
+          strings "$APP_PATH/Mochi" | grep -q "LLAMA_KV_TAIL_Q8_LAYERS"
           nm -gU "$APP_PATH/Mochi" 2>/dev/null | grep -E "ds4_open|mochi_mtlio_init" || true
-          echo "PASS: Mochi binary contains Qwen4 discovery strings and ws_q4_gemm.metallib"
+          echo "PASS: Mochi binary contains Qwen4 discovery, fast-path markers, and ws_q4_gemm.metallib"
 
           ls -la "$APP_PATH"
           ls -la "$APP_PATH/Frameworks" 2>/dev/null || true

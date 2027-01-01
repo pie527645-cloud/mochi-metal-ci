@@ -57,17 +57,17 @@ public final class MochiEngine: @unchecked Sendable {
     public static let miniCPM5MinSafeAvailMiB = 128
     public static let miniCPM5MaxExpertCacheMiB = 4_700
 
-    // Qwen4-35B-A3B UD-IQ4_XS exact iPhone 17 Pro Max foreground budget (zero DS-1214 / legacy stacking).
+    // Qwen4-35B-A3B UD-IQ4_XS exact iPhone 17 Pro Max foreground budget (verified 6.00 GB = 6144 MiB live screenshot).
     public static let qwen4ContextLimit = 16_384
-    public static let qwen4JetsamCapMiB = 6_348
+    public static let qwen4JetsamCapMiB = 6_144
     public static let qwen4DenseMiB: Double = 2_015.6
-    public static let qwen4KV16KMiB: Double = 160.0
+    public static let qwen4KV16KMiB: Double = 184.0
     public static let qwen4Compute512MiB: Double = 140.0
     public static let qwen4Compute256MiB: Double = 96.0
     public static let qwen4DFlash2MiB: Double = 265.0
-    public static let qwen4MTLIORingMiB: Double = 48.0
+    public static let qwen4MTLIORingMiB: Double = 24.0
     public static let qwen4AppOverheadMiB: Double = 85.0
-    public static let qwen4MinSafeAvailMiB = 240 // 6348 - 2713.6 - 240 = 3394.4 -> 3392 MiB aligned Tier-1
+    public static let qwen4MinSafeAvailMiB = 240 // 6144 - 2713.6 - 240 = 3190.4 -> 3136 MiB aligned Tier-1
     public static let qwen4MaxExpertCacheMiB = 4_096
     public static let qwen4RoutedExpertsPerLayer = 256
     private static let subFourBitTokens: [String] = ["iq1_", "iq2_", "iq3_", "q2_k", "q3_k", "tq1_", "tq2_", "1bit", "2bit", "3bit"]
@@ -129,7 +129,7 @@ public final class MochiEngine: @unchecked Sendable {
     private static var thermalObserverInstalled = false
     // Un-itemized legacy Qwen4 floor (commit b23d30c); [DEVICE CAPTURE REQUIRED] for itemized breakdown.
     private static let qwen4LegacyReserveMiB = 3050
-    private static let qwen4MinSafeAvailMiB = 256 // pending device verification; do not stack with legacy -256
+    private static let qwen4LegacyMinSafeAvailMiB = 256 // pending device verification; do not stack with legacy -256
 
     public static func isMiniCPM5Model(path: String) -> Bool {
         let low = path.lowercased()
@@ -790,7 +790,7 @@ public final class MochiEngine: @unchecked Sendable {
             let maxSafe = max(0, min(soloMaxExpertCacheMiB, headroomMB - soloFixedResidentFloorMiB - soloMinSafeAvailMiB))
             return min(requested, maxSafe)
         }
-        let maxSafe = max(256, headroomMB - qwen4LegacyReserveMiB - qwen4MinSafeAvailMiB)
+        let maxSafe = max(256, headroomMB - qwen4LegacyReserveMiB)
         return min(requested, maxSafe)
     }
 
@@ -816,7 +816,7 @@ public final class MochiEngine: @unchecked Sendable {
         }
         // availMB is already net of baseline 85 MiB app overhead; include miniCPM5NonRoutedMiB once.
         let postAppReserveMB = miniCPM5Active ? (miniCPM5NonRoutedMiB + (miniCPM5NonCacheReserveMiB - 85)) : (qwen4LegacyReserveMiB - 85)
-        let minSafeMB = miniCPM5Active ? miniCPM5MinSafeAvailMiB : qwen4MinSafeAvailMiB
+        let minSafeMB = miniCPM5Active ? miniCPM5MinSafeAvailMiB : qwen4LegacyMinSafeAvailMiB
         let capMB = miniCPM5Active ? miniCPM5MaxExpertCacheMiB : 3584
         if availMB > postAppReserveMB + minSafeMB {
             let floorMB = miniCPM5Active ? 512 : 1536

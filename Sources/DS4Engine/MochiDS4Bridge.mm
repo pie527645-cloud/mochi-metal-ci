@@ -1,6 +1,7 @@
 #include "MochiDS4Bridge.h"
 #include "MochiMetalIOBridge.h"
 #include "MochiWSGemm.h"
+#include "mochi_suffix.h"
 
 #include "ggml-backend.h"
 #include "ggml-metal.h"
@@ -55,12 +56,13 @@ constexpr int32_t kCvecMiniCPM5Start = 10;
 constexpr int32_t kCvecMiniCPM5End = 22;
 
 // Qwen4-35B-A3B exact iPhone 17 Pro Max foreground memory budget constants (MiB).
-constexpr uint64_t kQ4KV16KMiB = 160ULL;       // Q4_0 16K KV cache incl. indexer
+// Real screenshot verified App RAM Budget = 6.00 GB (6,144 MiB exact).
+constexpr uint64_t kQ4KV16KMiB = 184ULL;       // Q4_0 16K KV (160) + tail2 Q8_0 (24) incl. indexer
 constexpr uint64_t kQ4KVQ816KMiB = 274ULL;     // Optional Q8_0 opt-in via MOCHI_Q4_KV_Q8=1
 constexpr uint64_t kQ4Compute512MiB = 140ULL;  // n_ubatch = 512 compute workspace
 constexpr uint64_t kQ4Compute256MiB = 96ULL;
 constexpr uint64_t kQ4DFlash2MiB = 265ULL;     // dspark.gguf DFlash2 draft model + KV
-constexpr uint64_t kQ4MTLIORingMiB = 48ULL;    // 48 x 1 MiB async double-buffered MTLIO ring
+constexpr uint64_t kQ4MTLIORingMiB = 24ULL;    // 24 x 1 MiB staging fallback ring (direct zero-copy bypasses ring)
 constexpr uint64_t kQ4MinSafeAvailMiB = 240ULL;// FG safety floor (post-load avail already excludes 2015.6 dense + 85 app)
 constexpr uint64_t kQ4MaxTier1MiB = 4096ULL;   // No DS-1214 1920 MiB cap!
 
@@ -418,6 +420,7 @@ struct MochiDS4Session {
     std::vector<llama_token> kv_tokens;
     std::vector<llama_logit_bias> logit_bias;
     DFlash2State dflash2;
+    mochi_suffix_ctx suffix_ctx{};
 };
 
 static void dflash2_free(DFlash2State & df) {
@@ -503,7 +506,9 @@ static bool dflash2_init(MochiDS4Session * s, const std::string & dspark_path) {
         }
     }
     df.n_draft_max = df.block_size - 1;
-    df.n_draft_cur = std::min<int32_t>(3, df.n_draft_max);
+    const char * sv_env = std::getenv("LLAMA_MOE_SPEC_VERIFY_COLD_CAP");
+    const bool sv_on = (!sv_env || std::atoi(sv_env) >= 0);
+    df.n_draft_cur = std::min<int32_t>(sv_on ? 5 : 3, df.n_draft_max);
     df.adaptive_ndraft = true;
     df.ema_acc = 0.0;
     df.ema_ms_b4 = 0.0;
@@ -1275,8 +1280,8 @@ MochiDS4Session *ds4_open(
 
     // Wire direct NVMe-to-Metal MTLIOCommandBuffer + F_NOCACHE reader into tandem.cpp moe_arena.
     if (is_qwen4) {
-        // 48 x 1 MiB = 48 MiB async double-buffered ring covers Qwen4 576 KiB expert slices without overflow.
-        (void)mochi_mtlio_configure_ring_ex(48U, 8U, 1024U * 1024U);
+        // 24 x 1 MiB = 24 MiB staging fallback ring; aligned slices bypass it via zero-copy newBufferWithBytesNoCopy.
+        (void)mochi_mtlio_configure_ring_ex(24U, 6U, 1024U * 1024U);
     }
     mochi_mtlio_init();
 
@@ -1301,13 +1306,20 @@ MochiDS4Session *ds4_open(
         setenv("MOCHI_Q4_WARMLIST_PATH", warmlist_path.c_str(), 1);
     }
     setenv("LLAMA_MOE_COLD", "1", 0);
-    setenv("LLAMA_MOE_SUPER_EXPERT_PROTECT", "1", 0);
-    setenv("LLAMA_MOE_CACHE_BIAS_SCALE_DEPTH", "1", 0);
-    setenv("LLAMA_MOE_MARGIN_PROTECT_TOP", "1", 0);
-    setenv("LLAMA_MOE_MARGIN_EDGE", "3", 0);
-    setenv("LLAMA_MOE_MARGIN_DELTA", "0.00", 0);
-    setenv("LLAMA_MOE_BATCH_UNION_KEEP_TOP1", "1", 0);
-    setenv("LLAMA_MOE_BATCH_UNION_MAX_TOK", "12", 0);
+    if (is_qwen4) {
+        // Real fast paths verified in patched tandem.cpp@8a4d3518 (removed 7 dead unreferenced env vars).
+        setenv("LLAMA_MOE_OVERLAP", "1", 0);
+        setenv("LLAMA_GRAPH_POOL", "2", 0);
+        setenv("LLAMA_GRAPH_POOL_MIB", "96", 0);
+        setenv("LLAMA_KV_TAIL_Q8_LAYERS", "2", 0);
+        setenv("LLAMA_MOE_MTLIO_DIRECT", "1", 0);
+        setenv("LLAMA_MOE_SPEC_VERIFY_COLD_CAP", "1", 0);
+        setenv("LLAMA_MOE_SPEC_VERIFY_EDGE_COLD_CAP", "2", 0);
+        setenv("LLAMA_MOE_SPEC_VERIFY_DECAY", "0.65", 0);
+        setenv("LLAMA_MOE_COLD_TAIL_MAX_DROP", "2", 0);
+        setenv("LLAMA_MOE_COLD_TAIL_MIN_RANK", "6", 0);
+        setenv("LLAMA_MOE_EXACT_EDGE", "4", 0);
+    }
 
     const double t0 = now_sec();
 
@@ -1772,6 +1784,7 @@ int32_t ds4_reset(MochiDS4Session *session) {
     if (!session) return -1;
     session->history.clear();
     session->kv_tokens.clear();
+    std::memset(&session->suffix_ctx, 0, sizeof(session->suffix_ctx));
     if (session->ctx) {
         llama_memory_clear(llama_get_memory(session->ctx), true);
     }
@@ -1921,6 +1934,9 @@ int32_t ds4_chat_role(
         return rc;
     }
     session->kv_tokens = prompt_toks;
+    if (session->is_qwen4 && new_prompt_count > 0) {
+        sfx_push_span(&session->suffix_ctx, prompt_toks.data() + common, new_prompt_count);
+    }
     session->gen_ring_len = 0;
     session->think_toks = 0;
     session->think_4g_hits = 0;
@@ -1997,6 +2013,9 @@ int32_t ds4_chat_role(
             }
         }
         generated += 1;
+        if (session->is_qwen4) {
+            sfx_push_tok(&session->suffix_ctx, tok);
+        }
         out_stop = (tok != raw_tok);
         return false;
     };
@@ -2043,9 +2062,41 @@ int32_t ds4_chat_role(
             std::array<llama_token, kDFlash2MaxBlock> draft{};
             std::array<DFlash2ProbDist, kDFlash2MaxBlock> qdist{};
             std::array<bool, kDFlash2MaxBlock> from_df{};
-            const int32_t n_d = (max_d > 0 && session->dflash2.enabled && session->dflash2.kv_pos == pos_next)
-                ? dflash2_draft_block(session, last_tok, pos_next, max_d, eff_temp, draft, qdist, from_df)
-                : 0;
+            int32_t n_d = 0;
+            if (max_d > 0 && session->is_qwen4 && std::getenv("MOCHI_NO_SUFFIX") == nullptr) {
+                int32_t sfx_buf[kDFlash2MaxBlock]{};
+                const int32_t sfx_n = sfx_lookup_ext(&session->suffix_ctx, nullptr, 0, max_d, sfx_buf);
+                if (sfx_n >= 2) {
+                    for (int32_t si = 0; si < sfx_n && si < max_d; ++si) {
+                        const llama_token st = static_cast<llama_token>(sfx_buf[si]);
+                        if (st < 0 || (n_vocab > 0 && st >= n_vocab) ||
+                            llama_vocab_is_eog(session->vocab, st) ||
+                            (session->tok_eos >= 0 && st == session->tok_eos) ||
+                            (session->tok_im_end >= 0 && st == session->tok_im_end)) {
+                            break;
+                        }
+                        draft[n_d] = st;
+                        if (eff_temp > 0.01f) {
+                            qdist[n_d].n = 1;
+                            qdist[n_d].ids[0] = st;
+                            qdist[n_d].probs[0] = 1.0f;
+                            qdist[n_d].top1_p = 1.0f;
+                        } else {
+                            qdist[n_d].n = 0;
+                            qdist[n_d].top1_p = 1.0f;
+                        }
+                        from_df[n_d] = true;
+                        ++n_d;
+                    }
+                    if (n_d < 2) {
+                        n_d = 0;
+                        from_df.fill(false);
+                    }
+                }
+            }
+            if (n_d == 0 && max_d > 0 && session->dflash2.enabled && session->dflash2.kv_pos == pos_next) {
+                n_d = dflash2_draft_block(session, last_tok, pos_next, max_d, eff_temp, draft, qdist, from_df);
+            }
 
             const double t_step0 = now_sec();
             const int32_t n_v = 1 + n_d;

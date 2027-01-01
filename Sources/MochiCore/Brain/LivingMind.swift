@@ -149,12 +149,12 @@ public enum LivingMind {
         return defaultTargetLayers
     }
 
-    private static let baseDA: Double = 0.45
-    private static let baseNE: Double = 0.35
-    private static let base5HT: Double = 0.58
-    private static let baseACH: Double = 0.56
-    private static let baseOXT: Double = 0.42
-    private static let baseADO: Double = 0.14
+    static let baseDA: Double = 0.45
+    static let baseNE: Double = 0.35
+    static let base5HT: Double = 0.58
+    static let baseACH: Double = 0.56
+    static let baseOXT: Double = 0.42
+    static let baseADO: Double = 0.14
 
     private static let halfLifePhasicDAH: Double = 2.0
     private static let halfLifePhasicNEH: Double = 1.5
@@ -322,7 +322,7 @@ public enum LivingMind {
         (v * 10000.0).rounded() / 10000.0
     }
 
-    private static func round3(_ v: Double) -> Double {
+    static func round3(_ v: Double) -> Double {
         (v * 1000.0).rounded() / 1000.0
     }
 
@@ -5122,7 +5122,7 @@ public struct ConativeDesireEngine: Sendable {
             topZeigarnik: topZ,
             tasteAffinity: 0.0,
             foragingPull: foraging,
-            obsessionSurfacePull: obsPull,
+            obsessionSurfacePull: obsessionPull,
             tastePushbackBias: 0.0,
             deliberateSilenceBias: 0.0,
             goNogoScore: Self.clamp(0.55 * foraging + 0.45 * obsPull, -1.0, 1.0),
@@ -5730,7 +5730,7 @@ public struct ConativeDesireEngine: Sendable {
             topZeigarnik: topZ,
             tasteAffinity: tasteAff,
             foragingPull: foragingPull,
-            obsessionSurfacePull: obsPull,
+            obsessionSurfacePull: obsessionPull,
             tastePushbackBias: tastePushback,
             deliberateSilenceBias: silenceBias,
             goNogoScore: goNogo,
@@ -6361,7 +6361,7 @@ public final class TDTurnTakingRhythm: @unchecked Sendable {
             if CFGetTypeID(n) == CFBooleanGetTypeID() { return 0 }
             #else
             let ct = n.objCType.pointee
-            if ct == Int8(ascii: "c") || ct == Int8(ascii: "B") { return 0 }
+            if ct == Int8(bitPattern: UInt8(ascii: "c")) || ct == Int8(bitPattern: UInt8(ascii: "B")) { return 0 }
             #endif
             let d = n.doubleValue
             guard d.isFinite, d >= 0.0, d < 1e15 else { return 0 }
@@ -6385,7 +6385,7 @@ public final class TDTurnTakingRhythm: @unchecked Sendable {
                         if CFGetTypeID(nv) == CFBooleanGetTypeID() { return nil }
                         #else
                         let ct = nv.objCType.pointee
-                        if ct == Int8(ascii: "c") || ct == Int8(ascii: "B") { return nil }
+                        if ct == Int8(bitPattern: UInt8(ascii: "c")) || ct == Int8(bitPattern: UInt8(ascii: "B")) { return nil }
                         #endif
                         return nv.doubleValue
                     }
@@ -6789,7 +6789,7 @@ public final class CounterfactualRegretPolicy: @unchecked Sendable {
             if CFGetTypeID(n) == CFBooleanGetTypeID() { return 0 }
             #else
             let ct = n.objCType.pointee
-            if ct == Int8(ascii: "c") || ct == Int8(ascii: "B") { return 0 }
+            if ct == Int8(bitPattern: UInt8(ascii: "c")) || ct == Int8(bitPattern: UInt8(ascii: "B")) { return 0 }
             #endif
             let d = n.doubleValue
             guard d.isFinite, d >= 0.0, d < 1e15 else { return 0 }
@@ -6808,7 +6808,7 @@ public final class CounterfactualRegretPolicy: @unchecked Sendable {
             capRaw = (CFGetTypeID(nv) == CFBooleanGetTypeID()) ? defaultSycophancyCap : nv.doubleValue
             #else
             let ct = nv.objCType.pointee
-            capRaw = (ct == Int8(ascii: "c") || ct == Int8(ascii: "B")) ? defaultSycophancyCap : nv.doubleValue
+            capRaw = (ct == Int8(bitPattern: UInt8(ascii: "c")) || ct == Int8(bitPattern: UInt8(ascii: "B"))) ? defaultSycophancyCap : nv.doubleValue
             #endif
         } else if let dv = d["sycophancy_cap"] as? Double {
             capRaw = dv
@@ -6823,7 +6823,7 @@ public final class CounterfactualRegretPolicy: @unchecked Sendable {
                     if CFGetTypeID(nv) == CFBooleanGetTypeID() { return nil }
                     #else
                     let ct = nv.objCType.pointee
-                    if ct == Int8(ascii: "c") || ct == Int8(ascii: "B") { return nil }
+                    if ct == Int8(bitPattern: UInt8(ascii: "c")) || ct == Int8(bitPattern: UInt8(ascii: "B")) { return nil }
                     #endif
                     return nv.doubleValue
                 }
@@ -6949,7 +6949,7 @@ public struct ConatusSvgGenome: Codable, Equatable, Sendable {
     private static func clamp01(_ v: Double) -> Double { clamp(v, 0.0, 1.0) }
     private static func round1(_ v: Double) -> Double { (v * 10.0).rounded() / 10.0 }
     private static func round2(_ v: Double) -> Double { (v * 100.0).rounded() / 100.0 }
-    private static func round3(_ v: Double) -> Double { (v * 1000.0).rounded() / 1000.0 }
+    static func round3(_ v: Double) -> Double { (v * 1000.0).rounded() / 1000.0 }
     private static func round4(_ v: Double) -> Double { (v * 10_000.0).rounded() / 10_000.0 }
 
     private static func posMod(_ x: Double, _ m: Double) -> Double {
@@ -7402,7 +7402,7 @@ public enum LedgerIntegrity {
         return CFGetTypeID(num) == CFBooleanGetTypeID()
         #else
         let ct = num.objCType.pointee
-        return ct == Int8(ascii: "c") || ct == Int8(ascii: "B")
+        return ct == Int8(bitPattern: UInt8(ascii: "c")) || ct == Int8(bitPattern: UInt8(ascii: "B"))
         #endif
     }
 
@@ -7418,12 +7418,12 @@ public enum LedgerIntegrity {
                 return n.boolValue ? "true" : "false"
             }
             let ct = n.objCType.pointee
-            if ct == Int8(ascii: "d") || ct == Int8(ascii: "f") {
+            if ct == Int8(bitPattern: UInt8(ascii: "d")) || ct == Int8(bitPattern: UInt8(ascii: "f")) {
                 let d = n.doubleValue
                 guard d.isFinite else { return nil }
                 return String(d)
             }
-            if ct == Int8(ascii: "Q") || ct == Int8(ascii: "L") || ct == Int8(ascii: "I") || ct == Int8(ascii: "S") || ct == Int8(ascii: "C") {
+            if ct == Int8(bitPattern: UInt8(ascii: "Q")) || ct == Int8(bitPattern: UInt8(ascii: "L")) || ct == Int8(bitPattern: UInt8(ascii: "I")) || ct == Int8(bitPattern: UInt8(ascii: "S")) || ct == Int8(bitPattern: UInt8(ascii: "C")) {
                 return String(n.uint64Value)
             }
             return String(n.int64Value)

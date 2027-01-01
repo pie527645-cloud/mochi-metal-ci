@@ -829,6 +829,89 @@ int32_t mochi_mtlio_read_batch(
             }
             if (remReqs.empty()) return 0;
 
+            // Zero-copy direct-to-bank fast path: wrap 16 KiB-aligned Metal bank pointers directly
+            // with newBufferWithBytesNoCopy and submit up to 64 loads in one MTLIOCommandBuffer.
+            const size_t vmPage = static_cast<size_t>(vm_page_size);
+            std::vector<BatchReq> zcReqs;
+            std::vector<uint64_t> zcSizes;
+            std::vector<BatchReq> stagedReqs;
+            std::vector<uint64_t> stagedSizes;
+            zcReqs.reserve(remReqs.size());
+            zcSizes.reserve(remReqs.size());
+            stagedReqs.reserve(remReqs.size());
+            stagedSizes.reserve(remReqs.size());
+            for (size_t i = 0; i < remReqs.size(); ++i) {
+                const BatchReq & r = remReqs[i];
+                const uint64_t fsz = remSizes[i];
+                const bool aligned_zc = (vmPage > 0) &&
+                    ((reinterpret_cast<uintptr_t>(r.dst) % vmPage) == 0) &&
+                    ((r.len % vmPage) == 0) &&
+                    ((r.off % kPageAlign) == 0) &&
+                    (fsz == 0 || (r.off < fsz && r.len <= fsz - r.off));
+                if (aligned_zc) {
+                    zcReqs.push_back(r);
+                    zcSizes.push_back(fsz);
+                } else {
+                    stagedReqs.push_back(r);
+                    stagedSizes.push_back(fsz);
+                }
+            }
+            if (!zcReqs.empty()) {
+                @autoreleasepool {
+                    constexpr size_t kMaxZcPerCB = 64;
+                    for (size_t beg = 0; beg < zcReqs.size(); beg += kMaxZcPerCB) {
+                        const size_t end = std::min(beg + kMaxZcPerCB, zcReqs.size());
+                        std::vector<id<MTLBuffer>> zcBufs;
+                        std::vector<size_t> zcIdx;
+                        zcBufs.reserve(end - beg);
+                        zcIdx.reserve(end - beg);
+                        id<MTLIOCommandBuffer> zcb = [queue commandBuffer];
+                        if (!zcb) {
+                            for (size_t k = beg; k < end; ++k) {
+                                stagedReqs.push_back(zcReqs[k]);
+                                stagedSizes.push_back(zcSizes[k]);
+                            }
+                            continue;
+                        }
+                        for (size_t k = beg; k < end; ++k) {
+                            const BatchReq & r = zcReqs[k];
+                            id<MTLIOFileHandle> h = nil;
+                            {
+                                std::lock_guard<std::mutex> lk(s.mu);
+                                h = static_cast<id<MTLIOFileHandle>>(get_or_open_io_handle(s, r.path));
+                            }
+                            id<MTLBuffer> zb = h ? [dev newBufferWithBytesNoCopy:r.dst
+                                                                         length:r.len
+                                                                        options:MTLResourceStorageModeShared
+                                                                    deallocator:nil] : nil;
+                            if (!h || !zb) {
+                                stagedReqs.push_back(r);
+                                stagedSizes.push_back(zcSizes[k]);
+                                continue;
+                            }
+                            [zcb loadBuffer:zb offset:0 size:r.len sourceHandle:h sourceHandleOffset:r.off];
+                            zcBufs.push_back(zb);
+                            zcIdx.push_back(k);
+                        }
+                        if (!zcBufs.empty()) {
+                            std::shared_ptr<CompletionFence> zf = attach_fence(zcb);
+                            [zcb commit];
+                            const bool zok = zf ? zf->wait_ok() : false;
+                            zcBufs.clear();
+                            if (!zok) {
+                                for (size_t k : zcIdx) {
+                                    stagedReqs.push_back(zcReqs[k]);
+                                    stagedSizes.push_back(zcSizes[k]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (stagedReqs.empty()) return 0;
+            remReqs = std::move(stagedReqs);
+            remSizes = std::move(stagedSizes);
+
             // Coalesce adjacent/overlapping 4 KiB-aligned extents inside slotCap.
             std::vector<CoalescedOp> ops = build_coalesced_ops(remReqs, remSizes, slotCap);
 

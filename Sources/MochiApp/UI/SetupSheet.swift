@@ -8,7 +8,7 @@ public struct SetupSheet: View {
     @State private var pendingDeleteModel: InstalledModelInfo?
     @State private var showDeleteModelConfirm = false
 
-    private let cacheOptions = [512, 1024, 1536, 2048, 2560, 3072, 3392, 3584, 4096, 4400, 5120]
+    private let cacheOptions = [512, 1024, 1536, 2048, 2560, 3072, 3136, 3392, 3584, 4096, 4400, 5120]
 
     public init(state: AppState) {
         self.state = state

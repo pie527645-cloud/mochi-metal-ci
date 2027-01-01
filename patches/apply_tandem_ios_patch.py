@@ -1288,6 +1288,463 @@ struct moe_apple_tier2_cache {
         "llama-moe-cache.cpp arena_store null guard",
     )
 
+    # 16. Add non-hybrid iOS zero-slot, COLD_TAIL, SPEC_VERIFY_COLD_CAP, and direct MTLIO fields
+    ios_fields_old = """    int32_t tail_rank   = 0;   // LLAMA_MOE_TAIL_SKIP: skip missed experts that every token routes at this rank or lower (approximate)
+    size_t  n_tail_skip = 0;   // (layer, expert) misses skipped
+    std::vector<int32_t> tail_skipped;"""
+    ios_fields_new = """    int32_t tail_rank   = 0;   // LLAMA_MOE_TAIL_SKIP: skip missed experts that every token routes at this rank or lower (approximate)
+    size_t  n_tail_skip = 0;   // (layer, expert) misses skipped
+    std::vector<int32_t> tail_skipped;
+    // iOS native fast paths (zero-slot skipping + direct zero-copy MTLIO + wired Tier-2)
+    int32_t spec_verify_cold_cap      = -1;    // LLAMA_MOE_SPEC_VERIFY_COLD_CAP (-1=off, >=0 max new cold exps from t>=1)
+    int32_t spec_verify_edge_cold_cap = -1;    // LLAMA_MOE_SPEC_VERIFY_EDGE_COLD_CAP (-1=uncapped on edge layers)
+    float   spec_verify_decay         = 0.65f; // LLAMA_MOE_SPEC_VERIFY_DECAY
+    int32_t cold_tail_max_drop        = 0;     // LLAMA_MOE_COLD_TAIL_MAX_DROP (0=off)
+    int32_t cold_tail_min_rank        = 6;     // LLAMA_MOE_COLD_TAIL_MIN_RANK
+    int32_t exact_edge                = 4;     // LLAMA_MOE_EXACT_EDGE
+    bool    ios_zero_slot             = false;
+    bool    apple_mtlio_direct        = false; // LLAMA_MOE_MTLIO_DIRECT (default 1 on __APPLE__)
+    size_t  n_sv_dropped              = 0;
+    size_t  n_sv_batches              = 0;
+    size_t  n_ct_dropped              = 0;
+    size_t  n_apple_direct_bytes      = 0;
+    size_t  n_apple_t2_hits           = 0;"""
+    src = replace_once(src, ios_fields_old, ios_fields_new, "llama-moe-cache.cpp ios fast-path fields")
+
+    # 17. Parse iOS fast-path env vars inside llama_moe_cache::impl ctor
+    ios_ctor_old = """        n_embd = model.hparams.n_embd;
+        if (const char * sf = getenv("LLAMA_MOE_STATS_FILE")) {"""
+    ios_ctor_new = """        if (const char * e = getenv("LLAMA_MOE_SPEC_VERIFY_COLD_CAP"); e && *e) {
+            spec_verify_cold_cap = std::clamp(atoi(e), -1, 64);
+        }
+        if (const char * e = getenv("LLAMA_MOE_SPEC_VERIFY_EDGE_COLD_CAP"); e && *e) {
+            spec_verify_edge_cold_cap = std::clamp(atoi(e), -1, 64);
+        }
+        if (const char * e = getenv("LLAMA_MOE_SPEC_VERIFY_DECAY"); e && *e) {
+            spec_verify_decay = std::clamp((float) atof(e), 0.1f, 1.0f);
+        }
+        if (const char * e = getenv("LLAMA_MOE_COLD_TAIL_MIN_RANK"); e && *e) {
+            cold_tail_min_rank = std::clamp(atoi(e), 1, std::max(1, n_expert_used - 1));
+        } else {
+            cold_tail_min_rank = std::min(6, std::max(1, n_expert_used - 1));
+        }
+        if (const char * e = getenv("LLAMA_MOE_COLD_TAIL_MAX_DROP"); e && *e) {
+            cold_tail_max_drop = std::clamp(atoi(e), 0, std::max(0, n_expert_used - cold_tail_min_rank));
+        }
+        if (const char * e = getenv("LLAMA_MOE_EXACT_EDGE"); e && *e) {
+            exact_edge = std::clamp(atoi(e), 0, 16);
+        }
+        ios_zero_slot = (spec_verify_cold_cap >= 0 || spec_verify_edge_cold_cap >= 0 || cold_tail_max_drop > 0);
+#ifdef __APPLE__
+        apple_mtlio_direct = (getenv("LLAMA_MOE_MTLIO_DIRECT") == nullptr) || (atoi(getenv("LLAMA_MOE_MTLIO_DIRECT")) != 0);
+#endif
+        if (ios_zero_slot || apple_mtlio_direct) {
+            LLAMA_LOG_INFO("llama_moe_cache: iOS fast paths: sv_cap=%d sv_edge=%d decay=%.2f ct_drop=%d ct_min_r=%d exact_edge=%d mtlio_direct=%d\\n",
+                spec_verify_cold_cap, spec_verify_edge_cold_cap, spec_verify_decay, cold_tail_max_drop, cold_tail_min_rank, exact_edge, (int) apple_mtlio_direct);
+        }
+        n_embd = model.hparams.n_embd;
+        if (const char * sf = getenv("LLAMA_MOE_STATS_FILE")) {"""
+    src = replace_once(src, ios_ctor_old, ios_ctor_new, "llama-moe-cache.cpp ios fast-path ctor env parse")
+
+    # 18. Reserve zero slot + map_dev when ios_zero_slot is active (even in non-hybrid GPU mode)
+    src = replace_once(
+        src,
+        "        const int32_t n_extra = (hybrid ? 2 : 1) + (has_hot ? (int32_t) n_expert_used : 0);",
+        "        const int32_t n_extra = ((hybrid || ios_zero_slot) ? 2 : 1) + (has_hot ? (int32_t) n_expert_used : 0);",
+        "llama-moe-cache.cpp n_extra ios_zero_slot",
+    )
+    src = replace_once(
+        src,
+        "                    ggml_tensor * cached = ggml_view_3d(bctx, bank, bank->ne[0], bank->ne[1], g.n_slots + (hybrid ? 1 : 0) + (has_hot ? (int32_t) n_expert_used : 0), bank->nb[1], bank->nb[2], 0);",
+        "                    ggml_tensor * cached = ggml_view_3d(bctx, bank, bank->ne[0], bank->ne[1], g.n_slots + ((hybrid || ios_zero_slot) ? 1 : 0) + (has_hot ? (int32_t) n_expert_used : 0), bank->nb[1], bank->nb[2], 0);",
+        "llama-moe-cache.cpp cached view ios_zero_slot",
+    )
+    src = replace_once(
+        src,
+        """                buf_host_size += GGML_PAD(ggml_nbytes(l.slot_map), alignment_host);
+                if (doorbell) {""",
+        """                buf_host_size += GGML_PAD(ggml_nbytes(l.slot_map), alignment_host);
+                if (ios_zero_slot && !hybrid) {
+                    l.map_dev.resize(g.ref[0]->ne[2], -1);
+                }
+                if (doorbell) {""",
+        "llama-moe-cache.cpp l.map_dev resize ios_zero_slot",
+    )
+
+    # 19. COLD_TAIL + SPEC_VERIFY_COLD_CAP filter in copy_layer() non-hybrid branch
+    plan_old = """                if (!shadow_drop.empty()) {
+                    arena->ensure(il, shadow_drop.data(), shadow_drop.size());
+                }
+            }
+        } else if (const std::vector<int32_t> & pk = kept_ids(il, ids); !g.lru.plan(il, pk.data(), pk.size(), fills, n_hit)) {
+            GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
+        }"""
+    plan_new = """                if (!shadow_drop.empty()) {
+                    arena->ensure(il, shadow_drop.data(), shadow_drop.size());
+                }
+            }
+        } else {
+            std::vector<int32_t> pk_ios = kept_ids(il, ids);
+            ios_skipped.clear();
+            if (!shadow && ios_zero_slot && n_expert_used >= 4 &&
+                    ids.size() % (size_t) n_expert_used == 0 && il >= 0 && il < n_model_layers) {
+                const size_t  n_tok   = ids.size() / (size_t) n_expert_used;
+                const int32_t K       = n_expert_used;
+                const int32_t ne      = g.lru.n_expert;
+                const int32_t * sm    = g.lru.slot_map[il];
+                const bool    is_edge = (il < exact_edge || il >= n_model_layers - exact_edge);
+                if (n_tok >= 1 && n_tok <= 8 && sm != nullptr && ne > 0) {
+                    std::vector<uint8_t> skip_mask((size_t) ne, 0);
+                    // Pass 1: COLD_TAIL (skip lowest-rank cold tail experts on middle layers if no token ranks them < cold_tail_min_rank).
+                    if (!is_edge && cold_tail_max_drop > 0) {
+                        std::vector<int32_t> best_rank((size_t) ne, K);
+                        for (size_t t = 0; t < n_tok; ++t) {
+                            const size_t base = t * (size_t) K;
+                            for (int32_t r = 0; r < K; ++r) {
+                                const int32_t e = ids[base + (size_t) r];
+                                if (e >= 0 && e < ne && r < best_rank[(size_t) e]) {
+                                    best_rank[(size_t) e] = r;
+                                }
+                            }
+                        }
+                        for (size_t t = 0; t < n_tok; ++t) {
+                            const size_t base = t * (size_t) K;
+                            int32_t dropped_t = 0;
+                            for (int32_t r = K - 1; r >= cold_tail_min_rank && dropped_t < cold_tail_max_drop; --r) {
+                                const int32_t e = ids[base + (size_t) r];
+                                if (e < 0 || e >= ne || sm[e] >= 0) {
+                                    continue;
+                                }
+                                if (skip_mask[(size_t) e]) {
+                                    dropped_t++;
+                                    continue;
+                                }
+                                if (best_rank[(size_t) e] >= cold_tail_min_rank) {
+                                    skip_mask[(size_t) e] = 1;
+                                    ios_skipped.push_back(e);
+                                    n_ct_dropped++;
+                                    dropped_t++;
+                                }
+                            }
+                        }
+                    }
+                    // Pass 2: SPEC_VERIFY_COLD_CAP (protect 100% of Tier-1 hits and t=0 experts; cap excess cold fetches from t>=1).
+                    const int32_t eff_cap = is_edge ? spec_verify_edge_cold_cap : spec_verify_cold_cap;
+                    if (n_tok >= 2 && eff_cap >= 0) {
+                        std::vector<uint8_t> t0_prot((size_t) ne, 0);
+                        for (int32_t r = 0; r < K; ++r) {
+                            const int32_t e = ids[(size_t) r];
+                            if (e >= 0 && e < ne && !skip_mask[(size_t) e]) {
+                                t0_prot[(size_t) e] = 1;
+                            }
+                        }
+                        std::vector<float> score((size_t) ne, 0.0f);
+                        std::vector<int32_t> cands;
+                        for (size_t t = 1; t < n_tok; ++t) {
+                            const size_t base = t * (size_t) K;
+                            const float dec_t = std::pow(spec_verify_decay, (float) t);
+                            for (int32_t r = 0; r < K; ++r) {
+                                const int32_t e = ids[base + (size_t) r];
+                                if (e < 0 || e >= ne || sm[e] >= 0 || t0_prot[(size_t) e] || skip_mask[(size_t) e]) {
+                                    continue;
+                                }
+                                if (score[(size_t) e] == 0.0f) {
+                                    cands.push_back(e);
+                                }
+                                score[(size_t) e] += dec_t / (1.0f + (float) r);
+                            }
+                        }
+                        if ((int32_t) cands.size() > eff_cap) {
+                            std::stable_sort(cands.begin(), cands.end(), [&](int32_t a, int32_t b) {
+                                if (score[(size_t) a] != score[(size_t) b]) {
+                                    return score[(size_t) a] > score[(size_t) b];
+                                }
+                                return a < b;
+                            });
+                            for (size_t ci = (size_t) eff_cap; ci < cands.size(); ++ci) {
+                                const int32_t e = cands[ci];
+                                skip_mask[(size_t) e] = 1;
+                                ios_skipped.push_back(e);
+                                n_sv_dropped++;
+                            }
+                        }
+                        n_sv_batches++;
+                    }
+                    if (!ios_skipped.empty()) {
+                        size_t w_i = 0;
+                        for (size_t ri = 0; ri < pk_ios.size(); ++ri) {
+                            const int32_t e = pk_ios[ri];
+                            if (e >= 0 && e < ne && skip_mask[(size_t) e]) {
+                                continue;
+                            }
+                            pk_ios[w_i++] = e;
+                        }
+                        pk_ios.resize(w_i);
+                    }
+                }
+            }
+            if (!g.lru.plan(il, pk_ios.data(), pk_ios.size(), fills, n_hit)) {
+                GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
+            }
+        }"""
+    src = replace_once(
+        src,
+        "    std::vector<int32_t> tail_skipped;",
+        "    std::vector<int32_t> tail_skipped;\n    std::vector<int32_t> ios_skipped;",
+        "llama-moe-cache.cpp ios_skipped member",
+    )
+    src = replace_once(src, plan_old, plan_new, "llama-moe-cache.cpp COLD_TAIL + SPEC_VERIFY_COLD_CAP filter")
+
+    # 20. Direct zero-copy MTLIO + wired apple_t2 eviction/lookup inside copy_layer()
+    upload_start_old = """        for (int pass = 0; pass < (order ? 2 : 1); ++pass)
+        for (size_t ip = 0; ip < l.experts.size(); ++ip) {"""
+    upload_end_old = """            if (fk_use && fk_n > 0) {
+                *fk_cnt = fk_n;
+                fk_fn(backend, fk_src, fk_cnt, nullptr, expert_size, fk_dst);
+                n_fk_blobs += fk_n;
+            }
+        }"""
+    u_start_idx = src.find(upload_start_old)
+    u_end_idx = src.find(upload_end_old, u_start_idx if u_start_idx >= 0 else 0)
+    if u_start_idx < 0 or u_end_idx < 0:
+        raise RuntimeError("Could not locate upload loop in llama-moe-cache.cpp")
+    u_end_full = u_end_idx + len(upload_end_old)
+    orig_upload_block = src[u_start_idx:u_end_full]
+    direct_upload_block = """        bool apple_direct_done = false;
+#ifdef __APPLE__
+        if (apple_mtlio_direct && !pre && !fills.empty() && !fk_on && !order) {
+            bool all_banks_shared = !l.experts.empty();
+            size_t tot_exp_bytes = 0;
+            for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                if (g.banks[ip] == nullptr || g.banks[ip]->data == nullptr) {
+                    all_banks_shared = false;
+                    break;
+                }
+                tot_exp_bytes += l.experts[ip]->nb[2];
+            }
+            if (all_banks_shared && tot_exp_bytes > 0) {
+                const bool t2_on = (apple_t2 != nullptr && apple_t2->active);
+                std::vector<uint8_t> t2_tmp;
+                if (t2_on) {
+                    t2_tmp.resize(tot_exp_bytes);
+                    // Eviction writeback to Tier-2 BEFORE overwriting victim slots.
+                    for (const auto & f : fills) {
+                        if (f.victim < 0 || f.transient) {
+                            continue;
+                        }
+                        const int32_t vl = f.victim / g.lru.n_expert;
+                        const int32_t ve = f.victim % g.lru.n_expert;
+                        if (vl >= 0 && (size_t) vl < layers.size() && layers[vl].experts.size() == l.experts.size()) {
+                            size_t off_t = 0;
+                            for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                                const size_t nb2 = l.experts[ip]->nb[2];
+                                memcpy(t2_tmp.data() + off_t, (const uint8_t *) g.banks[ip]->data + (size_t) f.slot * nb2, nb2);
+                                off_t += nb2;
+                            }
+                            (void) apple_t2->put(vl, ve, t2_tmp.data(), off_t);
+                        }
+                    }
+                }
+                std::vector<std::string> b_paths_own;
+                std::vector<const char *> b_paths;
+                std::vector<uint64_t> b_offs;
+                std::vector<void *> b_dsts;
+                std::vector<size_t> b_lens;
+                std::vector<const uint8_t *> fb_srcs;
+                std::vector<void *> fb_dsts;
+                std::vector<size_t> fb_lens;
+                b_paths_own.reserve(fills.size() * l.experts.size());
+                b_offs.reserve(fills.size() * l.experts.size());
+                b_dsts.reserve(fills.size() * l.experts.size());
+                b_lens.reserve(fills.size() * l.experts.size());
+                for (const auto & f : fills) {
+                    // Check Tier-2 first before going to SSD.
+                    if (t2_on && apple_t2->copy_out(il, f.expert, t2_tmp.data(), tot_exp_bytes)) {
+                        size_t off_t = 0;
+                        for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                            const size_t nb2 = l.experts[ip]->nb[2];
+                            memcpy((uint8_t *) g.banks[ip]->data + (size_t) f.slot * nb2, t2_tmp.data() + off_t, nb2);
+                            off_t += nb2;
+                            bytes += nb2;
+                        }
+                        n_apple_t2_hits++;
+                        continue;
+                    }
+                    for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                        const ggml_tensor * w = l.experts[ip];
+                        ggml_tensor * bank = g.banks[ip];
+                        const size_t nb2 = w->nb[2];
+                        uint8_t * dst_p = (uint8_t *) bank->data + (size_t) f.slot * nb2;
+                        const uint8_t * p = arena ? arena->get_ready(il, (int32_t) ip, f.expert) : nullptr;
+                        if (p != nullptr) {
+                            memcpy(dst_p, p, nb2);
+                            bytes += nb2;
+                            continue;
+                        }
+                        const uint8_t * src_p = (const uint8_t *) w->data + (size_t) f.expert * nb2;
+                        std::string mp;
+                        uint64_t mo = 0;
+                        if (llama_mmap_lookup_apple(src_p, nb2, mp, mo)) {
+                            b_paths_own.push_back(std::move(mp));
+                            b_offs.push_back(mo);
+                            b_dsts.push_back(dst_p);
+                            b_lens.push_back(nb2);
+                        } else {
+                            fb_srcs.push_back(src_p);
+                            fb_dsts.push_back(dst_p);
+                            fb_lens.push_back(nb2);
+                        }
+                        bytes += nb2;
+                    }
+                }
+                bool batch_ok = true;
+                if (!b_lens.empty()) {
+                    auto batch_fn = g_llama_apple_io_batch_reader.load(std::memory_order_acquire);
+                    if (batch_fn != nullptr) {
+                        b_paths.reserve(b_paths_own.size());
+                        for (const auto & s_p : b_paths_own) {
+                            b_paths.push_back(s_p.c_str());
+                        }
+                        batch_ok = (batch_fn(b_paths.data(), b_offs.data(), b_dsts.data(), b_lens.data(), (int32_t) b_lens.size()) == 0);
+                        if (batch_ok) {
+                            n_apple_direct_bytes += bytes;
+                        }
+                    } else {
+                        batch_ok = false;
+                    }
+                }
+                if (!batch_ok) {
+                    // Fallback strictly for failed slices using unified shared memcpy.
+                    static const uintptr_t pg = (uintptr_t) sysconf(_SC_PAGE_SIZE);
+                    for (size_t bi = 0; bi < b_lens.size(); ++bi) {
+                        const uint8_t * src_p = nullptr;
+                        int fd_fb = open(b_paths_own[bi].c_str(), O_RDONLY);
+                        if (fd_fb >= 0) {
+                            fcntl(fd_fb, F_NOCACHE, 1);
+                            size_t got = 0;
+                            while (got < b_lens[bi]) {
+                                const ssize_t r = pread(fd_fb, (uint8_t *) b_dsts[bi] + got, b_lens[bi] - got, (off_t) (b_offs[bi] + got));
+                                if (r <= 0) break;
+                                got += (size_t) r;
+                            }
+                            close(fd_fb);
+                            (void) src_p;
+                            (void) pg;
+                        }
+                    }
+                }
+                for (size_t fi = 0; fi < fb_lens.size(); ++fi) {
+                    memcpy(fb_dsts[fi], fb_srcs[fi], fb_lens[fi]);
+                }
+                apple_direct_done = true;
+            }
+        }
+#endif
+        if (!apple_direct_done) {
+""" + orig_upload_block + "\n        }"
+    src = src[:u_start_idx] + direct_upload_block + src[u_end_full:]
+
+    # 21. Apply ios_skipped zero-slot masking + direct shared memcpy for slot_map upload on __APPLE__
+    map_old = """        if (!hyb) {
+            // the next copy synchronizes the backend before it changes the slot map again
+            ggml_backend_tensor_set_async(backend, dst, src->data, 0, ggml_nbytes(src));"""
+    map_new = """        if (!hyb) {
+            // the next copy synchronizes the backend before it changes the slot map again
+            const void * map_src = src->data;
+            if (!ios_skipped.empty() && !lh.map_dev.empty()) {
+                const int32_t * raw_map = (const int32_t *) src->data;
+                std::copy(raw_map, raw_map + lh.map_dev.size(), lh.map_dev.begin());
+                for (int32_t e : ios_skipped) {
+                    if (e >= 0 && (size_t) e < lh.map_dev.size()) {
+                        lh.map_dev[(size_t) e] = g.n_slots;
+                    }
+                }
+                map_src = lh.map_dev.data();
+            }
+#ifdef __APPLE__
+            ggml_backend_tensor_set(dst, map_src, 0, ggml_nbytes(src));
+#else
+            ggml_backend_tensor_set_async(backend, dst, map_src, 0, ggml_nbytes(src));
+#endif"""
+    src = replace_once(src, map_old, map_new, "llama-moe-cache.cpp ios_skipped slot_map upload")
+
+    # 22. Log iOS fast-path stats in log_stats()
+    stats_old = """        if (cold_on) {
+            LLAMA_LOG_INFO("llama_moe_cache: cold: %zu uploaded expert tensors marked cold\\n", n_cold);
+        }"""
+    stats_new = """        if (cold_on) {
+            LLAMA_LOG_INFO("llama_moe_cache: cold: %zu uploaded expert tensors marked cold\\n", n_cold);
+        }
+        if (ios_zero_slot || apple_mtlio_direct) {
+            LLAMA_LOG_INFO("llama_moe_cache: iOS fast paths: sv_batches=%zu sv_dropped=%zu ct_dropped=%zu mtlio_direct_gib=%.2f t2_hits=%zu\\n",
+                n_sv_batches, n_sv_dropped, n_ct_dropped, n_apple_direct_bytes/1073741824.0, n_apple_t2_hits);
+        }"""
+    src = replace_once(src, stats_old, stats_new, "llama-moe-cache.cpp ios stats log")
+
+    path.write_text(src, encoding="utf-8")
+
+
+def patch_kv_cache_cpp(path: Path) -> None:
+    src = path.read_text(encoding="utf-8")
+    alloc_old = """        const bool has_k = true;
+        const bool has_v = !is_mla;
+
+        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
+        ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;"""
+    alloc_new = """        const bool has_k = true;
+        const bool has_v = !is_mla;
+
+        // Matching-pair Q8_0 promotion for tail layers (LLAMA_KV_TAIL_Q8_LAYERS, default 0).
+        static const int32_t tail_q8_layers = []() -> int32_t {
+            const char * env = getenv("LLAMA_KV_TAIL_Q8_LAYERS");
+            return env ? std::max(0, atoi(env)) : 0;
+        }();
+        const bool promote_tail_q8 = !is_mla && tail_q8_layers > 0 &&
+                                     il >= (n_layer > (uint32_t) tail_q8_layers ? n_layer - (uint32_t) tail_q8_layers : 0u) &&
+                                     ggml_is_quantized(type_k) && type_k == type_v && type_k != GGML_TYPE_Q8_0;
+        const ggml_type layer_type_k = promote_tail_q8 ? GGML_TYPE_Q8_0 : type_k;
+        const ggml_type layer_type_v = promote_tail_q8 ? GGML_TYPE_Q8_0 : type_v;
+        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, layer_type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
+        ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, layer_type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;"""
+    src = replace_once(src, alloc_old, alloc_new, "llama-kv-cache.cpp tail2 Q8 promotion")
+
+    scale_old = """ggml_tensor * llama_kv_cache::get_k_scale(int32_t il) const {
+    if (!ggml_needs_scale(type_k())) {
+        return nullptr;
+    }
+
+    const int32_t ikv = map_layer_ids.at(il);
+
+    return layers[ikv].k_scale;
+}
+
+ggml_tensor * llama_kv_cache::get_v_scale(int32_t il) const {
+    if (!ggml_needs_scale(type_v())) {
+        return nullptr;
+    }
+
+    const int32_t ikv = map_layer_ids.at(il);
+
+    return layers[ikv].v_scale;
+}"""
+    scale_new = """ggml_tensor * llama_kv_cache::get_k_scale(int32_t il) const {
+    const int32_t ikv = map_layer_ids.at(il);
+    if (!layers[ikv].k || !ggml_needs_scale(layers[ikv].k->type)) {
+        return nullptr;
+    }
+
+    return layers[ikv].k_scale;
+}
+
+ggml_tensor * llama_kv_cache::get_v_scale(int32_t il) const {
+    const int32_t ikv = map_layer_ids.at(il);
+    if (!layers[ikv].v || !ggml_needs_scale(layers[ikv].v->type)) {
+        return nullptr;
+    }
+
+    return layers[ikv].v_scale;
+}"""
+    src = replace_once(src, scale_old, scale_new, "llama-kv-cache.cpp per-layer k/v scale check")
     path.write_text(src, encoding="utf-8")
 
 
@@ -1307,9 +1764,10 @@ def main() -> int:
     patch_llama_h(repo / "include" / "llama.h")
     patch_llama_mmap_h(repo / "src" / "llama-mmap.h")
     patch_llama_mmap_cpp(repo / "src" / "llama-mmap.cpp")
+    patch_kv_cache_cpp(repo / "src" / "llama-kv-cache.cpp")
     patch_ggml_metal(repo)
     patch_moe_cache_cpp(repo / "src" / "llama-moe-cache.cpp")
-    print(f"Patched tandem.cpp (8a4d3518) for iOS MTLIO/MWL1/Tier2/WS-GEMM cleanly at {repo}")
+    print(f"Patched tandem.cpp (8a4d3518) for iOS MTLIO-Direct/MWL1/Tier2/COLD_TAIL/SV_CAP/Tail2Q8/WS-GEMM cleanly at {repo}")
     return 0
 
 
