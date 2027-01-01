@@ -70,10 +70,15 @@ public final class MochiEngine: @unchecked Sendable {
     public static let qwen4NativeMTPMiB: Double = 564.0
     public static let qwen4MTLIORingMiB: Double = 24.0
     public static let qwen4AppOverheadMiB: Double = 85.0
-    public static let qwen4MinSafeAvailMiB = 240 // MTP: 6144 - 3012.6 - 240 = 2891.4 -> 2880 MiB aligned Tier-1
+    public static let qwen4MinSafeAvailMiB = 240 // MTP: 6144 - 3012.6 - 240 = 2891.4 -> 2891 MiB Tier-1
     public static let qwen4MaxExpertCacheMiB = 4_096
     public static let qwen4RoutedExpertsPerLayer = 256
     private static let subFourBitTokens: [String] = ["iq1_", "iq2_", "iq3_", "q2_k", "q3_k", "tq1_", "tq2_", "1bit", "2bit", "3bit"]
+
+    private static func envFlagEnabled(_ name: String) -> Bool {
+        guard let raw = getenv(name) else { return false }
+        return raw[0] != 0 && atoi(raw) != 0
+    }
 
     public static func qwen4FixedBudgetMiB(
         ctx: Int = qwen4ContextLimit,
@@ -81,7 +86,7 @@ public final class MochiEngine: @unchecked Sendable {
         hasDFlash2: Bool = false,
         hasNativeMTP: Bool = true
     ) -> Double {
-        let baseKvMiB = (getenv("MOCHI_Q4_KV_Q8") != nil) ? qwen4KVQ816KMiB : qwen4KV16KMiB
+        let baseKvMiB = envFlagEnabled("MOCHI_Q4_KV_Q8") ? qwen4KVQ816KMiB : qwen4KV16KMiB
         let kvMiB = baseKvMiB * (Double(max(1024, ctx)) / 16_384.0)
         let computeMiB = (ubatch >= 512) ? qwen4Compute512MiB : qwen4Compute256MiB
         let draftMiB = hasNativeMTP ? qwen4NativeMTPMiB : (hasDFlash2 ? qwen4DFlash2MiB : 0.0)
@@ -96,7 +101,7 @@ public final class MochiEngine: @unchecked Sendable {
     ) -> Int {
         let fixed = qwen4FixedBudgetMiB(ctx: ctx, ubatch: ubatch, hasDFlash2: hasDFlash2, hasNativeMTP: hasNativeMTP)
         let raw = Int((Double(qwen4JetsamCapMiB) - fixed - Double(qwen4MinSafeAvailMiB)).rounded(.down))
-        return max(512, min(qwen4MaxExpertCacheMiB, raw & ~63))
+        return max(512, min(qwen4MaxExpertCacheMiB, raw))
     }
 
     public enum MiniCPM5KVMode: String, Sendable {
@@ -828,7 +833,7 @@ public final class MochiEngine: @unchecked Sendable {
             let postAppFixed = qwen4FixedBudgetMiB(ctx: qwen4ContextLimit, ubatch: 512, hasDFlash2: hasDFlash2, hasNativeMTP: hasNativeMTP) - qwen4AppOverheadMiB
             if availMB > Int(postAppFixed.rounded(.up)) + qwen4MinSafeAvailMiB {
                 let raw = Int((Double(availMB) - postAppFixed - Double(qwen4MinSafeAvailMiB)).rounded(.down))
-                return max(512, min(qwen4MaxExpertCacheMiB, raw & ~63))
+                return max(512, min(qwen4MaxExpertCacheMiB, raw))
             }
             return totalRAM >= 10_000_000_000 ? qwen4DynamicMaxExpertCacheMiB(hasDFlash2: hasDFlash2, hasNativeMTP: hasNativeMTP) : 1536
         }

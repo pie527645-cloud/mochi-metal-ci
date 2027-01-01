@@ -9,6 +9,7 @@
 
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
+#include <sys/sysctl.h>
 #if TARGET_OS_IPHONE
 #include <os/proc.h>
 #endif
@@ -326,6 +327,7 @@ struct NativeMTPState {
     int32_t n_draft_cur = 5;
     bool two_shape = true;
     double ema_acc = 0.0;
+    double ema_ms_b1 = 0.0;
     double ema_ms_b4 = 0.0;
     double ema_ms_b6 = 0.0;
     double ema_ms_b8 = 0.0;
@@ -355,6 +357,11 @@ struct MochiKVHeader {
     uint64_t data_h1;
 };
 static_assert(sizeof(MochiKVHeader) == 64, "MochiKVHeader must be 64 bytes");
+
+static bool env_flag_enabled(const char *name) {
+    const char *v = std::getenv(name);
+    return v && v[0] != '\0' && std::atoi(v) != 0;
+}
 
 bool parse_env_i32(const char *name, int32_t max_v, int32_t *out) {
     const char *s = std::getenv(name);
@@ -602,12 +609,13 @@ static bool native_mtp_init(MochiDS4Session * s) {
     mtp.n_draft_cur = std::min<int32_t>(5, mtp.n_draft_max);
     mtp.two_shape = true;
     mtp.ema_acc = 0.0;
+    mtp.ema_ms_b1 = 0.0;
     mtp.ema_ms_b4 = 0.0;
     mtp.ema_ms_b6 = 0.0;
     mtp.ema_ms_b8 = 0.0;
     mtp.nd_steps = 0;
     int32_t env_nd = 0;
-    if (parse_env_i32("MOCHI_Q4_NDRAFT", kDFlash2MaxBlock - 1, &env_nd) && env_nd >= 1) {
+    if (parse_env_i32("MOCHI_Q4_NDRAFT", kDFlash2MaxBlock - 1, &env_nd) && env_nd >= 0) {
         mtp.n_draft_max = env_nd;
         mtp.n_draft_cur = env_nd;
         mtp.two_shape = false;
@@ -1762,12 +1770,25 @@ MochiDS4Session *ds4_open(
                              std::getenv("MOCHI_NO_DSPARK") == nullptr &&
                              std::getenv("MOCHI_Q4_NO_DSPARK") == nullptr;
 
-    const bool q4_kv_q8_pre = is_qwen4 && (std::getenv("MOCHI_Q4_KV_Q8") != nullptr);
+    const bool q4_kv_q8_pre = is_qwen4 && env_flag_enabled("MOCHI_Q4_KV_Q8");
     setenv("LLAMA_MOE_ARENA_MIB", "auto", 0);
     setenv("LLAMA_MOE_ARENA_RESERVE_MIB", is_qwen4 ? (want_native_mtp ? (q4_kv_q8_pre ? "700" : "610") : (has_dflash2 ? (q4_kv_q8_pre ? "943" : "853") : (q4_kv_q8_pre ? "678" : "588"))) : "1800", is_qwen4 ? 1 : 0);
     // Default Tier-2 purgeable pool to 0 MiB: Cloud Mac XNU probe (#9) showed drop=0.0 under zero pressure,
     // so opt in via LLAMA_MOE_TIER2_MIB only after on-device iPhone Jetsam measurement.
     setenv("LLAMA_MOE_TIER2_MIB", "0", 0);
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    if (is_qwen4) {
+        uint64_t phys_mem = 0ULL;
+        size_t pm_sz = sizeof(phys_mem);
+        const bool high_ram_ios = (sysctlbyname("hw.memsize", &phys_mem, &pm_sz, nullptr, 0) == 0) &&
+                                  (phys_mem >= (11ULL << 30));
+        setenv("LLAMA_MOE_MMAP_WARM_MIB", high_ram_ios ? "2048" : "0", 0);
+    }
+#else
+    if (is_qwen4) {
+        setenv("LLAMA_MOE_MMAP_WARM_MIB", "0", 0);
+    }
+#endif
     // Qwen4 max expert slice is Q4_K 589,824 B (576 KiB -> 640 KiB chunk); DS-1214 max IQ2_S is 3,690 KiB -> 4096 KiB.
     setenv("LLAMA_MOE_ARENA_CHUNK_KIB", is_qwen4 ? "640" : "4096", is_qwen4 ? 1 : 0);
     setenv("LLAMA_MOE_ARENA_ASYNC", "1", 0);
@@ -1910,7 +1931,7 @@ MochiDS4Session *ds4_open(
         eff_ubatch = static_cast<uint32_t>(env_ub);
     }
 
-    const bool q4_kv_q8 = is_qwen4 && (std::getenv("MOCHI_Q4_KV_Q8") != nullptr);
+    const bool q4_kv_q8 = is_qwen4 && env_flag_enabled("MOCHI_Q4_KV_Q8");
     const ggml_type eff_kv_type = is_qwen4 ? (q4_kv_q8 ? GGML_TYPE_Q8_0 : GGML_TYPE_Q4_0) : GGML_TYPE_Q8_0;
 
     // Exact post-load Tier-1 cache budget (zero DS-1214 1920 cap and zero double-subtracted 2015.6 dense / 85 app).
@@ -1926,7 +1947,7 @@ MochiDS4Session *ds4_open(
 #if defined(__APPLE__) && TARGET_OS_IPHONE
         const uint64_t post_avail_mib = static_cast<uint64_t>(os_proc_available_memory() / (1024ULL * 1024ULL));
         if (post_avail_mib > post_res_mb) {
-            const uint64_t max_mib = std::min<uint64_t>((post_avail_mib - post_res_mb) & ~63ULL, kQ4MaxTier1MiB);
+            const uint64_t max_mib = std::min<uint64_t>(post_avail_mib - post_res_mb, kQ4MaxTier1MiB);
             const uint64_t req_mib = (cache_mb > 0 && cache_mb != 1920)
                 ? std::min<uint64_t>(static_cast<uint64_t>(cache_mb), max_mib)
                 : max_mib;
@@ -2851,29 +2872,43 @@ int32_t ds4_chat_role(
                 }
             }
             pos_next += n_keep;
-            if (session->mtp.enabled && session->mtp.two_shape && !used_suffix && n_d > 0 && n_keep > 0) {
+            if (session->mtp.enabled && session->mtp.two_shape && !used_suffix && (n_d > 0 || session->mtp.n_draft_cur == 0) && n_keep > 0) {
                 const double step_ms = std::max(0.01, (now_sec() - t_step0) * 1000.0);
                 const double ms_per_tok = step_ms / static_cast<double>(n_keep);
-                const double acc_r = static_cast<double>(k_acc) / static_cast<double>(n_d);
                 auto upd = [](double & ema, double v) { ema = (ema <= 0.0) ? v : (0.75 * ema + 0.25 * v); };
-                upd(session->mtp.ema_acc, acc_r);
-                if (n_d <= 3) upd(session->mtp.ema_ms_b4, ms_per_tok);
+                if (n_d > 0) {
+                    const double acc_r = static_cast<double>(k_acc) / static_cast<double>(n_d);
+                    upd(session->mtp.ema_acc, acc_r);
+                }
+                if (n_d == 0) upd(session->mtp.ema_ms_b1, ms_per_tok);
+                else if (n_d <= 3) upd(session->mtp.ema_ms_b4, ms_per_tok);
                 else if (n_d <= 5) upd(session->mtp.ema_ms_b6, ms_per_tok);
                 else upd(session->mtp.ema_ms_b8, ms_per_tok);
                 const uint32_t st = ++session->mtp.nd_steps;
                 const int32_t cap = session->mtp.n_draft_max;
-                if ((st % 6U) == 0U && cap > 3) {
+                if ((st % 6U) == 0U && cap > 0) {
+                    const bool reprobe = ((st % 24U) == 0U);
+                    const double b1 = session->mtp.ema_ms_b1;
                     const double b4 = session->mtp.ema_ms_b4;
                     const double b6 = session->mtp.ema_ms_b6;
                     const double b8 = session->mtp.ema_ms_b8;
-                    if (session->mtp.n_draft_cur <= 3) {
-                        if (session->mtp.ema_acc >= 0.65 && (b6 <= 0.0 || b4 <= 0.0 || b6 < b4 * 0.98)) {
+                    if (session->mtp.n_draft_cur == 0) {
+                        if (cap >= 3 && (b4 <= 0.0 || reprobe || (b1 > 0.0 && b4 < b1 * 0.98))) {
+                            if (reprobe) session->mtp.ema_ms_b4 = 0.0;
+                            session->mtp.n_draft_cur = std::min<int32_t>(3, cap);
+                        }
+                    } else if (session->mtp.n_draft_cur <= 3) {
+                        if ((b1 > 0.0 && b4 > b1 * 1.02) || session->mtp.ema_acc < 0.28) {
+                            session->mtp.n_draft_cur = 0;
+                        } else if (cap >= 5 && ((session->mtp.ema_acc >= 0.65 && (b6 <= 0.0 || b4 <= 0.0 || b6 < b4 * 0.98)) || (reprobe && session->mtp.ema_acc >= 0.55))) {
+                            if (reprobe) session->mtp.ema_ms_b6 = 0.0;
                             session->mtp.n_draft_cur = std::min<int32_t>(5, cap);
                         }
                     } else if (session->mtp.n_draft_cur <= 5) {
                         if ((b4 > 0.0 && b6 > b4 * 1.02) || session->mtp.ema_acc < 0.42) {
                             session->mtp.n_draft_cur = 3;
-                        } else if (cap >= 7 && session->mtp.ema_acc >= 0.78 && (b8 <= 0.0 || b8 < b6 * 0.98)) {
+                        } else if (cap >= 7 && session->mtp.ema_acc >= 0.78 && (b8 <= 0.0 || b8 < b6 * 0.98 || reprobe)) {
+                            if (reprobe) session->mtp.ema_ms_b8 = 0.0;
                             session->mtp.n_draft_cur = 7;
                         }
                     } else {

@@ -1,6 +1,7 @@
 #include "MochiDS4Bridge.h"
 #include "MochiMetalIOBridge.h"
 
+#include <mach/mach.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -34,6 +35,15 @@ static void require_or_fail(bool cond, const char * msg) {
     }
 }
 
+static double current_phys_footprint_mib() {
+    task_vm_info_data_t vm{};
+    mach_msg_type_number_t cnt = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&vm), &cnt) != KERN_SUCCESS) {
+        return -1.0;
+    }
+    return static_cast<double>(vm.phys_footprint) / (1024.0 * 1024.0);
+}
+
 static void reset_e2e_env() {
     unsetenv("MOCHI_Q4_NO_MTP");
     unsetenv("MOCHI_NO_SUFFIX");
@@ -41,6 +51,8 @@ static void reset_e2e_env() {
     unsetenv("MOCHI_FORCE_SYSKV_SPLIT");
     unsetenv("MOCHI_SEED");
     unsetenv("LLAMA_MOE_MTLIO_DIRECT");
+    unsetenv("LLAMA_MOE_KEEP_MMAP_CACHE");
+    unsetenv("LLAMA_MOE_MMAP_WARM_MIB");
     unsetenv("LLAMA_MOE_ARENA_MIB");
     unsetenv("LLAMA_MOE_SPEC_VERIFY_COLD_CAP");
     unsetenv("LLAMA_MOE_SPEC_VERIFY_EDGE_COLD_CAP");
@@ -97,6 +109,28 @@ int main(int argc, char ** argv) {
     require_or_fail(rc1b == 0 && st1b.generated == st1.generated, "test1b expected rc=0 generated matching test1");
     require_or_fail(out_mtlio == out_base, "test1b MTLIO_DIRECT=1 output diverged from reference");
     ds4_close(s1b);
+
+    // Test 1c: Tier-1.5 bounded clean mmap warm band (cache_mb=4 -> ~38 Tier-1, ~58 Tier-1.5, 32 cold MTLIO).
+    reset_e2e_env();
+    setenv("MOCHI_Q4_NO_MTP", "1", 1);
+    setenv("LLAMA_MOE_MTLIO_DIRECT", "1", 1);
+    setenv("LLAMA_MOE_MMAP_WARM_MIB", "16", 1);
+    setenv("LLAMA_MOE_ARENA_MIB", "0", 1);
+    setenv("MOCHI_NO_SYSKV", "1", 1);
+    std::fprintf(stderr, "\n=== TEST 1c: Tier-1.5 bounded clean mmap warm band parity ===\n");
+    MochiDS4Stats st1c{};
+    MochiDS4Session * s1c = ds4_open(gguf_path, 512, 4, &st1c);
+    require_or_fail(s1c != nullptr, "test1c ds4_open failed");
+    require_or_fail(ds4_set_thinking(s1c, 0) == 0, "test1c set_thinking failed");
+    require_or_fail(ds4_set_sampling(s1c, 0.95f, 0.0f) == 0, "test1c set_sampling failed");
+    std::string out_t15;
+    int32_t rc1c = ds4_chat_role(s1c, "user", 4, prompt, std::strlen(prompt), 12, 0.0f, collect_piece, &out_t15, &st1c);
+    std::fprintf(stderr, "test1c rc=%d gen=%d err=%s bytes=%zu exact=%d phys_footprint_mib=%.2f\n",
+                 rc1c, st1c.generated, st1c.error_name, out_t15.size(),
+                 (out_t15 == out_base) ? 1 : 0, current_phys_footprint_mib());
+    require_or_fail(rc1c == 0 && st1c.generated == st1.generated, "test1c expected rc=0 generated matching test1");
+    require_or_fail(out_t15 == out_base, "test1c Tier-1.5 warm-band output diverged from reference");
+    ds4_close(s1c);
 
     // Test 2: Native MTP Q4_K + dv64k Q4_K + LLAMA_MTP_CHAIN=1 + MTLIO_DIRECT=1 + MWL1.
     reset_e2e_env();

@@ -428,9 +428,9 @@ def generate(out_dir: Path, seed: int = 20270101) -> dict[str, str]:
             f.write(data)
             written += len(data)
 
-    # Matching MWL1 q4_warmlist.bin (32 entries across blk.0..3)
+    # Matching MWL1 q4_warmlist.bin (96 entries across blk.0..3: leaves cold tail e=24..31 for MTLIO)
     wl_path = out_dir / "q4_warmlist.bin"
-    wl_entries = [(il, e) for e in range(8) for il in range(n_layer_trunk)]
+    wl_entries = [(il, e) for e in range(24) for il in range(n_layer_trunk)]
     with wl_path.open("wb") as f:
         f.write(struct.pack("<4sI", b"MWL1", len(wl_entries)))
         for il, e in wl_entries:

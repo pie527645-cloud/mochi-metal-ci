@@ -336,6 +336,12 @@ jobs:
           assert "exact=1" in s1b, "FAIL: TEST 1b missing exact=1"
           assert max_mtlio_gib(s1b) > 0.0, f"FAIL: TEST 1b mtlio_direct_gib must be > 0 (got {max_mtlio_gib(s1b)})"
 
+          s1c = req_sec("TEST 1c:")
+          assert "exact=1" in s1c, "FAIL: TEST 1c missing exact=1"
+          mw_hits = [int(x) for x in re.findall(r"mmap_warm_hits=([0-9]+)", s1c)]
+          assert max(mw_hits or [0]) >= 1, f"FAIL: TEST 1c expected mmap_warm_hits >= 1 (got {mw_hits})"
+          assert max_mtlio_gib(s1c) > 0.0, f"FAIL: TEST 1c mtlio_direct_gib must be > 0 (got {max_mtlio_gib(s1c)})"
+
           s2 = req_sec("TEST 2:")
           assert "exact=1" in s2, "FAIL: TEST 2 missing exact=1"
           assert max_mtlio_gib(s2) > 0.0, f"FAIL: TEST 2 mtlio_direct_gib must be > 0 (got {max_mtlio_gib(s2)})"
@@ -354,7 +360,7 @@ jobs:
           assert max_mtlio_gib(s5) > 0.0, f"FAIL: TEST 5 mtlio_direct_gib must be > 0 (got {max_mtlio_gib(s5)})"
           sv_vals = [int(x) for x in re.findall(r"sv_batches=([0-9]+)", s5)]
           assert max(sv_vals or [0]) >= 1, f"FAIL: TEST 5 expected sv_batches >= 1 (got {sv_vals})"
-          print(f"OK: per-section E2E proof verified (t1b_gib={max_mtlio_gib(s1b):.4f} t2_gib={max_mtlio_gib(s2):.4f} t2_lookups={max(ub_totals)} t2_misses={max(ub_misses)} t3_t2_new={m_t2.group(1)} t5_sv={max(sv_vals)} t5_gib={max_mtlio_gib(s5):.4f})")
+          print(f"OK: per-section E2E proof verified (t1b_gib={max_mtlio_gib(s1b):.4f} t1c_warm={max(mw_hits)} t1c_gib={max_mtlio_gib(s1c):.4f} t2_gib={max_mtlio_gib(s2):.4f} t2_lookups={max(ub_totals)} t2_misses={max(ub_misses)} t3_t2_new={m_t2.group(1)} t5_sv={max(sv_vals)} t5_gib={max_mtlio_gib(s5):.4f})")
           PY
           echo "PASS: Apple Silicon Metal E2E Runtime Proof passed all fail-closed checks"
 

@@ -930,6 +930,16 @@ struct moe_apple_tier2_cache {
     drop_new = """    size_t drop_page_cache() const {
         size_t n = 0;
 #if defined(__linux__) || defined(__APPLE__)
+#ifdef __APPLE__
+        const bool keep_mmap = []() {
+            if (const char * e = getenv("LLAMA_MOE_KEEP_MMAP_CACHE"); e && *e) return atoi(e) != 0;
+            const char * md = getenv("LLAMA_MOE_MTLIO_DIRECT");
+            return (md != nullptr) && (atoi(md) == 0);
+        }();
+        if (keep_mmap) {
+            return 0;
+        }
+#endif
         const uintptr_t page = (uintptr_t) sysconf(_SC_PAGE_SIZE);
         for (size_t il = 0; il < parts.size(); ++il) {
             for (const part & p : parts[il]) {
@@ -1125,7 +1135,7 @@ struct moe_apple_tier2_cache {
 #endif
                         ggml_backend_tensor_set(g.banks[ip], src_p, (size_t) s*nb2, nb2);
 #ifdef __APPLE__
-                        if (!batched_ok) {
+                        if (!batched_ok && !apple_keep_mmap_cache) {
                             const uintptr_t raw = (uintptr_t) ((const uint8_t *) l.experts[ip]->data + (size_t) e*nb2);
                             const uintptr_t b = (raw + pg - 1) & ~(pg - 1);
                             const uintptr_t z = (raw + nb2) & ~(pg - 1);
@@ -1147,6 +1157,34 @@ struct moe_apple_tier2_cache {
         }
         LLAMA_LOG_INFO("llama_moe_cache: hot list (global rank): %zu experts (%.2f GiB) placed in Tier-1 in %.1f s from %s\\n",
             n, bytes/1073741824.0, (ggml_time_us() - t0)/1e6, path);
+
+        // Tier-1.5 bounded clean PROT_READ mmap warm band (page-disjoint 16 KiB-aligned slices, zero eager fault).
+        apple_mmap_warm_mask.clear();
+        n_apple_mmap_warm_experts = 0;
+        if (apple_mmap_warm_mib > 0 && !tier2_overflow.empty() && hot_n_expert > 0) {
+            const size_t cap_bytes = apple_mmap_warm_mib << 20;
+            size_t warm_bytes = 0;
+            apple_mmap_warm_mask.assign(layers.size() * (size_t) hot_n_expert, 0);
+            for (const auto & le : tier2_overflow) {
+                const int32_t il = le.first, e = le.second;
+                if (il < 0 || (size_t) il >= layers.size() || e < 0 || e >= hot_n_expert) {
+                    continue;
+                }
+                const layer & l = layers[il];
+                size_t exp_bytes = 0;
+                for (const ggml_tensor * w : l.experts) {
+                    exp_bytes += w->nb[2];
+                }
+                if (exp_bytes == 0 || warm_bytes + exp_bytes > cap_bytes) {
+                    break;
+                }
+                apple_mmap_warm_mask[(size_t) il * (size_t) hot_n_expert + (size_t) e] = 1;
+                warm_bytes += exp_bytes;
+                n_apple_mmap_warm_experts++;
+            }
+            LLAMA_LOG_INFO("llama_moe_cache: Tier-1.5 bounded clean mmap warm band (%zu MiB budget): %zu experts (%.2f GiB max working set)\\n",
+                apple_mmap_warm_mib, n_apple_mmap_warm_experts, warm_bytes/1073741824.0);
+        }
 
         // Optional Metal-native purgeable Tier-2 spillover in global rank order (default 0 MiB for FG Jetsam safety).
         const char * t2_env = getenv("LLAMA_MOE_TIER2_MIB");
@@ -1265,7 +1303,9 @@ struct moe_apple_tier2_cache {
                     const uintptr_t e = ((uintptr_t) w->data + (fills[i].expert + n)*expert_size) & ~(page - 1);
                     if (e > b) {
 #ifdef __APPLE__
-                        madvise((void *) b, e - b, MADV_FREE_REUSABLE);
+                        if (!apple_keep_mmap_cache) {
+                            madvise((void *) b, e - b, MADV_FREE_REUSABLE);
+                        }
 #else
                         madvise((void *) b, e - b, MADV_COLD);
 #endif
@@ -1305,6 +1345,11 @@ struct moe_apple_tier2_cache {
     int32_t exact_edge                = 4;     // LLAMA_MOE_EXACT_EDGE
     bool    ios_zero_slot             = false;
     bool    apple_mtlio_direct        = false; // LLAMA_MOE_MTLIO_DIRECT (default 1 on __APPLE__)
+    bool    apple_keep_mmap_cache     = false; // LLAMA_MOE_KEEP_MMAP_CACHE (defaults to !apple_mtlio_direct)
+    size_t  apple_mmap_warm_mib       = 0;     // LLAMA_MOE_MMAP_WARM_MIB (Tier-1.5 bounded clean mmap warm band)
+    std::vector<uint8_t> apple_mmap_warm_mask;
+    size_t  n_apple_mmap_warm_experts = 0;
+    size_t  n_apple_mmap_warm_hits    = 0;
     size_t  n_sv_dropped              = 0;
     size_t  n_sv_batches              = 0;
     size_t  n_ct_dropped              = 0;
@@ -1338,10 +1383,18 @@ struct moe_apple_tier2_cache {
         ios_zero_slot = (spec_verify_cold_cap >= 0 || spec_verify_edge_cold_cap >= 0 || cold_tail_max_drop > 0);
 #ifdef __APPLE__
         apple_mtlio_direct = (getenv("LLAMA_MOE_MTLIO_DIRECT") == nullptr) || (atoi(getenv("LLAMA_MOE_MTLIO_DIRECT")) != 0);
+        if (const char * e = getenv("LLAMA_MOE_KEEP_MMAP_CACHE"); e && *e) {
+            apple_keep_mmap_cache = (atoi(e) != 0);
+        } else {
+            apple_keep_mmap_cache = !apple_mtlio_direct;
+        }
+        if (const char * e = getenv("LLAMA_MOE_MMAP_WARM_MIB"); e && *e) {
+            apple_mmap_warm_mib = (size_t) std::clamp(atoi(e), 0, 6144);
+        }
 #endif
-        if (ios_zero_slot || apple_mtlio_direct) {
-            LLAMA_LOG_INFO("llama_moe_cache: iOS fast paths: sv_cap=%d sv_edge=%d decay=%.2f ct_drop=%d ct_min_r=%d exact_edge=%d mtlio_direct=%d\\n",
-                spec_verify_cold_cap, spec_verify_edge_cold_cap, spec_verify_decay, cold_tail_max_drop, cold_tail_min_rank, exact_edge, (int) apple_mtlio_direct);
+        if (ios_zero_slot || apple_mtlio_direct || apple_keep_mmap_cache || apple_mmap_warm_mib > 0) {
+            LLAMA_LOG_INFO("llama_moe_cache: iOS fast paths: sv_cap=%d sv_edge=%d decay=%.2f ct_drop=%d ct_min_r=%d exact_edge=%d mtlio_direct=%d keep_mmap=%d mmap_warm_mib=%zu\\n",
+                spec_verify_cold_cap, spec_verify_edge_cold_cap, spec_verify_decay, cold_tail_max_drop, cold_tail_min_rank, exact_edge, (int) apple_mtlio_direct, (int) apple_keep_mmap_cache, apple_mmap_warm_mib);
         }
         n_embd = model.hparams.n_embd;
         if (const char * sf = getenv("LLAMA_MOE_STATS_FILE")) {"""
@@ -1572,6 +1625,24 @@ struct moe_apple_tier2_cache {
                         n_apple_t2_hits++;
                         continue;
                     }
+                    // Tier-1.5 bounded clean PROT_READ mmap warm band: bypass MTLIO/F_NOCACHE so XNU caches hot pages outside phys_footprint.
+                    if (!apple_mmap_warm_mask.empty() && il >= 0 && f.expert >= 0 && f.expert < g.lru.n_expert &&
+                        ((size_t) il * (size_t) g.lru.n_expert + (size_t) f.expert) < apple_mmap_warm_mask.size() &&
+                        apple_mmap_warm_mask[(size_t) il * (size_t) g.lru.n_expert + (size_t) f.expert]) {
+                        for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                            const ggml_tensor * w = l.experts[ip];
+                            ggml_tensor * bank = g.banks[ip];
+                            const size_t nb2 = w->nb[2];
+                            uint8_t * dst_p = (uint8_t *) bank->data + (size_t) f.slot * nb2;
+                            const uint8_t * src_p = (const uint8_t *) w->data + (size_t) f.expert * nb2;
+                            fb_srcs.push_back(src_p);
+                            fb_dsts.push_back(dst_p);
+                            fb_lens.push_back(nb2);
+                            bytes += nb2;
+                        }
+                        n_apple_mmap_warm_hits++;
+                        continue;
+                    }
                     for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                         const ggml_tensor * w = l.experts[ip];
                         ggml_tensor * bank = g.banks[ip];
@@ -1684,9 +1755,9 @@ struct moe_apple_tier2_cache {
     stats_new = """        if (cold_on) {
             LLAMA_LOG_INFO("llama_moe_cache: cold: %zu uploaded expert tensors marked cold\\n", n_cold);
         }
-        if (ios_zero_slot || apple_mtlio_direct) {
-            LLAMA_LOG_INFO("llama_moe_cache: iOS fast paths: sv_batches=%zu sv_dropped=%zu ct_dropped=%zu mtlio_direct_gib=%.4f t2_hits=%zu\\n",
-                n_sv_batches, n_sv_dropped, n_ct_dropped, n_apple_direct_bytes/1073741824.0, n_apple_t2_hits);
+        if (ios_zero_slot || apple_mtlio_direct || apple_keep_mmap_cache || apple_mmap_warm_mib > 0) {
+            LLAMA_LOG_INFO("llama_moe_cache: iOS fast paths: sv_batches=%zu sv_dropped=%zu ct_dropped=%zu mtlio_direct_gib=%.4f t2_hits=%zu mmap_warm_hits=%zu\\n",
+                n_sv_batches, n_sv_dropped, n_ct_dropped, n_apple_direct_bytes/1073741824.0, n_apple_t2_hits, n_apple_mmap_warm_hits);
         }"""
     src = replace_once(src, stats_old, stats_new, "llama-moe-cache.cpp ios stats log")
 
