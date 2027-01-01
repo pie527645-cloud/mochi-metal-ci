@@ -1,0 +1,31 @@
+name: job-a-metal-bench
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'ws_q4_gemm.metal'
+      - 'cloud_mac_metal_bench/**'
+      - '.github/workflows/job-a-metal-bench.yml'
+jobs:
+  metal-bench:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run Cloud Mac Metal parity, bench, XNU purgeability, and MTLIO suite
+        run: |
+          set -euo pipefail
+          mkdir -p ci_out
+          METAL_SRC=./ws_q4_gemm.metal bash ./cloud_mac_metal_bench/run_cloud_mac_bench.sh 2>&1 | tee ci_out/job_a_stdout.log
+      - name: Upload Job A results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: job-a-metal-bench-out
+          path: |
+            ci_out/
+            cloud_mac_metal_bench/out/
+            /tmp/ws_q4_bench_out/
+          if-no-files-found: warn
+          retention-days: 7
