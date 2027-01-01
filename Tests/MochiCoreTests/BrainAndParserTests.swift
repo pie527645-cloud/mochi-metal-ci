@@ -539,6 +539,8 @@ final class BrainAndParserTests: XCTestCase {
         XCTAssertTrue(added.contains("Added"))
         let dup = MemoryStore.manageSelfState(action: "add", field: "opinion", value: "simple kernels, beat bloated stacks!", into: &payload)
         XCTAssertTrue(dup.contains("Already present"))
+        XCTAssertEqual(MemoryStore.normalizedKey("caf\u{00E9}"), MemoryStore.normalizedKey("cafe\u{0301}"))
+        XCTAssertEqual(MemoryStore.normalizedKey("..."), "...")
         let removed = MemoryStore.manageSelfState(action: "remove", field: "opinion", value: "Simple kernels", into: &payload)
         XCTAssertTrue(removed.contains("Removed"))
 

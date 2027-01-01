@@ -175,14 +175,15 @@ public enum MemoryStore {
     }
 
     public static func normalizedKey(_ text: String) -> String {
-        let folded = text.lowercased().map { ch -> Character in
+        let nfc = text.precomposedStringWithCanonicalMapping
+        let folded = nfc.lowercased().map { ch -> Character in
             (ch.isLetter || ch.isNumber || ch.isWhitespace) ? ch : " "
         }
         let clean = String(folded).split(whereSeparator: \.isWhitespace).joined(separator: " ")
         if !clean.isEmpty {
             return clean
         }
-        return text.split(whereSeparator: \.isWhitespace).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return nfc.split(whereSeparator: \.isWhitespace).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }
 
     /// Deterministic 10-hex-character short hash derived from kind + normalized text (stable across devices without schema changes).

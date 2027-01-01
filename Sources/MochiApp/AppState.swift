@@ -1986,7 +1986,7 @@ public final class AppState: ObservableObject {
                 "topic": topic,
                 "spoke": false,
             ])
-            payload["wanderings"] = Array(driftWanderings.suffix(200))
+            payload["wanderings"] = Array(driftWanderings.suffix(2000))
             let driftNote = related.isEmpty
                 ? "Inner drift noted open thread on: \(topic) (logged to memory)."
                 : "Inner drift linked '\(topic)' with saved memory: \(related)"
@@ -2189,8 +2189,8 @@ public final class AppState: ObservableObject {
                 "spoke": true,
                 "summary": String(cleanReply.prefix(400)),
             ])
-            if wanderings.count > 200 {
-                wanderings = Array(wanderings.suffix(200))
+            if wanderings.count > 2000 {
+                wanderings = Array(wanderings.suffix(2000))
             }
             payload["wanderings"] = wanderings
             engine.markSynced(convID: saveConv.id, lastMessageID: assistantMsg.id)
