@@ -138,12 +138,21 @@ static inline int32_t mochi_q4_ws_pack_buckets(
 }
 
 #if defined(__OBJC__)
-// Initialize compiled ws_q4_gemm.metallib pipelines (falls back to bundled ws_q4_gemm.metal source).
+// Initialize compiled ws_q4_gemm.metallib pipelines (honors MOCHI_WS_METALLIB_PATH, then NSBundle metallib/source).
 // Returns 0 on success, non-zero on failure.
 int32_t mochi_q4_ws_init(void * mtl_device_ptr);
 
 // Release pipeline states and bucket ring buffer.
 void mochi_q4_ws_shutdown(void);
+
+// Returns 1 if WS-GEMM pipelines and bucket ring are initialized and ready, 0 otherwise.
+int32_t mochi_q4_ws_is_ready(void);
+
+// Monotonic count of successful GPU threadgroup dispatches via mochi_q4_ws_encode().
+uint64_t mochi_q4_ws_dispatch_count(void);
+
+// Reset the WS-GEMM dispatch counter (for harness tests).
+void mochi_q4_ws_reset_dispatch_count(void);
 
 // Encode a Qwen4 weight-stationary IQ4_XS (type 23) or Q4_K (type 12) MUL_MAT_ID dispatch
 // onto an active id<MTLComputeCommandEncoder>.

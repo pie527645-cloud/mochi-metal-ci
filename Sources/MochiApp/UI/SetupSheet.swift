@@ -3,16 +3,14 @@ import SwiftUI
 
 public struct SetupSheet: View {
     @ObservedObject var state: AppState
-    @ObservedObject private var pcBridge: PCBridgeServer
     @Environment(\.dismiss) private var dismiss
     @State private var pendingDeleteModel: InstalledModelInfo?
     @State private var showDeleteModelConfirm = false
 
-    private let cacheOptions = [512, 1024, 1536, 2048, 2560, 2880, 3072, 3136, 3392, 3584, 4096, 4400, 5120]
+    private let cacheOptions = [512, 1024, 1536, 2048, 2560, 2880, 2955, 3072, 3136, 3392, 3584, 4096]
 
     public init(state: AppState) {
         self.state = state
-        _pcBridge = ObservedObject(wrappedValue: state.pcBridge)
     }
 
     public var body: some View {
@@ -64,7 +62,7 @@ public struct SetupSheet: View {
                             let gb = Double(state.modelStatus?.totalBytes ?? 148_530_000_000) / 1e9
                             return String(format: "%.1f GB | 763.2B MoE (GSQ-RCO-IQ1_M) | Uncensored", gb)
                         }
-                        return state.selectedVariant.subtitle
+                        return "32.0 GB | 35B-A3B MoE (UD-IQ4_XS) | 16K ctx"
                     }()
                     VStack(alignment: .leading, spacing: 4) {
                         Text(brainTitle)
@@ -174,13 +172,13 @@ public struct SetupSheet: View {
                                     }
                                     .font(.caption)
                                     .disabled(state.isGenerating || state.isModelLoading)
+                                    Button("Delete", role: .destructive) {
+                                        pendingDeleteModel = info
+                                        showDeleteModelConfirm = true
+                                    }
+                                    .font(.caption)
+                                    .disabled(state.isGenerating || state.isModelLoading)
                                 }
-                                Button("Delete", role: .destructive) {
-                                    pendingDeleteModel = info
-                                    showDeleteModelConfirm = true
-                                }
-                                .font(.caption)
-                                .disabled(state.isGenerating || state.isModelLoading)
                             }
                             .padding(.vertical, 2)
                         }
@@ -241,20 +239,6 @@ public struct SetupSheet: View {
                     }
                     Button("Rescan Folders") {
                         state.refreshVaultAndStorageState()
-                    }
-                }
-                .listRowBackground(MochiTheme.surface)
-
-                Section("PC USB Control") {
-                    Toggle("Allow USB PC Control", isOn: $state.pcBridgeEnabled)
-                    HStack {
-                        Text("USB Bridge")
-                        Spacer()
-                        Text(pcBridge.isConnected
-                             ? "Connected (\(pcBridge.connectedHost))"
-                             : (state.pcBridgeEnabled ? "Waiting for USB PC Bridge" : "Off"))
-                            .font(.caption)
-                            .foregroundStyle(pcBridge.isConnected ? MochiTheme.mutedSuccess : MochiTheme.inkSecondary)
                     }
                 }
                 .listRowBackground(MochiTheme.surface)

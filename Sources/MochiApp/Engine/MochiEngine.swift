@@ -68,9 +68,9 @@ public final class MochiEngine: @unchecked Sendable {
     public static let qwen4DFlash2MiB: Double = 265.0
     // Native blk.40 MTP (Q4_K experts 432.0 + dense 38.4 + dv64k Q4_K draft head 72.0 + Q8_0 16K KV 22.0 = 564.4 MiB)
     public static let qwen4NativeMTPMiB: Double = 564.0
-    public static let qwen4MTLIORingMiB: Double = 24.0
+    public static let qwen4MTLIORingMiB: Double = 4.0
     public static let qwen4AppOverheadMiB: Double = 85.0
-    public static let qwen4MinSafeAvailMiB = 240 // MTP: 6144 - 3012.6 - 240 = 2891.4 -> 2891 MiB Tier-1
+    public static let qwen4MinSafeAvailMiB = 240 // MTP: 6144 - 2948.6 - 240 = 2955.4 -> 2955 MiB Tier-1
     public static let qwen4MaxExpertCacheMiB = 4_096
     public static let qwen4RoutedExpertsPerLayer = 256
     private static let subFourBitTokens: [String] = ["iq1_", "iq2_", "iq3_", "q2_k", "q3_k", "tq1_", "tq2_", "1bit", "2bit", "3bit"]
@@ -82,7 +82,7 @@ public final class MochiEngine: @unchecked Sendable {
 
     public static func qwen4FixedBudgetMiB(
         ctx: Int = qwen4ContextLimit,
-        ubatch: Int = 512,
+        ubatch: Int = 256,
         hasDFlash2: Bool = false,
         hasNativeMTP: Bool = true
     ) -> Double {
@@ -95,7 +95,7 @@ public final class MochiEngine: @unchecked Sendable {
 
     public static func qwen4DynamicMaxExpertCacheMiB(
         ctx: Int = qwen4ContextLimit,
-        ubatch: Int = 512,
+        ubatch: Int = 256,
         hasDFlash2: Bool = false,
         hasNativeMTP: Bool = true
     ) -> Int {
@@ -177,7 +177,7 @@ public final class MochiEngine: @unchecked Sendable {
     }
 
     public static func hasNativeMTP(in modelDir: URL) -> Bool {
-        if let noMtp = getenv("MOCHI_Q4_NO_MTP"), noMtp[0] != 0 && noMtp[0] != UInt8(ascii: "0") {
+        if envFlagEnabled("MOCHI_Q4_NO_MTP") {
             return false
         }
         return isQwen4Model(in: modelDir)
@@ -374,16 +374,17 @@ public final class MochiEngine: @unchecked Sendable {
         hasDFlash2: Bool = false,
         hasNativeMTP: Bool = true,
         ctx: Int = contextLimit,
-        ubatch: Int = 512,
+        ubatch: Int? = nil,
         kvMode: MiniCPM5KVMode = .q8All,
         implicitCausalMaskless: Bool = false
     ) -> Int {
         if qwen4Active {
             let q4Ctx = min(ctx, qwen4ContextLimit)
-            return Int(qwen4FixedBudgetMiB(ctx: q4Ctx, ubatch: ubatch, hasDFlash2: hasDFlash2, hasNativeMTP: hasNativeMTP).rounded(.up))
+            let q4Ubatch = ubatch ?? 256
+            return Int(qwen4FixedBudgetMiB(ctx: q4Ctx, ubatch: q4Ubatch, hasDFlash2: hasDFlash2, hasNativeMTP: hasNativeMTP).rounded(.up))
         }
         if miniCPM5Active {
-            return miniCPM5NonCacheReserveMiB(ctx: ctx, ubatch: ubatch, kvMode: kvMode, implicitCausalMaskless: implicitCausalMaskless)
+            return miniCPM5NonCacheReserveMiB(ctx: ctx, ubatch: ubatch ?? 512, kvMode: kvMode, implicitCausalMaskless: implicitCausalMaskless)
         }
         return ds41Active ? soloFixedResidentFloorMiB : qwen4LegacyReserveMiB
     }
@@ -763,7 +764,7 @@ public final class MochiEngine: @unchecked Sendable {
         hasDFlash2: Bool = false,
         hasNativeMTP: Bool = true,
         ctx: Int = qwen4ContextLimit,
-        ubatch: Int = 512
+        ubatch: Int = 256
     ) -> Int {
         let snap = memorySnapshot()
         return clampedExpertCacheMB(
@@ -789,7 +790,7 @@ public final class MochiEngine: @unchecked Sendable {
         hasDFlash2: Bool = false,
         hasNativeMTP: Bool = true,
         ctx: Int = qwen4ContextLimit,
-        ubatch: Int = 512
+        ubatch: Int = 256
     ) -> Int {
         let (sumBytes, overflow) = currentFootprintBytes.addingReportingOverflow(availableBytes)
         let headroomMB = overflow
@@ -830,7 +831,7 @@ public final class MochiEngine: @unchecked Sendable {
         let availMB = Int(min(availBytes / (1024 * 1024), UInt64(Int.max)))
         if qwen4Active {
             // availMB is already net of baseline 85 MiB app overhead; subtract it exactly once.
-            let postAppFixed = qwen4FixedBudgetMiB(ctx: qwen4ContextLimit, ubatch: 512, hasDFlash2: hasDFlash2, hasNativeMTP: hasNativeMTP) - qwen4AppOverheadMiB
+            let postAppFixed = qwen4FixedBudgetMiB(ctx: qwen4ContextLimit, ubatch: 256, hasDFlash2: hasDFlash2, hasNativeMTP: hasNativeMTP) - qwen4AppOverheadMiB
             if availMB > Int(postAppFixed.rounded(.up)) + qwen4MinSafeAvailMiB {
                 let raw = Int((Double(availMB) - postAppFixed - Double(qwen4MinSafeAvailMiB)).rounded(.down))
                 return max(512, min(qwen4MaxExpertCacheMiB, raw))
@@ -1004,7 +1005,7 @@ public final class MochiEngine: @unchecked Sendable {
                 hasDFlash2: hasDFlash2,
                 hasNativeMTP: hasNativeMTP,
                 ctx: Self.qwen4ContextLimit,
-                ubatch: 512
+                ubatch: 256
             )
         } else if isMiniCPM5 {
             clamped = Self.clampedExpertCacheMB(requested: cacheMB, miniCPM5Active: true, kvMode: .tail2Q8Q4, ctx: Int(Self.contextLimit))
@@ -1035,7 +1036,7 @@ public final class MochiEngine: @unchecked Sendable {
         setenv("TF_QWEN4_TG32", "3", 1)
         setenv("TF_QWEN4_MOE_SERIAL", "3", 1)
         setenv("TF_QWEN4_MOE_SERIAL_T", "1", 1)
-        let solo763BActive = !isMiniCPM5 && !isQwen4 && ((getenv("TF_SOLO_763B_ACTIVE") == nil) == false)
+        let solo763BActive = !isMiniCPM5 && !isQwen4 && Self.envFlagEnabled("TF_SOLO_763B_ACTIVE")
         let effectiveCacheMiB = solo763BActive ? min(clamped, Self.soloMaxExpertCacheMiB) : clamped
         let shedPlan = Self.jetsamSafeShedPlan(requestedIncomingMiB: 0, currentCacheMiB: effectiveCacheMiB, miniCPM5Active: isMiniCPM5, qwen4Active: isQwen4)
         if Self.thermalObserverInstalled == false {
@@ -1052,7 +1053,7 @@ public final class MochiEngine: @unchecked Sendable {
             setenv("TF_SOLO_763B_EXPERTS_PER_LAYER", String(Self.qwen4RoutedExpertsPerLayer), 1)
             setenv("TF_SOLO_763B_IO_ALIGN", String(Self.soloPageAlignBytes), 1)
             setenv("MOCHI_Q4_CTX", String(Self.qwen4ContextLimit), 1)
-            setenv("MOCHI_UBATCH", "512", 1)
+            setenv("MOCHI_UBATCH", "256", 0)
             let warmPath = modelDir.appendingPathComponent("q4_warmlist.bin")
             if FileManager.default.fileExists(atPath: warmPath.path) {
                 setenv("MOCHI_Q4_WARMLIST_PATH", warmPath.path, 1)
@@ -1145,7 +1146,7 @@ public final class MochiEngine: @unchecked Sendable {
                             hasDFlash2: hasDFlash2,
                             hasNativeMTP: hasNativeMTP,
                             ctx: effCtx,
-                            ubatch: 512
+                            ubatch: 256
                         )
                     } else if isMiniCPM5 {
                         clamped = Self.clampedExpertCacheMB(requested: cacheMB, miniCPM5Active: true, kvMode: effKVMode, ctx: Int(Self.contextLimit))
@@ -1184,6 +1185,7 @@ public final class MochiEngine: @unchecked Sendable {
                     // Keep DeepSeek-V4.1 wake-up fast (~5s): defer system-prompt prefill to the first user turn
                     // (ds4_chat_role increments KV cleanly from kv_tokens) instead of blocking "Waking up...".
                     self.kvPristine = true
+                    self.exportDeviceTelemetrySync()
                     var t = EngineTelemetry()
                     t.loadSeconds = dsStats.load_seconds
                     t.contextTokens = self.lastKnownContextTokens
@@ -1579,6 +1581,7 @@ public final class MochiEngine: @unchecked Sendable {
                     } else {
                         self.lastKnownContextTokens = Int(dsStats.context_tokens)
                     }
+                    self.exportDeviceTelemetrySync()
                     let snap = Self.memorySnapshot()
                     var out = EngineTelemetry()
                     out.prefillSeconds = dsStats.prefill_seconds
@@ -1681,6 +1684,19 @@ public final class MochiEngine: @unchecked Sendable {
         engineQueue.sync {
             closeSyncInternal()
         }
+    }
+
+    private func exportDeviceTelemetrySync() {
+        guard let ds = self.ds4Session else { return }
+        var buf = [CChar](repeating: 0, count: 4096)
+        let rc = ds4_get_telemetry_json(ds, &buf, buf.count)
+        guard rc > 0 else { return }
+        let len = Int(rc)
+        guard len < buf.count else { return }
+        let data = buf.prefix(len).withUnsafeBytes { Data($0) }
+        guard let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
+        let outURL = docs.appendingPathComponent("mochi_device_telemetry.json")
+        try? data.write(to: outURL, options: .atomic)
     }
 
     private func closeSyncInternal() {

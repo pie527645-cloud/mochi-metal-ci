@@ -584,7 +584,7 @@ public final class WorkspaceStore: @unchecked Sendable {
                     try checkCaseCollision(for: dst)
                 }
                 if fm.fileExists(atPath: dst.url.path) && dst.url.path != src.url.path {
-                    try? moveItemToTrash(dst.url, baseRoot: dst.root)
+                    _ = try? moveItemToTrash(dst.url, baseRoot: dst.root)
                 }
                 try fm.moveItem(at: src.url, to: dst.url)
                 return "Moved \(src.relativePath) -> \(dst.relativePath)."
@@ -704,7 +704,7 @@ public final class WorkspaceStore: @unchecked Sendable {
             try fm.createDirectory(at: parent, withIntermediateDirectories: true)
             try checkCaseCollision(for: target)
             if fm.fileExists(atPath: target.url.path) {
-                try? moveItemToTrash(target.url, baseRoot: target.root)
+                _ = try? moveItemToTrash(target.url, baseRoot: target.root)
             }
             try fm.copyItem(at: sourceURL, to: target.url)
             applyCompleteFileProtection(to: target.url)

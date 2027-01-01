@@ -78,7 +78,7 @@ final class VaultParityTests: XCTestCase {
         var payload = try vault.unlock(passphrase: pw)
         XCTAssertEqual(MemoryStore.sealedIdentityText(from: payload), "You are Mochi, living locally with offline knowledge.")
 
-        var convs = MemoryStore.listConversations(from: payload)
+        let convs = MemoryStore.listConversations(from: payload)
         XCTAssertEqual(convs.count, 1)
         var conv = convs[0]
         XCTAssertEqual(conv.id, "conv_pc_01")

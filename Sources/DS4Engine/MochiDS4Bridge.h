@@ -69,6 +69,7 @@ int32_t ds4_chat_role(
     void *user_ctx,
     MochiDS4Stats *stats_out
 );
+int32_t ds4_get_telemetry_json(MochiDS4Session *session, char *buf, size_t buf_cap);
 void ds4_close(MochiDS4Session *session);
 
 #ifdef __cplusplus

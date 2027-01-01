@@ -13,6 +13,9 @@
 #if TARGET_OS_IPHONE
 #include <os/proc.h>
 #endif
+#if defined(__OBJC__)
+#import <Metal/Metal.h>
+#endif
 #endif
 
 #include <fcntl.h>
@@ -24,6 +27,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cinttypes>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -64,7 +68,7 @@ constexpr uint64_t kQ4Compute512MiB = 140ULL;  // n_ubatch = 512 compute workspa
 constexpr uint64_t kQ4Compute256MiB = 96ULL;
 constexpr uint64_t kQ4DFlash2MiB = 265ULL;     // dspark.gguf DFlash2 draft model + KV
 constexpr uint64_t kQ4NativeMTPKV16KMiB = 22ULL; // blk.40 Q8_0 16K MTP KV (weights already loaded pre-avail)
-constexpr uint64_t kQ4MTLIORingMiB = 24ULL;    // 24 x 1 MiB staging fallback ring (direct zero-copy bypasses ring)
+constexpr uint64_t kQ4MTLIORingMiB = 4ULL;     // 4 x 1 MiB staging fallback ring (aligned slices bypass ring)
 constexpr uint64_t kQ4MinSafeAvailMiB = 240ULL;// FG safety floor (post-load avail already excludes 2015.6 dense + 85 app)
 constexpr uint64_t kQ4MaxTier1MiB = 4096ULL;   // No DS-1214 1920 MiB cap!
 
@@ -340,7 +344,12 @@ struct NativeMTPState {
     std::vector<float> recent_h;
     int32_t recent_head = 0;
     bool chain_enabled = false;
+    bool chain_stochastic_enabled = true;
     bool enabled = false;
+    uint64_t chain_calls = 0;
+    uint64_t draft_calls = 0;
+    uint64_t draft_proposed = 0;
+    uint64_t draft_accepted = 0;
     std::mt19937 rng{0x9E3779B9u};
 };
 
@@ -361,6 +370,11 @@ static_assert(sizeof(MochiKVHeader) == 64, "MochiKVHeader must be 64 bytes");
 static bool env_flag_enabled(const char *name) {
     const char *v = std::getenv(name);
     return v && v[0] != '\0' && std::atoi(v) != 0;
+}
+
+static bool env_flag_default_true(const char *name) {
+    const char *v = std::getenv(name);
+    return !v || v[0] == '\0' || std::atoi(v) != 0;
 }
 
 bool parse_env_i32(const char *name, int32_t max_v, int32_t *out) {
@@ -408,7 +422,7 @@ bool kv_io_all(int fd, void *ptr, size_t n, uint64_t foff, bool is_write) {
 }
 
 bool kv_cache_paths(std::string &out_bin, std::string &out_tmp, const char * suffix = "") {
-    if (std::getenv("MOCHI_NO_SYSKV") != nullptr) return false;
+    if (env_flag_enabled("MOCHI_NO_SYSKV")) return false;
     const char *home = std::getenv("HOME");
     if (!home || !home[0]) return false;
     out_bin = std::string(home) + "/Library/Caches/mochi_syskv_native" + suffix + ".bin";
@@ -447,8 +461,22 @@ struct TurnMsg {
 struct MochiDS4Session {
     llama_model *model = nullptr;
     llama_context *ctx = nullptr;
+    llama_batch_ext *main_batch = nullptr;
     const llama_vocab *vocab = nullptr;
     std::string gguf_path;
+    const char *arch_name = "ds41";
+    const char *eff_kv_type_name = "q8_0";
+    size_t eff_moe_cache_bytes = 0;
+    uint32_t mtlio_ring_mib = 0;
+    bool last_kv_exact_chain = false;
+    bool last_syskv_hit = false;
+    double last_load_seconds = 0.0;
+    double last_prefill_seconds = 0.0;
+    double last_decode_seconds = 0.0;
+    int32_t last_prompt_tokens = 0;
+    int32_t last_generated_tokens = 0;
+    double last_prefill_tps = 0.0;
+    double last_decode_tps = 0.0;
     bool is_non_ds41 = false;
     bool is_qwen4 = false;
     bool is_gemma4 = false;
@@ -627,12 +655,18 @@ static bool native_mtp_init(MochiDS4Session * s) {
     mtp.recent_h.assign(static_cast<size_t>(NativeMTPState::kMtpRecentHCap) * static_cast<size_t>(mtp.n_embd_out), 0.0f);
     mtp.recent_head = 0;
     mtp.chain_enabled = llama_mtp_chain_enabled(mtp.ctx);
+    mtp.chain_stochastic_enabled = env_flag_default_true("MOCHI_MTP_CHAIN_STOCHASTIC");
+    mtp.chain_calls = 0;
+    mtp.draft_calls = 0;
+    mtp.draft_proposed = 0;
+    mtp.draft_accepted = 0;
     mtp.kv_pos = 0;
     mtp.enabled = true;
 
-    std::fprintf(stderr, "[mochi-mtp] ready n_embd_out=%d n_nextn=%d n_draft_lo=%d n_draft_hi=%d chain=%d ctx=%d\n",
+    std::fprintf(stderr, "[mochi-mtp] ready n_embd_out=%d n_nextn=%d n_draft_lo=%d n_draft_hi=%d chain=%d chain_stoch=%d ctx=%d\n",
                  mtp.n_embd_out, llama_model_n_layer_nextn(s->model),
-                 mtp.n_draft_lo, mtp.n_draft_hi, mtp.chain_enabled ? 1 : 0, mtp.ctx_max);
+                 mtp.n_draft_lo, mtp.n_draft_hi, mtp.chain_enabled ? 1 : 0,
+                 mtp.chain_stochastic_enabled ? 1 : 0, mtp.ctx_max);
     return true;
 }
 
@@ -690,9 +724,11 @@ static int32_t native_mtp_draft_block(
     const int32_t n_vocab = s->vocab ? llama_vocab_n_tokens(s->vocab) : 0;
     const size_t d = static_cast<size_t>(mtp.n_embd_out);
 
-    if (eff_temp <= 0.01f && mtp.chain_enabled) {
+    const bool use_chain = mtp.chain_enabled && (eff_temp <= 0.01f || mtp.chain_stochastic_enabled);
+    if (use_chain) {
         std::array<llama_token, kDFlash2MaxBlock> chain_toks{};
         int32_t n_done = 0;
+        ++mtp.chain_calls;
         llama_mtp_chain_begin(mtp.ctx, id_last, mtp.pending_h.data());
         for (int32_t k = 0; k < n_steps; ++k) {
             llama_batch_ext_clear(mtp.batch);
@@ -719,8 +755,15 @@ static int32_t native_mtp_draft_block(
             const llama_token tok = chain_toks[i];
             if (tok < 0 || (n_vocab > 0 && tok >= n_vocab)) break;
             out_draft[got] = tok;
-            out_qdist[got].n = 0;
-            out_qdist[got].top1_p = 1.0f;
+            if (eff_temp > 0.01f) {
+                out_qdist[got].n = 1;
+                out_qdist[got].ids[0] = tok;
+                out_qdist[got].probs[0] = 1.0f;
+                out_qdist[got].top1_p = 1.0f;
+            } else {
+                out_qdist[got].n = 0;
+                out_qdist[got].top1_p = 1.0f;
+            }
             out_from_df[got] = true;
             ++got;
         }
@@ -837,7 +880,7 @@ static void dflash2_free(DFlash2State & df) {
 
 static bool dflash2_init(MochiDS4Session * s, const std::string & dspark_path) {
     if (!s || !s->model || !s->ctx || dspark_path.empty()) return false;
-    if (std::getenv("MOCHI_NO_DSPARK") != nullptr || std::getenv("MOCHI_Q4_NO_DSPARK") != nullptr) {
+    if (env_flag_enabled("MOCHI_NO_DSPARK") || env_flag_enabled("MOCHI_Q4_NO_DSPARK")) {
         return false;
     }
     DFlash2State & df = s->dflash2;
@@ -1696,22 +1739,21 @@ static int32_t decode_token_span(
     int32_t start_pos
 ) {
     if (count <= 0) return 0;
+    if (!s->main_batch) return -1;
     const int32_t step_lim = (s->mtp.enabled || s->dflash2.enabled) ? s->n_ubatch : s->n_batch;
     int32_t pos = start_pos;
     int32_t off = 0;
     while (off < count) {
         int32_t chunk = std::min<int32_t>(step_lim, count - off);
-        llama_batch batch = llama_batch_init(chunk, 0, 1);
-        batch.n_tokens = chunk;
+        llama_batch_ext_clear(s->main_batch);
         for (int32_t i = 0; i < chunk; ++i) {
-            batch.token[i] = tokens[off + i];
-            batch.pos[i] = pos + i;
-            batch.n_seq_id[i] = 1;
-            batch.seq_id[i][0] = 0;
-            batch.logits[i] = ((off + i + 1) == count) ? 1 : 0;
+            const int32_t idx = llama_batch_ext_add_token(s->main_batch, 0, tokens[off + i]);
+            if (idx < 0) return -1;
+            const llama_pos pos_arr[4] = { pos + i, pos + i, pos + i, 0 };
+            if (!llama_batch_ext_set_pos(s->main_batch, idx, pos_arr)) return -1;
+            llama_batch_ext_set_output_logits(s->main_batch, idx, (off + i + 1) == count);
         }
-        int32_t rc = llama_decode(s->ctx, batch);
-        llama_batch_free(batch);
+        int32_t rc = llama_process(s->ctx, LLAMA_PROCESS_TYPE_DECODE, s->main_batch);
         if (rc != 0) return rc;
         if (s->mtp.enabled) {
             if (!native_mtp_catchup(s, tokens + off, chunk, pos)) {
@@ -1755,24 +1797,35 @@ MochiDS4Session *ds4_open(
 
     // Wire direct NVMe-to-Metal MTLIOCommandBuffer + F_NOCACHE reader into tandem.cpp moe_arena.
     if (is_qwen4) {
-        // 24 x 1 MiB = 24 MiB staging fallback ring; aligned slices bypass it via zero-copy newBufferWithBytesNoCopy.
-        (void)mochi_mtlio_configure_ring_ex(24U, 6U, 1024U * 1024U);
+        // 4 x 1 MiB = 4 MiB staging fallback ring; aligned slices bypass it via zero-copy newBufferWithBytesNoCopy.
+        (void)mochi_mtlio_configure_ring_ex(4U, 2U, 1024U * 1024U);
     }
     mochi_mtlio_init();
 
     const std::string dspark_path = is_qwen4 ? resolve_sidecar_path(gguf_path, "MOCHI_Q4_DSPARK_PATH", "dspark.gguf") : std::string{};
     const std::string dv_path = is_qwen4 ? resolve_sidecar_path(gguf_path, "MOCHI_Q4_MTP_DV_PATH", "q4_mtp_dv64k_freq.bin") : std::string{};
     const std::string warmlist_path = is_qwen4 ? resolve_sidecar_path(gguf_path, "MOCHI_Q4_WARMLIST_PATH", "q4_warmlist.bin") : std::string{};
-    const char * nm_env = std::getenv("MOCHI_Q4_NO_MTP");
-    const bool no_mtp = (nm_env && nm_env[0] != '\0' && std::atoi(nm_env) != 0);
+    const bool no_mtp = env_flag_enabled("MOCHI_Q4_NO_MTP");
     const bool want_native_mtp = is_qwen4 && !no_mtp && (ginfo.nextn_layers > 0 || !ginfo.arch_from_meta);
     const bool has_dflash2 = is_qwen4 && !want_native_mtp && !dspark_path.empty() &&
-                             std::getenv("MOCHI_NO_DSPARK") == nullptr &&
-                             std::getenv("MOCHI_Q4_NO_DSPARK") == nullptr;
+                             !env_flag_enabled("MOCHI_NO_DSPARK") &&
+                             !env_flag_enabled("MOCHI_Q4_NO_DSPARK");
 
     const bool q4_kv_q8_pre = is_qwen4 && env_flag_enabled("MOCHI_Q4_KV_Q8");
+    uint32_t pre_ubatch = 256U;
+    int32_t pre_env_ub = 0;
+    if (parse_env_i32("MOCHI_UBATCH", 2048, &pre_env_ub) &&
+        (pre_env_ub == 256 || pre_env_ub == 512 || pre_env_ub == 1024 || pre_env_ub == 2048)) {
+        pre_ubatch = static_cast<uint32_t>(pre_env_ub);
+    }
+    const uint64_t q4_pre_comp = (pre_ubatch >= 512U) ? kQ4Compute512MiB : kQ4Compute256MiB;
+    const uint64_t q4_pre_kv = q4_kv_q8_pre ? kQ4KVQ816KMiB : kQ4KV16KMiB;
+    const uint64_t q4_pre_df = want_native_mtp ? kQ4NativeMTPKV16KMiB : (has_dflash2 ? kQ4DFlash2MiB : 0ULL);
+    const uint64_t q4_pre_reserve = q4_pre_kv + q4_pre_comp + q4_pre_df + kQ4MTLIORingMiB + kQ4MinSafeAvailMiB;
+    char q4_res_buf[32]{};
+    std::snprintf(q4_res_buf, sizeof(q4_res_buf), "%" PRIu64, q4_pre_reserve);
     setenv("LLAMA_MOE_ARENA_MIB", "auto", 0);
-    setenv("LLAMA_MOE_ARENA_RESERVE_MIB", is_qwen4 ? (want_native_mtp ? (q4_kv_q8_pre ? "700" : "610") : (has_dflash2 ? (q4_kv_q8_pre ? "943" : "853") : (q4_kv_q8_pre ? "678" : "588"))) : "1800", is_qwen4 ? 1 : 0);
+    setenv("LLAMA_MOE_ARENA_RESERVE_MIB", is_qwen4 ? q4_res_buf : "1800", is_qwen4 ? 1 : 0);
     // Default Tier-2 purgeable pool to 0 MiB: Cloud Mac XNU probe (#9) showed drop=0.0 under zero pressure,
     // so opt in via LLAMA_MOE_TIER2_MIB only after on-device iPhone Jetsam measurement.
     setenv("LLAMA_MOE_TIER2_MIB", "0", 0);
@@ -1855,12 +1908,9 @@ MochiDS4Session *ds4_open(
     bool mc5_streaming = false;
     uint64_t mc5_gguf_bytes = 0ULL;
 #if defined(__APPLE__) && TARGET_OS_IPHONE
-    const char *mc5_tq8_e = std::getenv("MOCHI_MC5_KV_TAILQ8");
-    const char *mc5_iq4_e = std::getenv("MOCHI_MC5_KV_IQ4NL");
-    const char *mc5_ml_e = std::getenv("LLAMA_FA_IMPLICIT_CAUSAL");
-    const uint64_t mc5_kv_bpt = (mc5_iq4_e && mc5_iq4_e[0] == '1') ? 8064ULL
-                              : ((mc5_tq8_e && mc5_tq8_e[0] == '1') ? 8576ULL : 15232ULL);
-    const bool mc5_maskless = (mc5_ml_e && mc5_ml_e[0] == '1');
+    const uint64_t mc5_kv_bpt = env_flag_enabled("MOCHI_MC5_KV_IQ4NL") ? 8064ULL
+                              : (env_flag_enabled("MOCHI_MC5_KV_TAILQ8") ? 8576ULL : 15232ULL);
+    const bool mc5_maskless = env_flag_enabled("LLAMA_FA_IMPLICIT_CAUSAL");
     const size_t avail_bytes = os_proc_available_memory();
     avail_mib = static_cast<uint64_t>(avail_bytes / (1024ULL * 1024ULL));
     if (avail_mib >= 2400ULL) {
@@ -1921,9 +1971,9 @@ MochiDS4Session *ds4_open(
 
     const int32_t max_ctx = is_minicpm5_path ? 32768 : (is_qwen4 ? 16384 : 8192);
     int32_t eff_ctx = std::clamp<int32_t>(context_limit > 0 ? context_limit : max_ctx, 1024, max_ctx);
-    uint32_t eff_ubatch = 512U;
+    uint32_t eff_ubatch = 256U;
 #if defined(__APPLE__) && TARGET_OS_IPHONE
-    eff_ubatch = is_qwen4 ? 512U : ((avail_mib >= 3600ULL) ? 512U : 256U);
+    eff_ubatch = is_qwen4 ? 256U : ((avail_mib >= 3600ULL) ? 512U : 256U);
 #endif
     int32_t env_ub = 0;
     if (parse_env_i32("MOCHI_UBATCH", 2048, &env_ub) &&
@@ -2037,12 +2087,24 @@ MochiDS4Session *ds4_open(
         set_err(stats_out, "DS4ContextInitFailed");
         return nullptr;
     }
+    llama_batch_ext *main_batch = llama_batch_ext_init(ctx);
+    if (!main_batch) {
+        llama_free(ctx);
+        llama_model_free(model);
+        set_err(stats_out, "DS4BatchInitFailed");
+        return nullptr;
+    }
 
     auto *s = new MochiDS4Session();
     s->model = model;
     s->ctx = ctx;
+    s->main_batch = main_batch;
     s->vocab = llama_model_get_vocab(model);
     s->gguf_path = gguf_path;
+    s->arch_name = is_qwen4 ? "qwen4" : (is_minicpm5_path ? "minicpm5" : (is_gemma4_path ? "gemma4" : (use_non_ds41 ? "other" : "ds41")));
+    s->eff_kv_type_name = (eff_kv_type == GGML_TYPE_Q4_0) ? "q4_0" : "q8_0";
+    s->eff_moe_cache_bytes = eff_moe_cache_bytes;
+    s->mtlio_ring_mib = is_qwen4 ? static_cast<uint32_t>(kQ4MTLIORingMiB) : 0U;
     s->is_non_ds41 = use_non_ds41;
     s->is_qwen4 = is_qwen4;
     s->is_gemma4 = is_gemma4_path;
@@ -2108,8 +2170,7 @@ MochiDS4Session *ds4_open(
     s->n_ubatch = static_cast<int32_t>(eff_ubatch);
 
     if (is_qwen4) {
-        const char * ws_env = std::getenv("MOCHI_Q4_WS_GEMM");
-        if (ws_env && ws_env[0] == '1') {
+        if (env_flag_enabled("MOCHI_Q4_WS_GEMM")) {
             if (mochi_q4_ws_init(nullptr) == 0) {
                 g_q4_ws_sessions.fetch_add(1, std::memory_order_acq_rel);
                 bool expected = false;
@@ -2128,8 +2189,9 @@ MochiDS4Session *ds4_open(
         (void)dflash2_init(s, dspark_path);
     }
 
+    s->last_load_seconds = std::max(0.0, now_sec() - t0);
     if (stats_out) {
-        stats_out->load_seconds = std::max(0.0, now_sec() - t0);
+        stats_out->load_seconds = s->last_load_seconds;
         stats_out->context_tokens = 0;
     }
     return s;
@@ -2385,6 +2447,7 @@ int32_t ds4_chat_role(
         !session->kv_tokens.empty() &&
         session->kv_hist_count + 1 == session->history.size() &&
         session->kv_system_prompt == session->system_prompt &&
+        ((session->kv_thinking_effort >= 2) == (session->thinking_effort >= 2)) &&
         session->kv_pending_last_tok >= 0) {
         std::string delta_str;
         if (session->kv_pending_ended_im_end) {
@@ -2532,8 +2595,8 @@ int32_t ds4_chat_role(
                 actual_prompt_decoded = new_prompt_count - pfx;
                 rc = decode_token_span(session, prompt_toks.data() + pfx, actual_prompt_decoded, pfx);
                 kv_handled = true;
-            } else if (std::getenv("MOCHI_NO_SYSKV") == nullptr &&
-                       (pfx >= 128 || new_prompt_count > session->n_ubatch || std::getenv("MOCHI_FORCE_SYSKV_SPLIT") != nullptr)) {
+            } else if (!env_flag_enabled("MOCHI_NO_SYSKV") &&
+                       (pfx >= 128 || new_prompt_count > session->n_ubatch || env_flag_enabled("MOCHI_FORCE_SYSKV_SPLIT"))) {
                 rc = decode_token_span(session, prompt_toks.data(), pfx, 0);
                 if (rc == 0) {
                     session_kv_try_save(session, prompt_toks.data(), pfx);
@@ -2711,7 +2774,7 @@ int32_t ds4_chat_role(
             int32_t n_d = 0;
             bool used_suffix = false;
             const double t_step0 = now_sec();
-            if (max_d > 0 && session->is_qwen4 && std::getenv("MOCHI_NO_SUFFIX") == nullptr) {
+            if (max_d > 0 && session->is_qwen4 && !env_flag_enabled("MOCHI_NO_SUFFIX")) {
                 int32_t sfx_buf[kDFlash2MaxBlock]{};
                 const int32_t sfx_n = sfx_lookup_ext(&session->suffix_ctx, nullptr, 0, max_d, sfx_buf);
                 if (sfx_n >= 2) {
@@ -2755,23 +2818,28 @@ int32_t ds4_chat_role(
             const int32_t n_v = 1 + n_d;
             std::array<llama_token, kDFlash2MaxBlock> vtoks{};
             vtoks[0] = last_tok;
-            llama_batch vb = llama_batch_init(n_v, 0, 1);
-            vb.n_tokens = n_v;
-            vb.token[0] = last_tok;
-            vb.pos[0] = pos_next;
-            vb.n_seq_id[0] = 1;
-            vb.seq_id[0][0] = 0;
-            vb.logits[0] = 1;
-            for (int32_t i = 0; i < n_d; ++i) {
-                vtoks[1 + i] = draft[i];
-                vb.token[1 + i] = draft[i];
-                vb.pos[1 + i] = pos_next + 1 + i;
-                vb.n_seq_id[1 + i] = 1;
-                vb.seq_id[1 + i][0] = 0;
-                vb.logits[1 + i] = 1;
+            if (!session->main_batch) {
+                llama_sampler_free(smpl);
+                set_err(stats_out, "DecodeFailed");
+                return -1;
             }
-            const int32_t vrc = llama_decode(session->ctx, vb);
-            llama_batch_free(vb);
+            llama_batch_ext_clear(session->main_batch);
+            const int32_t idx0 = llama_batch_ext_add_token(session->main_batch, 0, last_tok);
+            bool batch_ok = (idx0 >= 0);
+            if (batch_ok) {
+                const llama_pos pos_arr0[4] = { pos_next, pos_next, pos_next, 0 };
+                batch_ok = llama_batch_ext_set_pos(session->main_batch, idx0, pos_arr0);
+                llama_batch_ext_set_output_logits(session->main_batch, idx0, true);
+            }
+            for (int32_t i = 0; batch_ok && i < n_d; ++i) {
+                vtoks[1 + i] = draft[i];
+                const int32_t idxi = llama_batch_ext_add_token(session->main_batch, 0, draft[i]);
+                if (idxi < 0) { batch_ok = false; break; }
+                const llama_pos pos_arri[4] = { pos_next + 1 + i, pos_next + 1 + i, pos_next + 1 + i, 0 };
+                if (!llama_batch_ext_set_pos(session->main_batch, idxi, pos_arri)) { batch_ok = false; break; }
+                llama_batch_ext_set_output_logits(session->main_batch, idxi, true);
+            }
+            const int32_t vrc = batch_ok ? llama_process(session->ctx, LLAMA_PROCESS_TYPE_DECODE, session->main_batch) : -1;
             if (vrc != 0) {
                 llama_memory_clear(llama_get_memory(session->ctx), true);
                 native_mtp_free(session->mtp);
@@ -2847,6 +2915,11 @@ int32_t ds4_chat_role(
                 if (generated >= gen_limit && !stop_seq) hit_limit = true;
             }
 
+            if (cur_mtp && !used_suffix && n_d > 0) {
+                ++session->mtp.draft_calls;
+                session->mtp.draft_proposed += static_cast<uint64_t>(n_d);
+                session->mtp.draft_accepted += static_cast<uint64_t>(k_acc);
+            }
             const int32_t n_keep = static_cast<int32_t>(session->kv_tokens.size()) - pos_next;
             if (n_keep < n_v) {
                 if (!llama_memory_seq_rm(llama_get_memory(session->ctx), 0, pos_next + n_keep, -1)) {
@@ -3013,19 +3086,113 @@ int32_t ds4_chat_role(
     } else {
         reset_exact_chain(session);
     }
+    session->last_kv_exact_chain = used_exact_chain;
+    session->last_syskv_hit = (kv_handled && actual_prompt_decoded < new_prompt_count);
+    session->last_prefill_seconds = t_pre;
+    session->last_decode_seconds = t_dec;
+    session->last_prompt_tokens = actual_prompt_decoded;
+    session->last_generated_tokens = generated;
+    session->last_prefill_tps = static_cast<double>(actual_prompt_decoded) / t_pre;
+    session->last_decode_tps = generated > 0 ? (static_cast<double>(generated) / t_dec) : 0.0;
     if (stats_out) {
         stats_out->prefill_seconds = t_pre;
         stats_out->decode_seconds = t_dec;
         stats_out->prompt_tokens = actual_prompt_decoded;
         stats_out->generated = generated;
         stats_out->context_tokens = static_cast<int32_t>(session->kv_tokens.size());
-        stats_out->prefill_tokens_per_second = static_cast<double>(actual_prompt_decoded) / t_pre;
-        stats_out->decode_tokens_per_second = generated > 0 ? (static_cast<double>(generated) / t_dec) : 0.0;
+        stats_out->prefill_tokens_per_second = session->last_prefill_tps;
+        stats_out->decode_tokens_per_second = session->last_decode_tps;
         if (hit_limit && !cancelled) {
             set_err(stats_out, "TokenLimit");
         }
     }
     return 0;
+}
+
+int32_t ds4_get_telemetry_json(MochiDS4Session *session, char *buf, size_t buf_cap) {
+    if (!session || !buf || buf_cap == 0) return -1;
+    std::string gpu_name_esc = "unknown";
+    int gpu_apple7 = 0;
+    int gpu_apple9 = 0;
+    double gpu_rec_max_ws_mib = 0.0;
+#if defined(__APPLE__) && defined(__OBJC__)
+    @autoreleasepool {
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        if (dev) {
+            NSString *ns_name = [dev name];
+            if (ns_name) {
+                const char *raw = [ns_name UTF8String];
+                if (raw && raw[0] != '\0') {
+                    gpu_name_esc.clear();
+                    for (const char *p = raw; *p != '\0'; ++p) {
+                        const unsigned char c = static_cast<unsigned char>(*p);
+                        if (c == '"' || c == '\\' || c < 0x20U) gpu_name_esc.push_back(' ');
+                        else gpu_name_esc.push_back(static_cast<char>(c));
+                    }
+                }
+            }
+            if ([dev supportsFamily:MTLGPUFamilyApple7]) gpu_apple7 = 1;
+            if ([dev supportsFamily:MTLGPUFamilyApple9]) gpu_apple9 = 1;
+            gpu_rec_max_ws_mib = static_cast<double>([dev recommendedMaxWorkingSetSize]) / (1024.0 * 1024.0);
+        }
+    }
+#endif
+    double os_avail_mib = 0.0;
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+    os_avail_mib = static_cast<double>(os_proc_available_memory()) / (1024.0 * 1024.0);
+#endif
+    const double moe_cache_mib = static_cast<double>(session->eff_moe_cache_bytes) / (1024.0 * 1024.0);
+    const int n = std::snprintf(
+        buf, buf_cap,
+        "{\"arch\":\"%s\",\"gpu_name\":\"%s\",\"gpu_apple7\":%d,\"gpu_apple9\":%d,"
+        "\"gpu_rec_max_ws_mib\":%.2f,\"os_proc_avail_mib\":%.2f,"
+        "\"n_ctx\":%d,\"n_batch\":%d,\"n_ubatch\":%d,\"kv_type\":\"%s\","
+        "\"ring_mib\":%u,\"moe_cache_mib\":%.2f,"
+        "\"ws_gemm_enabled\":%d,\"ws_gemm_ready\":%d,\"ws_dispatches\":%" PRIu64 ","
+        "\"mtp_enabled\":%d,\"mtp_chain_enabled\":%d,\"mtp_chain_stochastic\":%d,"
+        "\"mtp_chain_calls\":%" PRIu64 ",\"mtp_draft_calls\":%" PRIu64 ","
+        "\"mtp_draft_proposed\":%" PRIu64 ",\"mtp_draft_accepted\":%" PRIu64 ","
+        "\"dflash2_enabled\":%d,\"last_kv_exact_chain\":%d,\"last_syskv_hit\":%d,"
+        "\"context_tokens\":%zu,\"last_load_seconds\":%.4f,"
+        "\"last_prefill_seconds\":%.4f,\"last_decode_seconds\":%.4f,"
+        "\"last_prompt_tokens\":%d,\"last_generated_tokens\":%d,"
+        "\"last_prefill_tps\":%.2f,\"last_decode_tps\":%.2f}",
+        session->arch_name ? session->arch_name : "unknown",
+        gpu_name_esc.c_str(),
+        gpu_apple7,
+        gpu_apple9,
+        gpu_rec_max_ws_mib,
+        os_avail_mib,
+        session->n_ctx,
+        session->n_batch,
+        session->n_ubatch,
+        session->eff_kv_type_name ? session->eff_kv_type_name : "q8_0",
+        session->mtlio_ring_mib,
+        moe_cache_mib,
+        session->ws_gemm_enabled ? 1 : 0,
+        mochi_q4_ws_is_ready(),
+        mochi_q4_ws_dispatch_count(),
+        session->mtp.enabled ? 1 : 0,
+        session->mtp.chain_enabled ? 1 : 0,
+        session->mtp.chain_stochastic_enabled ? 1 : 0,
+        session->mtp.chain_calls,
+        session->mtp.draft_calls,
+        session->mtp.draft_proposed,
+        session->mtp.draft_accepted,
+        session->dflash2.enabled ? 1 : 0,
+        session->last_kv_exact_chain ? 1 : 0,
+        session->last_syskv_hit ? 1 : 0,
+        session->kv_tokens.size(),
+        session->last_load_seconds,
+        session->last_prefill_seconds,
+        session->last_decode_seconds,
+        session->last_prompt_tokens,
+        session->last_generated_tokens,
+        session->last_prefill_tps,
+        session->last_decode_tps
+    );
+    if (n < 0 || static_cast<size_t>(n) >= buf_cap) return -2;
+    return n;
 }
 
 void ds4_close(MochiDS4Session *session) {
@@ -3041,6 +3208,10 @@ void ds4_close(MochiDS4Session *session) {
     }
     native_mtp_free(session->mtp);
     dflash2_free(session->dflash2);
+    if (session->main_batch) {
+        llama_batch_ext_free(session->main_batch);
+        session->main_batch = nullptr;
+    }
     if (session->ctx) {
         llama_free(session->ctx);
         session->ctx = nullptr;

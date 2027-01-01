@@ -23,6 +23,11 @@ public struct InstalledModelInfo: Equatable, Identifiable {
     public var totalBytes: Int64
 }
 
+private final class WeakAppStateBox: @unchecked Sendable {
+    weak var value: AppState?
+    init(_ value: AppState) { self.value = value }
+}
+
 @MainActor
 public final class AppState: ObservableObject {
     public enum ModelVariant: String, CaseIterable, Identifiable {
@@ -130,7 +135,7 @@ public final class AppState: ObservableObject {
     private var injectedGrowthSnap: CharacterGrowth?
     private let defaultReasoningEffort = 1
     private static let externalBookmarkKey = "mochi.workspace.external.bookmark"
-    private static let vaultLogger = Logger(subsystem: "com.mochi.ios", category: "vault")
+    nonisolated private static let vaultLogger = Logger(subsystem: "com.mochi.ios", category: "vault")
 
     nonisolated private func isCancelRequested() -> Bool {
         cancelLock.withLock { $0 }
@@ -290,10 +295,11 @@ public final class AppState: ObservableObject {
 
     private func refreshZimArchivesAsync() {
         let kPath = knowledgeDirURL.path
-        Task.detached(priority: .utility) { [weak self] in
+        let box = WeakAppStateBox(self)
+        Task.detached(priority: .utility) {
             let scanned = MochiZimBridge.shared().scanDirectory(kPath)
             await MainActor.run {
-                self?.zimArchives = scanned
+                box.value?.zimArchives = scanned
             }
         }
     }
@@ -686,26 +692,27 @@ public final class AppState: ObservableObject {
         lockError = nil
         isUnlocking = true
         let activeVault = self.vault
-        Task.detached(priority: .userInitiated) { [weak self] in
+        let box = WeakAppStateBox(self)
+        Task.detached(priority: .userInitiated) {
             do {
                 let loaded = try activeVault.unlock(passphrase: passphrase)
                 let diskSig = activeVault.currentDiskSignature()
                 await MainActor.run {
-                    guard let self else { return }
-                    self.payload = loaded
-                    self.lastVaultDiskSignature = diskSig
-                    self.inMemoryPassphrase = passphrase
-                    if self.faceIDEnabled {
+                    guard let state = box.value else { return }
+                    state.payload = loaded
+                    state.lastVaultDiskSignature = diskSig
+                    state.inMemoryPassphrase = passphrase
+                    if state.faceIDEnabled {
                         _ = KeychainVaultHelper.savePassphraseWithBiometry(passphrase)
                     }
-                    self.isUnlocking = false
-                    self.finishUnlock()
+                    state.isUnlocking = false
+                    state.finishUnlock()
                 }
             } catch {
                 await MainActor.run {
-                    guard let self else { return }
-                    self.isUnlocking = false
-                    self.lockError = error.localizedDescription
+                    guard let state = box.value else { return }
+                    state.isUnlocking = false
+                    state.lockError = error.localizedDescription
                 }
             }
         }
@@ -1723,11 +1730,12 @@ public final class AppState: ObservableObject {
             return
         }
         let prevCommit = saveCommitTask
-        saveCommitTask = Task.detached(priority: .utility) { [weak self] in
+        let box = WeakAppStateBox(self)
+        saveCommitTask = Task.detached(priority: .utility) {
             _ = await prevCommit?.value
             // Read lastVaultDiskSignature AFTER prevCommit finishes so consecutive saves never look like external writes,
             // and never await saveCommitTask from inside itself.
-            let expectedSig = await MainActor.run { self?.lastVaultDiskSignature }
+            let expectedSig = await MainActor.run { box.value?.lastVaultDiskSignature }
             if let exp = expectedSig,
                let liveSig = activeVault.currentDiskSignature(),
                liveSig != exp {
@@ -1735,13 +1743,13 @@ public final class AppState: ObservableObject {
                     let reloaded = try activeVault.loadPayload()
                     let reloadedSig = activeVault.currentDiskSignature()
                     await MainActor.run {
-                        self?.modelError = "Vault updated externally over USB; reloaded latest copy."
-                        self?.applyExternalVaultReload(reloaded, newSignature: reloadedSig)
+                        box.value?.modelError = "Vault updated externally over USB; reloaded latest copy."
+                        box.value?.applyExternalVaultReload(reloaded, newSignature: reloadedSig)
                     }
                 } catch {
                     Self.vaultLogger.error("External vault reload failed: \(error.localizedDescription, privacy: .public)")
                     await MainActor.run {
-                        self?.modelError = "Vault reload failed: \(error.localizedDescription)"
+                        box.value?.modelError = "Vault reload failed: \(error.localizedDescription)"
                     }
                 }
                 return
@@ -1750,12 +1758,12 @@ public final class AppState: ObservableObject {
                 try activeVault.saveJSONData(snapData)
                 let savedSig = activeVault.currentDiskSignature()
                 await MainActor.run {
-                    self?.lastVaultDiskSignature = savedSig
+                    box.value?.lastVaultDiskSignature = savedSig
                 }
             } catch {
                 Self.vaultLogger.error("Vault save failed: \(error.localizedDescription, privacy: .public)")
                 await MainActor.run {
-                    self?.modelError = "Vault save failed: \(error.localizedDescription)"
+                    box.value?.modelError = "Vault save failed: \(error.localizedDescription)"
                 }
             }
         }

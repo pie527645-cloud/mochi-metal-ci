@@ -44,7 +44,6 @@ public struct ChatView: View {
                                 emptyWelcomeState
                             } else {
                                 ForEach(messages) { msg in
-                                    let isLastAssistant = (msg.role == "assistant" && msg.id == messages.last?.id)
                                     MessageRow(
                                         message: msg,
                                         onDelete: {

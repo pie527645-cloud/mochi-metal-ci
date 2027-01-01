@@ -5,6 +5,7 @@
 #import <Metal/Metal.h>
 
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <mutex>
@@ -28,6 +29,7 @@ struct WSGemmState {
     id<MTLComputePipelineState> psoQ4K = nil;
     id<MTLBuffer> bucketRing = nil;
     std::atomic<uint32_t> ringCursor{0};
+    std::atomic<uint64_t> dispatchCount{0};
 };
 
 WSGemmState & ws_state() {
@@ -67,9 +69,20 @@ int32_t mochi_q4_ws_init(void * mtl_device_ptr) {
     @autoreleasepool {
         NSError * err = nil;
         id<MTLLibrary> lib = nil;
-        NSURL * metallibURL = [[NSBundle mainBundle] URLForResource:@"ws_q4_gemm" withExtension:@"metallib"];
-        if (metallibURL) {
-            lib = [dev newLibraryWithURL:metallibURL error:&err];
+        const char * envLibPath = std::getenv("MOCHI_WS_METALLIB_PATH");
+        if (envLibPath && envLibPath[0] != '\0') {
+            NSString * nsPath = [NSString stringWithUTF8String:envLibPath];
+            if (nsPath) {
+                NSURL * envURL = [NSURL fileURLWithPath:nsPath];
+                lib = [dev newLibraryWithURL:envURL error:&err];
+            }
+        }
+        if (!lib) {
+            err = nil;
+            NSURL * metallibURL = [[NSBundle mainBundle] URLForResource:@"ws_q4_gemm" withExtension:@"metallib"];
+            if (metallibURL) {
+                lib = [dev newLibraryWithURL:metallibURL error:&err];
+            }
         }
         if (!lib) {
             err = nil;
@@ -78,7 +91,14 @@ int32_t mochi_q4_ws_init(void * mtl_device_ptr) {
                 NSString * src = [NSString stringWithContentsOfURL:srcURL encoding:NSUTF8StringEncoding error:&err];
                 if (src) {
                     MTLCompileOptions * opts = [[MTLCompileOptions alloc] init];
-                    opts.fastMathEnabled = YES;
+                    if (@available(iOS 18.0, macOS 15.0, *)) {
+                        opts.mathMode = MTLMathModeFast;
+                    } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                        opts.fastMathEnabled = YES;
+#pragma clang diagnostic pop
+                    }
                     lib = [dev newLibraryWithSource:src options:opts error:&err];
                 }
             }
@@ -128,6 +148,20 @@ void mochi_q4_ws_shutdown(void) {
     s.dev = nil;
     s.initialized = false;
     s.ready = false;
+}
+
+int32_t mochi_q4_ws_is_ready(void) {
+    WSGemmState & s = ws_state();
+    std::lock_guard<std::mutex> lk(s.mu);
+    return s.ready ? 1 : 0;
+}
+
+uint64_t mochi_q4_ws_dispatch_count(void) {
+    return ws_state().dispatchCount.load(std::memory_order_relaxed);
+}
+
+void mochi_q4_ws_reset_dispatch_count(void) {
+    ws_state().dispatchCount.store(0ULL, std::memory_order_relaxed);
 }
 
 int32_t mochi_q4_ws_encode(
@@ -282,6 +316,7 @@ int32_t mochi_q4_ws_encode(
     const NSUInteger gx = static_cast<NSUInteger>((eff_args.ne01 + 7) / 8);
     const NSUInteger gy = static_cast<NSUInteger>(tbl->n_unique);
     [enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+    ws_state().dispatchCount.fetch_add(1ULL, std::memory_order_relaxed);
     return 1;
 }
 

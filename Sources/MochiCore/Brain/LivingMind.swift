@@ -1423,7 +1423,7 @@ public enum LivingMind {
         }
     }
 
-    public struct WorkspaceOutcome: Sendable {
+    public struct WorkspaceOutcome: @unchecked Sendable {
         public var field: NeuromodField
         public var somatic: MemoryStore.SomaticState
         public var corticalGain: CorticalGain
