@@ -443,7 +443,7 @@ final class VaultParityTests: XCTestCase {
 
         // Corrupt/bool fields must fail closed without crashing or coercing true -> 1.
         let badRaw: [String: Any] = [
-            "init_times_epoch_s": [-5.0, Double.nan, Double.infinity, true],
+            "init_times_epoch_s": [-5.0, Double.nan, Double.infinity, true] as [Any],
             "last_init_epoch_s": true,
             "unanswered_streak": true,
             "speak_init_events": -4,

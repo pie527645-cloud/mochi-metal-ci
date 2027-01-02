@@ -1325,6 +1325,8 @@ static void test_q4_ep2_real_scale_7e() {
     const uint32_t slabStride = dataBytes + 4096u;                   // 1,708,032 B
 
     // Heavy-tailed deterministic weight pool (32 unique experts mapped across E=256 and 3 slabs).
+    // Scales follow measured Qwen4-35B-A3B UD-IQ4_XS gate/up vs down ratios (10x stress factor)
+    // so clamp=7.0 clips heavy tails while clamp=0.0 stays well below FP16 max (65504.0f).
     uint32_t rng = 0x9E3779B9u;
     auto rand_u = [&]() -> uint32_t { return e2e_xorshift32(rng); };
     auto rand_signed = [&]() -> float {
@@ -1338,9 +1340,9 @@ static void test_q4_ep2_real_scale_7e() {
             for (uint32_t ib = 0u; ib < n_ib_iq; ++ib) {
                 auto fill_iq = [&](TestBlockIQ4XS & b) {
                     const uint32_t tail = rand_u() % 20u;
-                    const float d = (tail == 0u) ? (0.040f + 0.040f * std::fabs(rand_signed()))
-                                  : (tail <= 3u) ? (0.010f + 0.012f * std::fabs(rand_signed()))
-                                  : (0.001f + 0.004f * std::fabs(rand_signed()));
+                    const float d = (tail == 0u) ? (0.000500f + 0.001000f * std::fabs(rand_signed()))
+                                  : (tail <= 3u) ? (0.000280f + 0.000240f * std::fabs(rand_signed()))
+                                  : (0.000150f + 0.000120f * std::fabs(rand_signed()));
                     b.d = static_cast<__fp16>(d);
                     b.scales_h = static_cast<uint16_t>(rand_u() & 0xFFFFu);
                     for (int i = 0; i < 4; ++i) b.scales_l[i] = static_cast<uint8_t>(rand_u() & 0xFFu);
@@ -1354,9 +1356,9 @@ static void test_q4_ep2_real_scale_7e() {
             for (uint32_t ib = 0u; ib < n_ib_q4; ++ib) {
                 TestBlockQ4K & b = dp[r * n_ib_q4 + ib];
                 const uint32_t tail = rand_u() % 20u;
-                const float d = (tail == 0u) ? (0.006f + 0.006f * std::fabs(rand_signed()))
-                              : (tail <= 3u) ? (0.002f + 0.002f * std::fabs(rand_signed()))
-                              : (0.0004f + 0.0010f * std::fabs(rand_signed()));
+                const float d = (tail == 0u) ? (0.002600f + 0.003800f * std::fabs(rand_signed()))
+                              : (tail <= 3u) ? (0.001750f + 0.000850f * std::fabs(rand_signed()))
+                              : (0.001100f + 0.000650f * std::fabs(rand_signed()));
                 const float dm = d * (0.25f + 0.50f * std::fabs(rand_signed()));
                 b.d = static_cast<__fp16>(d);
                 b.dmin = static_cast<__fp16>(dm);
@@ -1424,6 +1426,7 @@ static void test_q4_ep2_real_scale_7e() {
     double bench_wall_us = 0.0;
     float worst_abs_err = 0.0f;
     float worst_fused_err = 0.0f;
+    float worst_abs_y = 0.0f;
     const uint32_t wrap_calls = 48u; // 48 * 3 = 144 > 128 kBucketRingSlots dispatches
 
     @autoreleasepool {
@@ -1743,7 +1746,31 @@ static void test_q4_ep2_real_scale_7e() {
             [cb commit];
             [cb waitUntilCompleted];
             require_or_fail(cb.status == MTLCommandBufferStatusCompleted, "test7e fused CB failed");
-            require_or_fail(*static_cast<const uint32_t *>(bStatus.contents) == 0u,
+            const uint32_t st_flag = *static_cast<const uint32_t *>(bStatus.contents);
+            if (st_flag != 0u) {
+                float diag_max_mid = 0.0f;
+                float diag_max_y = 0.0f;
+                float diag_max_unf = 0.0f;
+                uint32_t diag_nf_mid = 0u;
+                uint32_t diag_nf_y = 0u;
+                const float * dm = static_cast<const float *>(bMid.contents);
+                const float * dy = static_cast<const float *>(bYVec4.contents);
+                const size_t mid_n = static_cast<size_t>(nTok) * ne20 * F;
+                const size_t y_n = static_cast<size_t>(nTok) * D;
+                for (size_t i = 0u; i < mid_n; ++i) {
+                    if (!std::isfinite(dm[i])) ++diag_nf_mid;
+                    else diag_max_mid = std::max(diag_max_mid, std::fabs(dm[i]));
+                }
+                for (size_t i = 0u; i < y_n; ++i) {
+                    if (!std::isfinite(dy[i])) ++diag_nf_y;
+                    else diag_max_y = std::max(diag_max_y, std::fabs(dy[i]));
+                    if (std::isfinite(y_unfused[i])) diag_max_unf = std::max(diag_max_unf, std::fabs(y_unfused[i]));
+                }
+                std::fprintf(stderr,
+                             "test7e status_flag diag: ti=%zu nTok=%u clampF=%.1f status_flag=0x%x max_mid=%.3f nonfin_mid=%u max_y=%.3f nonfin_y=%u max_unf=%.3f\n",
+                             ti, nTok, clampF, st_flag, diag_max_mid, diag_nf_mid, diag_max_y, diag_nf_y, diag_max_unf);
+            }
+            require_or_fail(st_flag == 0u,
                             "test7e status_flag unexpected non-zero on finite inputs");
 
             if (nTok == 9u) {
@@ -1770,6 +1797,7 @@ static void test_q4_ep2_real_scale_7e() {
                 require_or_fail(std::isfinite(y_unfused[i]) && std::isfinite(yb[i]) && std::isfinite(yv4[i]),
                                 "test7e non-finite output");
                 require_or_fail(yb[i] == yv4[i], "test7e reduce_vec4 != reduce_base");
+                worst_abs_y = std::max(worst_abs_y, std::fabs(yb[i]));
                 max_ref = std::max(max_ref, std::fabs(y_unfused[i]));
                 max_fu = std::max(max_fu, std::fabs(yb[i] - y_unfused[i]));
             }
@@ -2064,8 +2092,8 @@ static void test_q4_ep2_real_scale_7e() {
 
     const std::string hw = e2e_hw_machine();
     std::fprintf(stderr,
-                 "TEST7E_BENCH_JSON={\"d_model\":2048,\"d_ff\":512,\"n_tok\":9,\"gpu_us\":%u,\"fused_gpu_us\":%.1f,\"wall_us\":%.1f,\"wrap_calls\":%u,\"max_cpu_err\":%.6f,\"max_fused_err\":%.6f,\"hw_machine\":\"%s\"}\n",
-                 bench_gpu_us, bench_fused_gpu_us, bench_wall_us, wrap_calls, worst_abs_err, worst_fused_err, hw.c_str());
+                 "TEST7E_BENCH_JSON={\"d_model\":2048,\"d_ff\":512,\"n_tok\":9,\"gpu_us\":%u,\"fused_gpu_us\":%.1f,\"wall_us\":%.1f,\"wrap_calls\":%u,\"max_abs_y\":%.3f,\"max_cpu_err\":%.6f,\"max_fused_err\":%.6f,\"hw_machine\":\"%s\"}\n",
+                 bench_gpu_us, bench_fused_gpu_us, bench_wall_us, wrap_calls, worst_abs_y, worst_abs_err, worst_fused_err, hw.c_str());
     std::fprintf(stderr,
                  "test7e ep2_7e_scale_ok=1 ep2_7e_fused_ok=1 ep2_7e_nan_guard_ok=1 ep2_7e_wrap_ok=1\n");
 }
