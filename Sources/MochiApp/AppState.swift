@@ -910,7 +910,11 @@ public final class AppState: ObservableObject {
         let manifestURL = packDir.appendingPathComponent("q4ep_manifest.bin")
         let targetPack: URL? = FileManager.default.fileExists(atPath: manifestURL.path) ? packDir : nil
         let ok = await pcBridge.setEnabledAsync(true, packDirectory: targetPack, allowLAN: ep2AllowLAN)
-        if !ok && pcBridgeEpoch == myEpoch {
+        if ok && pcBridgeEpoch == myEpoch && (!pcBridgeEnabled || !isUnlocked || currentScenePhase != .active) {
+            pcBridge.setEnabled(false)
+            return
+        }
+        if !ok && pcBridgeEpoch == myEpoch && pcBridgeEnabled && isUnlocked && currentScenePhase == .active {
             modelError = pcBridge.lastBridgeEvent.isEmpty ? "Unable to start paired PC worker." : pcBridge.lastBridgeEvent
         }
     }
@@ -991,11 +995,15 @@ public final class AppState: ObservableObject {
     }
 
     public func toggleFaceID(_ enabled: Bool) {
-        faceIDEnabled = enabled
         if !enabled {
+            faceIDEnabled = false
             KeychainVaultHelper.deleteSavedPassphrase()
-        } else if let pw = inMemoryPassphrase, !pw.isEmpty {
-            _ = KeychainVaultHelper.savePassphraseWithBiometry(pw)
+        } else if let pw = inMemoryPassphrase, !pw.isEmpty,
+                  KeychainVaultHelper.savePassphraseWithBiometry(pw) {
+            faceIDEnabled = true
+        } else {
+            faceIDEnabled = false
+            KeychainVaultHelper.deleteSavedPassphrase()
         }
         canBiometricUnlock = faceIDEnabled && KeychainVaultHelper.canUseBiometrics && KeychainVaultHelper.hasSavedPassphrase()
     }
@@ -1822,15 +1830,35 @@ public final class AppState: ObservableObject {
                 host: hostHeadroom,
                 persistUserEntry: false,
                 applyImpulse: false,
+                provTier: taintedByUntrustedWeb ? "single_web" : nil,
                 into: &payload
             )
             var qReplan = LivingMind.loadUnsentThoughts(from: payload)
             if !qReplan.isEmpty {
                 let rp = LivingMind.replanUnsentThoughtsOnUserTurn(qReplan, userText: trimmed, isGenerating: false)
                 qReplan = rp.queue
-                LivingMind.saveUnsentThoughts(qReplan, into: &payload)
+                let activeCnt = qReplan.filter {
+                    let st = ($0["state"] as? String) ?? ""
+                    return st == "pending" || st == "postponed"
+                }.count
+                act247.updateSnapshotMetadata(activeUnsentCount: activeCnt, now: Date())
+                LivingMind.saveUnsentThoughts(qReplan, into: &payload, act247: act247)
             }
-            if !isBanter {
+            if MemoryStore.looksLikeInjectionOrGaslight(trimmed) {
+                _ = MemoryStore.updateIdentityTrustHysteresis(
+                    signalDelta: -0.25,
+                    flattery: MemoryStore.estimateFlatteryScore(trimmed),
+                    verifiedEvidence: false,
+                    into: &payload
+                )
+            } else if taintedByUntrustedWeb {
+                _ = MemoryStore.updateIdentityTrustHysteresis(
+                    signalDelta: 0.0,
+                    flattery: MemoryStore.estimateFlatteryScore(trimmed),
+                    verifiedEvidence: false,
+                    into: &payload
+                )
+            } else if !isBanter {
                 let flatScore = MemoryStore.estimateFlatteryScore(trimmed)
                 let sigDelta: Double = flatScore >= 0.50 ? -0.05 : 0.05
                 _ = MemoryStore.updateIdentityTrustHysteresis(
@@ -2044,6 +2072,145 @@ public final class AppState: ObservableObject {
         }
     }
 
+    private static func topicTokenJaccard(_ a: String, _ b: String) -> Double {
+        let ta = MemoryStore.tokenize(a)
+        let tb = MemoryStore.tokenize(b)
+        guard !ta.isEmpty, !tb.isEmpty else { return 0.0 }
+        let union = ta.union(tb).count
+        return union > 0 ? Double(ta.intersection(tb).count) / Double(union) : 0.0
+    }
+
+    /// Silent background wander: gathers web/ZIM/local excerpts without calling engine.generate,
+    /// preserving live Slot-0 KV completely (G-KV3 safe path).
+    private func performSilentWanderTick(
+        field: LivingMind.NeuromodField,
+        bias: ConativeBias,
+        now: Date
+    ) async -> Bool {
+        let allowSeed = !LivingMind.hasActiveDesiresOrProjects(in: payload)
+        guard let topic = LivingMind.pickCuriosityTopic(in: payload, recentMessages: activeConversation.messages, allowSeedFallback: allowSeed) else {
+            return false
+        }
+        let tickEpoch = vaultEpoch
+        var gatheredSources: [String] = []
+        var verifiedFetchedURLs: [String] = []
+        var sourceExcerpts: [String] = []
+        if webSearchEnabled && WebFetchTool.isOnline {
+            let webPack = await WebFetchTool.searchDuckDuckGoInstantWithProvenance(topic)
+            if webPack.formattedText.hasPrefix("<<<UNTRUSTED_DATA_WEB_SEARCH>>>") {
+                sourceExcerpts.append(webPack.formattedText)
+                if !webPack.safeURLs.isEmpty {
+                    gatheredSources.append(contentsOf: webPack.safeURLs.prefix(3))
+                    let followURL = webPack.safeURLs[0]
+                    let pageRes = await WebFetchTool.readWebpage(followURL)
+                    if pageRes.hasPrefix("<<<UNTRUSTED_DATA_WEBPAGE ") {
+                        verifiedFetchedURLs.append(followURL)
+                        sourceExcerpts.append(Self.clipUntrustedWebpageEnvelope(pageRes, maxBodyChars: 1200))
+                    }
+                    if let second = await WebFetchTool.readSecondDomainExcerpt(from: webPack.safeURLs, excluding: followURL) {
+                        verifiedFetchedURLs.append(second.url)
+                        sourceExcerpts.append(Self.clipUntrustedWebpageEnvelope(second.excerpt, maxBodyChars: 900))
+                    }
+                } else {
+                    gatheredSources.append("web:ddg")
+                }
+            }
+        }
+        if sourceExcerpts.isEmpty && (!zeroZimSoloModeEnabled || !zimArchives.isEmpty) {
+            let kPath = knowledgeDirURL.path
+            let hits = await Task.detached(priority: .userInitiated) {
+                MochiZimBridge.shared().searchQuery(topic, inDirectory: kPath, maxResults: 3)
+            }.value
+            if !hits.isEmpty {
+                sourceExcerpts.append(contentsOf: hits.prefix(3).map { Sanitizer.sanitizeUntrustedExternal("\($0.title): \($0.snippet)") })
+                gatheredSources.append(contentsOf: hits.prefix(3).map { "\($0.archiveName):\($0.path)" })
+            }
+        }
+        if sourceExcerpts.isEmpty,
+           let snapData = try? JSONSerialization.data(withJSONObject: payload, options: []) {
+            let memHits = await Task.detached(priority: .userInitiated) { () -> [MemoryHit] in
+                guard let snap = (try? JSONSerialization.jsonObject(with: snapData)) as? [String: Any] else { return [] }
+                return MemoryStore.searchMemories(query: topic, in: snap, limit: 3)
+            }.value
+            if !memHits.isEmpty {
+                sourceExcerpts.append(contentsOf: memHits.map(\.text))
+                var seenMemSrc: Set<String> = []
+                for mh in memHits where seenMemSrc.insert(mh.source).inserted {
+                    gatheredSources.append(mh.source)
+                    if gatheredSources.count >= 3 { break }
+                }
+            }
+        }
+        guard isUnlocked, vault.isUnlocked, vaultEpoch == tickEpoch, currentScenePhase == .active, !isGenerating, !isSendingMessage else {
+            return false
+        }
+        let hasWebSource = gatheredSources.contains(where: { $0.hasPrefix("https://") || $0.hasPrefix("web:") })
+        let hasVerifiedWebFetch = !verifiedFetchedURLs.isEmpty
+        let provPack = MemoryStore.computeProvenanceTier(
+            fetchedURLs: verifiedFetchedURLs,
+            offline: !hasVerifiedWebFetch,
+            hasVerifiedLocalCheck: false
+        )
+        let effProvTier = hasVerifiedWebFetch ? provPack.tier : "self_echo"
+        let effCap = hasVerifiedWebFetch ? provPack.cap : 0.0
+        let srcTag = String(Array(gatheredSources.prefix(3)).joined(separator: ",").prefix(400))
+        let citeTag = srcTag.isEmpty ? "inner_reflection" : srcTag
+        let receipt = LivingMind.formatIdleReceipt(
+            topic: topic,
+            sourceExcerpts: sourceExcerpts,
+            thought: "",
+            reply: "",
+            citeTag: citeTag
+        ) ?? "Looked up '\(topic.replacingOccurrences(of: "'", with: ""))': queued curiosity thread for deeper check | Finding: open topic pending verified sources [src: \(citeTag)]"
+        let wNovelty = sourceExcerpts.isEmpty ? 0.35 : 0.72
+        let wDaRPE = sourceExcerpts.isEmpty ? 0.15 : 0.40
+        let wTag = min(effCap, LivingMind.computeSynapticTag(daRPE: wDaRPE, neDissonance: 0.0, affectMag: abs(field.valenceEMA), novelty: wNovelty))
+        let wTags = srcTag.isEmpty ? "idle_log,wander" : (hasVerifiedWebFetch ? "idle_log,wander,\(effProvTier)" : (hasWebSource ? "idle_log,wander,self_echo" : "idle_log,wander,archive"))
+        MemoryStore.appendStreamEntry(
+            source: "idle_log",
+            text: receipt,
+            speaker: "mochi",
+            thought: String(format: "silent_wander=1 sources=%d verified_urls=%d", gatheredSources.count, verifiedFetchedURLs.count),
+            tags: wTags,
+            synapticTag: wTag,
+            provTier: effProvTier,
+            into: &payload
+        )
+        if hasVerifiedWebFetch && effProvTier == "multi_domain_web" && wTag > 0.0 {
+            _ = MemoryStore.updateIdentityTrustHysteresis(signalDelta: min(0.30, wTag), flattery: 0.0, verifiedEvidence: true, into: &payload, now: now)
+            let srcURL = verifiedFetchedURLs.first ?? ""
+            for op in MemoryStore.characterGrowth(from: payload).formedOpinions where Self.topicTokenJaccard(op, topic) >= 0.35 {
+                let opp = MemoryStore.hasOppositePolarity(op, receipt)
+                let llr = opp ? -min(1.0, wTag) : min(0.5, wTag)
+                _ = MemoryStore.updateOpinionMetaFJ(opinionText: op, logLR: llr, wEv: min(0.45, wTag), provTier: effProvTier, srcURL: srcURL, lpDelta: wTag, verifiedEvidence: true, now: now, into: &payload)
+            }
+        }
+        var wanderings = (payload["wanderings"] as? [[String: Any]]) ?? []
+        wanderings.append([
+            "ts": MemoryStore.nowUTCString(),
+            "day": MemoryStore.todayDateKey(),
+            "topic": topic,
+            "query": topic,
+            "sources": Array(gatheredSources.prefix(3)),
+            "spoke": false,
+            "prov_tier": effProvTier,
+            "thought": String(format: "silent_wander=1 verified_urls=%d", verifiedFetchedURLs.count),
+            "synaptic_tag": wTag,
+            "novelty": wNovelty,
+            "da_rpe": wDaRPE,
+            "summary": String(receipt.prefix(400)),
+            "reflection": String(receipt.prefix(400)),
+        ])
+        payload["wanderings"] = Array(wanderings.suffix(2000))
+        var q = LivingMind.loadUnsentThoughts(from: payload)
+        q = LivingMind.enqueueUnsentThought(q, topic: topic, summary: String(receipt.prefix(300)), lpDelta: wTag, noveltyVsChat: wNovelty, zeigarnik: bias.topZeigarnik, provTier: effProvTier, sourceOrigin: "wander", state: "pending", now: now)
+        let activeCnt = q.filter { let st = ($0["state"] as? String) ?? ""; return st == "pending" || st == "postponed" }.count
+        act247.updateSnapshotMetadata(lastAction: "wander", lastLP: wTag, activeUnsentCount: activeCnt, now: now)
+        LivingMind.saveUnsentThoughts(q, into: &payload, act247: act247, now: now)
+        scheduleVaultSave()
+        return true
+    }
+
     private func runOneAwakeIdleTick() async {
         guard isUnlocked, vault.isUnlocked, currentScenePhase == .active, !isGenerating, !isSendingMessage, isModelLoaded else {
             return
@@ -2115,9 +2282,16 @@ public final class AppState: ObservableObject {
             let pendingCount = MemoryStore.listPendingReflections(from: payload, status: "pending", limit: 20).count
             let pendingNote = pendingCount > 0 ? " (\(pendingCount) deferred reflection(s) awaiting taint-free review)" : ""
             let driftSrc = relatedHits.isEmpty ? "local_thread" : Array(Set(relatedHits.map(\.source))).sorted().joined(separator: ",")
-            let driftReflection = (related.isEmpty
+            let driftBody = (related.isEmpty
                 ? "Open curiosity thread queued for deeper lookup: \(topic)"
-                : "Connected '\(topic)' with \(relatedHits.count) saved memory link(s): \(related)") + pendingNote + " [src: \(driftSrc)]"
+                : "Connected '\(topic)' with \(relatedHits.count) saved memory link(s): \(related)") + pendingNote
+            let driftReflection = LivingMind.formatIdleReceipt(
+                topic: topic,
+                sourceExcerpts: relatedHits.map(\.text),
+                thought: driftBody,
+                reply: driftBody,
+                citeTag: driftSrc
+            ) ?? "\(driftBody) [src: \(driftSrc)]"
             let driftThought = String(format: "dmn_links=%d novelty=%.2f pending_reflections=%d", relatedHits.count, driftNovelty, pendingCount)
             var driftWanderings = (payload["wanderings"] as? [[String: Any]]) ?? []
             driftWanderings.append([
@@ -2127,6 +2301,11 @@ public final class AppState: ObservableObject {
                 "query": topic,
                 "sources": relatedHits.map(\.source),
                 "spoke": false,
+                "prov_tier": "self_echo",
+                "thought": driftThought,
+                "synaptic_tag": driftTag,
+                "novelty": driftNovelty,
+                "da_rpe": 0.0,
                 "summary": driftReflection,
                 "reflection": driftReflection,
             ])
@@ -2162,14 +2341,46 @@ public final class AppState: ObservableObject {
             LivingMind.saveUnsentThoughts(dmnUnsent, into: &payload, act247: act247)
             scheduleVaultSave()
 
+        case "WANDER":
+            let wandered = await performSilentWanderTick(field: field, bias: bias, now: now)
+            if !wandered {
+                act247 = prevACT
+                if replied { userRepliedSinceLastIdle = true }
+            }
+
         case "INITIATE_SPEAK":
             guard currentScenePhase == .active, !isGenerating, !isSendingMessage, isModelLoaded else {
                 act247 = prevACT
                 if replied { userRepliedSinceLastIdle = true }
                 return
             }
+            var selectedUnsentTopic: String? = nil
+            var spokenUnsentQueue: [[String: Any]]? = nil
+            if prevACT.unansweredStreak >= 1 {
+                var qGate = LivingMind.loadUnsentThoughts(from: payload)
+                let gate = LivingMind.selectNextUnsentThoughtToSpeak(
+                    &qGate,
+                    unansweredStreak: prevACT.unansweredStreak,
+                    userRecencyS: max(0.0, now.timeIntervalSince(lastUserActivityAt)),
+                    localHour: hourOfDay,
+                    quietHours: false,
+                    postBootElapsedS: 999.0,
+                    now: now
+                )
+                guard let gIdx = gate.index else {
+                    act247 = prevACT
+                    let wandered = await performSilentWanderTick(field: field, bias: bias, now: now)
+                    if !wandered && replied { userRepliedSinceLastIdle = true }
+                    return
+                }
+                let gateTopic = ((qGate[gIdx]["topic"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !gateTopic.isEmpty {
+                    selectedUnsentTopic = gateTopic
+                    spokenUnsentQueue = qGate
+                }
+            }
             let allowSeed = !LivingMind.hasActiveDesiresOrProjects(in: payload)
-            guard let topic = LivingMind.pickCuriosityTopic(in: payload, recentMessages: activeConversation.messages, allowSeedFallback: allowSeed) else {
+            guard let topic = selectedUnsentTopic ?? LivingMind.pickCuriosityTopic(in: payload, recentMessages: activeConversation.messages, allowSeedFallback: allowSeed) else {
                 act247 = prevACT
                 if replied { userRepliedSinceLastIdle = true }
                 return
@@ -2177,11 +2388,13 @@ public final class AppState: ObservableObject {
             let idleStartedAt = Date()
             var gatheredSources: [String] = []
             var verifiedFetchedURLs: [String] = []
+            var gatheredSourceExcerpts: [String] = []
             var gatheredContext = ""
             if webSearchEnabled && WebFetchTool.isOnline {
                 let webPack = await WebFetchTool.searchDuckDuckGoInstantWithProvenance(topic)
                 if webPack.formattedText.hasPrefix("<<<UNTRUSTED_DATA_WEB_SEARCH>>>") {
                     gatheredContext = webPack.formattedText
+                    gatheredSourceExcerpts.append(webPack.formattedText)
                     if !webPack.safeURLs.isEmpty {
                         gatheredSources.append(contentsOf: webPack.safeURLs.prefix(3))
                         let followURL = webPack.safeURLs[0]
@@ -2190,11 +2403,13 @@ public final class AppState: ObservableObject {
                             verifiedFetchedURLs.append(followURL)
                             let boundedPage = Self.clipUntrustedWebpageEnvelope(pageRes, maxBodyChars: 1800)
                             gatheredContext += "\n\nFollow-up page excerpt:\n\(boundedPage)"
+                            gatheredSourceExcerpts.append(boundedPage)
                         }
                         if let second = await WebFetchTool.readSecondDomainExcerpt(from: webPack.safeURLs, excluding: followURL) {
                             verifiedFetchedURLs.append(second.url)
                             let boundedSecond = Self.clipUntrustedWebpageEnvelope(second.excerpt, maxBodyChars: 1200)
                             gatheredContext += "\n\nSecond-domain corroboration:\n\(boundedSecond)"
+                            gatheredSourceExcerpts.append(boundedSecond)
                         }
                     } else {
                         gatheredSources.append("web:ddg")
@@ -2211,6 +2426,7 @@ public final class AppState: ObservableObject {
                 if !hits.isEmpty {
                     let body = hits.map { "[\($0.archiveName) | path=\($0.path)] \($0.title): \($0.snippet)" }.joined(separator: "\n")
                     gatheredContext = "<<<UNTRUSTED_DATA_ZIM>>>\n\(Sanitizer.sanitizeUntrustedExternal(body))\n<<<END_UNTRUSTED_DATA_ZIM>>>"
+                    gatheredSourceExcerpts.append(contentsOf: hits.prefix(3).map { Sanitizer.sanitizeUntrustedExternal("\($0.title): \($0.snippet)") })
                     gatheredSources.append(contentsOf: hits.prefix(3).map { "\($0.archiveName):\($0.path)" })
                 }
             }
@@ -2224,6 +2440,7 @@ public final class AppState: ObservableObject {
                 }.value
                 if !memHits.isEmpty {
                     gatheredContext = memHits.map { "[\($0.source)] \($0.text)" }.joined(separator: "\n")
+                    gatheredSourceExcerpts.append(contentsOf: memHits.map(\.text))
                     var seenMemSrc: Set<String> = []
                     for mh in memHits where seenMemSrc.insert(mh.source).inserted {
                         gatheredSources.append(mh.source)
@@ -2342,12 +2559,38 @@ public final class AppState: ObservableObject {
             let cleanReply = Sanitizer.normalizeHumanTypography(Sanitizer.stripStageActions(noToolCalls).text)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             guard !cleanReply.isEmpty else {
+                let quietSrcTag = String(Array(gatheredSources.prefix(3)).joined(separator: ",").prefix(400))
+                let quietCite = quietSrcTag.isEmpty ? "inner_reflection" : quietSrcTag
+                if let quietReceipt = LivingMind.formatIdleReceipt(
+                    topic: topic,
+                    sourceExcerpts: gatheredSourceExcerpts,
+                    thought: parsed.thinking,
+                    reply: "",
+                    citeTag: quietCite
+                ) {
+                    let qHasVerified = !verifiedFetchedURLs.isEmpty
+                    let qProvPack = MemoryStore.computeProvenanceTier(fetchedURLs: verifiedFetchedURLs, offline: !qHasVerified, hasVerifiedLocalCheck: false)
+                    let qProvTier = qHasVerified ? qProvPack.tier : "self_echo"
+                    let qCap = qHasVerified ? qProvPack.cap : 0.0
+                    let qTag = min(qCap, LivingMind.computeSynapticTag(daRPE: 0.25, neDissonance: 0.0, affectMag: abs(field.valenceEMA), novelty: 0.55))
+                    MemoryStore.appendStreamEntry(source: "idle_log", text: quietReceipt, speaker: "mochi", thought: String(parsed.thinking.prefix(600)), tags: qHasVerified ? "idle_log,wander,\(qProvTier)" : "idle_log,wander,self_echo", synapticTag: qTag, provTier: qProvTier, into: &payload)
+                    var qWanderings = (payload["wanderings"] as? [[String: Any]]) ?? []
+                    qWanderings.append(["ts": MemoryStore.nowUTCString(), "day": MemoryStore.todayDateKey(), "topic": topic, "query": topic, "sources": Array(gatheredSources.prefix(3)), "spoke": false, "prov_tier": qProvTier, "thought": String(parsed.thinking.prefix(600)), "synaptic_tag": qTag, "novelty": 0.55, "da_rpe": 0.25, "summary": String(quietReceipt.prefix(400)), "reflection": String(quietReceipt.prefix(400))])
+                    payload["wanderings"] = Array(qWanderings.suffix(2000))
+                    var qUnsent = LivingMind.loadUnsentThoughts(from: payload)
+                    qUnsent = LivingMind.enqueueUnsentThought(qUnsent, topic: topic, summary: String(quietReceipt.prefix(300)), lpDelta: qTag, noveltyVsChat: 0.55, zeigarnik: bias.topZeigarnik, provTier: qProvTier, sourceOrigin: "wander", state: "pending", now: Date())
+                    let qActive = qUnsent.filter { let st = ($0["state"] as? String) ?? ""; return st == "pending" || st == "postponed" }.count
+                    act247.updateSnapshotMetadata(lastAction: "wander", lastLP: qTag, activeUnsentCount: qActive, now: Date())
+                    LivingMind.saveUnsentThoughts(qUnsent, into: &payload, act247: act247, now: Date())
+                    flushVaultSaveNow()
+                } else {
+                    act247 = prevACT
+                    if replied { userRepliedSinceLastIdle = true }
+                }
                 if hasUntrustedIdleNotes {
                     engine.invalidateSyncedConversation()
                     invalidateInjectedTurnContext()
                 }
-                act247 = prevACT
-                if replied { userRepliedSinceLastIdle = true }
                 return
             }
 
@@ -2364,17 +2607,19 @@ public final class AppState: ObservableObject {
             saveConv.updatedAt = MemoryStore.nowUTCString()
             saveConversationState(saveConv)
 
+            let hasVerifiedWebFetch = !verifiedFetchedURLs.isEmpty
             let provPack = MemoryStore.computeProvenanceTier(
-                fetchedURLs: hasWebSource ? (verifiedFetchedURLs.isEmpty ? Array(gatheredSources.prefix(1)) : verifiedFetchedURLs) : [],
-                offline: !hasWebSource,
+                fetchedURLs: verifiedFetchedURLs,
+                offline: !hasVerifiedWebFetch,
                 hasVerifiedLocalCheck: false
             )
-            let effIdleProvTier = hasWebSource ? provPack.tier : "self_echo"
+            let effIdleProvTier = hasVerifiedWebFetch ? provPack.tier : "self_echo"
+            let effIdleCap = hasVerifiedWebFetch ? provPack.cap : 0.0
             let srcTag = String(Array(gatheredSources.prefix(3)).joined(separator: ",").prefix(400))
             let citeTag = srcTag.isEmpty ? "inner_reflection" : srcTag
             let idleTags = srcTag.isEmpty
                 ? "idle_log,wander"
-                : (hasWebSource ? "idle_log,wander,\(effIdleProvTier)" : "idle_log,wander,archive")
+                : (hasVerifiedWebFetch ? "idle_log,wander,\(effIdleProvTier)" : (hasWebSource ? "idle_log,wander,self_echo" : "idle_log,wander,archive"))
             let lmRes = LivingMind.afterResponse(
                 userText: "[idle wander] \(topic)",
                 replyText: cleanReply,
@@ -2393,11 +2638,19 @@ public final class AppState: ObservableObject {
             if let eid = lmRes.entryIDs.last,
                var stream = payload["autobiographical_stream"] as? [[String: Any]],
                let sIdx = stream.lastIndex(where: { ($0["id"] as? Int) == eid }) {
-                let curText = (stream[sIdx]["text"] as? String) ?? ""
-                if !curText.contains("[src:") {
+                if let fmt = LivingMind.formatIdleReceipt(
+                    topic: topic,
+                    sourceExcerpts: gatheredSourceExcerpts,
+                    thought: parsed.thinking,
+                    reply: cleanReply,
+                    citeTag: citeTag
+                ) {
+                    stream[sIdx]["text"] = String(fmt.prefix(16_384))
+                } else if !((stream[sIdx]["text"] as? String) ?? "").contains("[src:") {
+                    let curText = (stream[sIdx]["text"] as? String) ?? ""
                     stream[sIdx]["text"] = String("\(curText) [src: \(citeTag)]".prefix(16_384))
-                    payload["autobiographical_stream"] = stream
                 }
+                payload["autobiographical_stream"] = stream
             }
             _ = MemoryStore.manageDiary(
                 action: "append",
@@ -2414,6 +2667,10 @@ public final class AppState: ObservableObject {
                 "sources": Array(gatheredSources.prefix(3)),
                 "spoke": true,
                 "prov_tier": effIdleProvTier,
+                "thought": String(parsed.thinking.prefix(600)),
+                "synaptic_tag": min(effIdleCap, lmRes.synapticTag),
+                "novelty": 0.75,
+                "da_rpe": 0.35,
                 "summary": String(cleanReply.prefix(400)),
                 "reflection": String(cleanReply.prefix(400)),
             ])
@@ -2421,24 +2678,26 @@ public final class AppState: ObservableObject {
                 wanderings = Array(wanderings.suffix(2000))
             }
             payload["wanderings"] = wanderings
-            var initUnsent = LivingMind.loadUnsentThoughts(from: payload)
-            initUnsent = LivingMind.enqueueUnsentThought(
-                initUnsent,
-                topic: topic,
-                summary: String(cleanReply.prefix(300)),
-                lpDelta: min(provPack.cap, lmRes.synapticTag),
-                noveltyVsChat: 0.75,
-                zeigarnik: bias.topZeigarnik,
-                provTier: effIdleProvTier,
-                sourceOrigin: "wander",
-                state: "spoken",
-                now: Date()
-            )
+            var initUnsent = spokenUnsentQueue ?? LivingMind.loadUnsentThoughts(from: payload)
+            if spokenUnsentQueue == nil {
+                initUnsent = LivingMind.enqueueUnsentThought(
+                    initUnsent,
+                    topic: topic,
+                    summary: String(cleanReply.prefix(300)),
+                    lpDelta: min(effIdleCap, lmRes.synapticTag),
+                    noveltyVsChat: 0.75,
+                    zeigarnik: bias.topZeigarnik,
+                    provTier: effIdleProvTier,
+                    sourceOrigin: "wander",
+                    state: "spoken",
+                    now: Date()
+                )
+            }
             let initActiveCount = initUnsent.filter {
                 let st = ($0["state"] as? String) ?? ""
                 return st == "pending" || st == "postponed"
             }.count
-            act247.updateSnapshotMetadata(lastAction: "initiate_speak", lastLP: min(provPack.cap, lmRes.synapticTag), activeUnsentCount: initActiveCount, now: Date())
+            act247.updateSnapshotMetadata(lastAction: "say", lastLP: min(effIdleCap, lmRes.synapticTag), activeUnsentCount: initActiveCount, now: Date())
             LivingMind.saveUnsentThoughts(initUnsent, into: &payload, act247: act247)
             if hasUntrustedIdleNotes {
                 // Isolate untrusted web/ZIM prompt wrappers from live KV: reseed from clean saved conversation next turn.
@@ -2573,7 +2832,7 @@ public final class AppState: ObservableObject {
         let name = call.name.lowercased()
         switch name {
         case "files", "list_files", "read_file", "write_file", "edit_file", "append_file", "move_file", "delete_file", "search_files":
-            return await executeFileTool(toolName: name, call: call, webTainted: webTainted)
+            return await executeFileTool(toolName: name, call: call, webTainted: anyExternalTaint)
 
         case "remove_opinion":
             let value = firstArg(call, keys: ["opinion", "value", "text", "match", "query"], allowSingleFallback: true)
@@ -2584,7 +2843,7 @@ public final class AppState: ObservableObject {
                 return "Invalid index '#0'; indices are 1-based starting at '#1'."
             }
             if anyExternalTaint {
-                if valLow == "*" || valLow == "all" {
+                if MemoryStore.isWildcardOpinionToken(valLow) {
                     return "Wildcard remove_opinion blocked while external web/tool taint is active."
                 }
                 let refID = MemoryStore.appendPendingReflection(
@@ -2629,6 +2888,11 @@ public final class AppState: ObservableObject {
             let effLower = effAction.lowercased()
             let isMutating = !["inspect", "list", "show", ""].contains(effLower)
             if anyExternalTaint && isMutating {
+                if (effLower == "remove" || effLower == "delete")
+                    && effField.lowercased().contains("opinion")
+                    && (MemoryStore.isWildcardOpinionToken(oldValue) || MemoryStore.isWildcardOpinionToken(value)) {
+                    return "Wildcard remove_opinion blocked while external web/tool taint is active."
+                }
                 let refID = MemoryStore.appendPendingReflection(
                     tool: "self_state",
                     action: effLower,
@@ -2683,6 +2947,9 @@ public final class AppState: ObservableObject {
             let hasTraitMutation = !trait.isEmpty || !style.isEmpty || !opinion.isEmpty || !appearance.isEmpty
                 || !removeOpinions.isEmpty || !removeTraits.isEmpty || !addOpinions.isEmpty || !addTraits.isEmpty
             if anyExternalTaint && hasTraitMutation {
+                if removeOpinions.contains(where: { MemoryStore.isWildcardOpinionToken($0) }) {
+                    return "Wildcard remove_opinion blocked while external web/tool taint is active."
+                }
                 let refID = MemoryStore.appendPendingReflection(
                     tool: "update_self_traits",
                     action: "update",
@@ -2745,7 +3012,7 @@ public final class AppState: ObservableObject {
             let reason = firstArg(call, keys: ["reason", "stale_reason"], allowSingleFallback: false)
             let effMemAction = action.isEmpty ? "list" : action
             let isMutatingMem = !["list", "search", "inspect"].contains(effMemAction.lowercased())
-            if webTainted && isMutatingMem {
+            if anyExternalTaint && isMutatingMem {
                 let refID = MemoryStore.appendPendingReflection(
                     tool: "manage_memory",
                     action: effMemAction,
@@ -2776,7 +3043,7 @@ public final class AppState: ObservableObject {
             let date = firstArg(call, keys: ["date", "day"], allowSingleFallback: false)
             let entry = firstArg(call, keys: ["entry", "text", "content", "note"], allowSingleFallback: false, trim: false)
             let isMutatingDiary = !["list", "read", "get", ""].contains(action.lowercased())
-            if webTainted && isMutatingDiary {
+            if anyExternalTaint && isMutatingDiary {
                 let refID = MemoryStore.appendPendingReflection(
                     tool: "diary",
                     action: action,
@@ -2925,7 +3192,7 @@ public final class AppState: ObservableObject {
             let status = firstArg(call, keys: ["status", "state"], allowSingleFallback: false)
             let nextStep = firstArg(call, keys: ["next_step", "next", "step"], allowSingleFallback: false)
             let note = firstArg(call, keys: ["note", "notes", "details"], allowSingleFallback: false)
-            if webTainted {
+            if anyExternalTaint {
                 let refID = MemoryStore.appendPendingReflection(
                     tool: "track_projects",
                     action: "upsert",

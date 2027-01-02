@@ -440,8 +440,28 @@ jobs:
           assert "ep2_frag_dedup_ok=1" in s7, "FAIL: TEST 7 missing ep2_frag_dedup_ok=1"
           assert "ep2_codecs_ok=1" in s7, "FAIL: TEST 7 missing ep2_codecs_ok=1"
           assert "ep2_heat_sha_ok=1" in s7, "FAIL: TEST 7 missing ep2_heat_sha_ok=1"
+          assert re.search(r"\bep2_raw_wire_ok=1\b", s7), "FAIL: TEST 7 missing ep2_raw_wire_ok=1"
+          assert re.search(r"\bep2_q4_rejected=1\b", s7), "FAIL: TEST 7 missing ep2_q4_rejected=1"
 
-          print(f"OK: per-section E2E proof verified (t1b_gib={max_mtlio_gib(s1b):.4f} t1c_warm={max(mw_hits)} t1c_gib={max_mtlio_gib(s1c):.4f} t2_gib={max_mtlio_gib(s2):.4f} t2_lookups={max(ub_totals)} t2_misses={max(ub_misses)} t3_t2_new={m_t2.group(1)} t4_chain={m_t4.group(1)} t4b_chain={m_t4b.group(1)} t5_sv={max(sv_vals)} t5_gib={max_mtlio_gib(s5):.4f} t6_ws_disp={m_wsd.group(1)} t6_iq_err={m_iqe.group(1)} t6_q4_err={m_q4e.group(1)} t7_ep2=PASS)")
+          s7e = req_sec("TEST 7e:")
+          for f7e in ("ep2_7e_scale_ok=1", "ep2_7e_fused_ok=1", "ep2_7e_nan_guard_ok=1", "ep2_7e_wrap_ok=1", "ep2_7e_raw_ok=1"):
+              assert re.search(rf"\b{re.escape(f7e)}\b", s7e), f"FAIL: TEST 7e missing {f7e}"
+          m_7ej = re.search(r"(?m)^TEST7E_BENCH_JSON=(\{.*\})\r?$", s7e)
+          assert m_7ej, "FAIL: TEST 7e missing TEST7E_BENCH_JSON"
+          def _reject_const(c):
+              raise ValueError(f"non-finite JSON constant: {c}")
+          j7e = json.loads(m_7ej.group(1), parse_constant=_reject_const)
+          for rk in ("hw_machine", "max_cpu_err", "max_fused_err", "raw_f16_gpu_us", "raw_q8_gpu_us"):
+              assert rk in j7e, f"FAIL: TEST7E_BENCH_JSON missing {rk}"
+          def _is_fin(v):
+              return isinstance(v, (int, float)) and not isinstance(v, bool) and v == v and v not in (float("inf"), float("-inf"))
+          assert isinstance(j7e["hw_machine"], str) and j7e["hw_machine"].strip(), "FAIL: TEST7E_BENCH_JSON invalid hw_machine"
+          for ek in ("max_cpu_err", "max_fused_err"):
+              assert _is_fin(j7e[ek]) and j7e[ek] >= 0, f"FAIL: TEST7E_BENCH_JSON invalid {ek}={j7e[ek]!r}"
+          for gk in ("raw_f16_gpu_us", "raw_q8_gpu_us"):
+              assert _is_fin(j7e[gk]) and j7e[gk] > 0, f"FAIL: TEST7E_BENCH_JSON invalid {gk}={j7e[gk]!r}"
+
+          print(f"OK: per-section E2E proof verified (t1b_gib={max_mtlio_gib(s1b):.4f} t1c_warm={max(mw_hits)} t1c_gib={max_mtlio_gib(s1c):.4f} t2_gib={max_mtlio_gib(s2):.4f} t2_lookups={max(ub_totals)} t2_misses={max(ub_misses)} t3_t2_new={m_t2.group(1)} t4_chain={m_t4.group(1)} t4b_chain={m_t4b.group(1)} t5_sv={max(sv_vals)} t5_gib={max_mtlio_gib(s5):.4f} t6_ws_disp={m_wsd.group(1)} t6_iq_err={m_iqe.group(1)} t6_q4_err={m_q4e.group(1)} t7_ep2=PASS t7_raw=1 t7e=PASS)")
           PY
           echo "PASS: Apple Silicon Metal E2E Runtime Proof passed all fail-closed checks"
 
@@ -462,6 +482,21 @@ jobs:
       - name: Generate Xcode project & compile Mochi.app (iphoneos arm64)
         run: |
           set -euo pipefail
+          # Optional ccache 4.2+ probe (step #17 baseline 3m13s on Run 53233414743; non-fatal if absent).
+          CCACHE_BIN="$(command -v ccache || true)"
+          if [ -n "$CCACHE_BIN" ]; then
+            CCACHE_LINE="$($CCACHE_BIN --version 2>/dev/null | head -n 1 || true)"
+            echo "ccache detected: $CCACHE_LINE"
+            CCACHE_VER="$(printf '%s\n' "$CCACHE_LINE" | grep -Eo '[0-9]+\.[0-9]+' | head -n 1 || true)"
+            python3 - "$CCACHE_VER" <<'PY'
+          import sys
+          ver = sys.argv[1].strip()
+          parts = tuple(int(x) for x in ver.split(".")[:2]) if ver and all(p.isdigit() for p in ver.split(".")[:2]) else (0, 0)
+          print(f"OK: ccache {ver or 'unknown'} (4.2+ recommended for -ivfsoverlay Obj-C++): eligible={parts >= (4, 2)}")
+          PY
+          else
+            echo "INFO: ccache not installed; proceeding with standard xcodebuild"
+          fi
           xcodegen generate --quiet
           xcodebuild \
             -project Mochi.xcodeproj \
@@ -530,13 +565,15 @@ jobs:
           ls -la "$APP_PATH/Frameworks" 2>/dev/null || true
 
           plutil -lint Resources/Info.plist
-          python3 - <<'PY'
-          import plistlib
-          with open("Resources/Info.plist", "rb") as f:
-              pl = plistlib.load(f)
-          desc = pl.get("NSLocalNetworkUsageDescription", "")
-          assert isinstance(desc, str) and desc.strip(), "FAIL: missing NSLocalNetworkUsageDescription"
-          print("OK: Info.plist NSLocalNetworkUsageDescription present")
+          plutil -lint "$APP_PATH/Info.plist"
+          python3 - "$APP_PATH/Info.plist" <<'PY'
+          import plistlib, sys
+          for plist_path in ("Resources/Info.plist", sys.argv[1]):
+              with open(plist_path, "rb") as f:
+                  pl = plistlib.load(f)
+              desc = pl.get("NSLocalNetworkUsageDescription", "")
+              assert isinstance(desc, str) and desc.strip(), f"FAIL: missing NSLocalNetworkUsageDescription in {plist_path}"
+          print("OK: Info.plist NSLocalNetworkUsageDescription present in source and built .app")
           PY
           tr -d '\r' < Resources/Mochi.entitlements > /tmp/Mochi.entitlements
           plutil -lint /tmp/Mochi.entitlements

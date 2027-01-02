@@ -34,6 +34,8 @@ public final class PCBridgeServer: ObservableObject {
     private let netQueue = DispatchQueue(label: "mochi.pc.usb.bridge", qos: .userInitiated)
     private let packQueue = DispatchQueue(label: "mochi.ep2.pack.load", qos: .userInitiated)
     private let workerEpochLock = OSAllocatedUnfairLock(initialState: UInt64(0))
+    private let ep2ActiveLock = OSAllocatedUnfairLock(initialState: false)
+    private var ep2PathMonitor: MochiEP2PathMonitor?
     private let maxBufferBytes = 4 * 1024 * 1024
     private var listener: NWListener?
     private var activeConnection: NWConnection?
@@ -97,6 +99,32 @@ public final class PCBridgeServer: ObservableObject {
         _ = mochi_ep2_set_bind_mode(allow ? 1 : 0)
     }
 
+    private static func envValue(_ name: String) -> String? {
+        guard let ptr = getenv(name) else { return nil }
+        return String(cString: ptr)
+    }
+
+    private static func envFlagEnabled(_ name: String) -> Bool {
+        envValue(name) == "1"
+    }
+
+    private func armEP2PathMonitorIfEnabled() {
+        ep2ActiveLock.withLock { $0 = true }
+        ep2PathMonitor?.stop()
+        ep2PathMonitor = nil
+        guard Self.envFlagEnabled("MOCHI_EP2_KEEPALIVE") else { return }
+        let strict = Self.envFlagEnabled("MOCHI_EP2_STRICT_NCM")
+        let rawBind = ep2AllowLAN ? Self.envValue("MOCHI_EP2_BIND_IP") : "127.0.0.1"
+        let initialIP = (rawBind?.isEmpty == false) ? rawBind : nil
+        let activeLock = ep2ActiveLock
+        let mon = MochiEP2PathMonitor(
+            strictNcmOnly: strict,
+            isServerRunning: { activeLock.withLock { $0 } }
+        )
+        ep2PathMonitor = mon
+        mon.start(initialBindIP: initialIP)
+    }
+
     private func bumpWorkerEpoch() -> UInt64 {
         workerEpoch += 1
         let ep = workerEpoch
@@ -151,15 +179,20 @@ public final class PCBridgeServer: ObservableObject {
         let rc = mochi_ep2_server_start(MOCHI_EP2_DEFAULT_PORT)
         isEP2WorkerActive = (rc == 0)
         if rc != 0 {
+            ep2ActiveLock.withLock { $0 = false }
             mochi_ep2_unload_q4_pack()
             lastBridgeEvent = "Unable to bind paired EP=2 worker ports."
             return false
         }
+        armEP2PathMonitorIfEnabled()
         return true
     }
 
     public func stopEP2Worker(clearSecret: Bool = false) {
         _ = bumpWorkerEpoch()
+        ep2ActiveLock.withLock { $0 = false }
+        ep2PathMonitor?.stop()
+        ep2PathMonitor = nil
         mochi_ep2_server_stop()
         mochi_ep2_unload_q4_pack()
         isEP2WorkerActive = false
@@ -189,6 +222,11 @@ public final class PCBridgeServer: ObservableObject {
             _ = mochi_ep2_set_bind_mode(ep2AllowLAN ? 1 : 0)
             let rc = mochi_ep2_server_start(MOCHI_EP2_DEFAULT_PORT)
             isEP2WorkerActive = (rc == 0)
+            if rc == 0 {
+                armEP2PathMonitorIfEnabled()
+            } else {
+                ep2ActiveLock.withLock { $0 = false }
+            }
         } else {
             stop()
         }

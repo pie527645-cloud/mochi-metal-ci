@@ -851,11 +851,23 @@ struct FragPool {
         FragSlot & s = slots[idx];
         if (s.full_len != fm.full_payload_len || s.n_frags != fm.n_frags || s.orig_opcode != fm.orig_opcode) {
             ++frag_err;
-            return -1;
+            if (fm.frag_idx != 0u) {
+                s.active = false;
+                return -1;
+            }
+            // Reset stale slot when a restarted peer reuses seq starting at frag 0.
+            s.full_len = fm.full_payload_len;
+            s.n_frags = fm.n_frags;
+            s.orig_opcode = fm.orig_opcode;
+            s.got_mask = 0ULL;
+            s.t0_us = cur_us;
+            std::memset(s.seg_off, 0, sizeof(s.seg_off));
+            std::memset(s.seg_len, 0, sizeof(s.seg_len));
         }
         const uint64_t bit = 1ULL << fm.frag_idx;
         if ((s.got_mask & bit) != 0ULL) {
             if (s.seg_off[fm.frag_idx] != fm.frag_offset || s.seg_len[fm.frag_idx] != flen) {
+                s.active = false;
                 ++frag_err;
                 return -1;
             }
@@ -1005,6 +1017,13 @@ struct EP2ServerState {
     std::atomic<bool> rejectQ4AO{true};
     std::atomic<bool> strictNcm{false};
     std::atomic<uint64_t> udpSendErrs{0ULL};
+    bool effectiveAllowLan = false;
+    in_addr bindAddr{};
+    in_addr pendingBindAddr{};
+    std::atomic<bool> keepaliveOn{false};
+    std::atomic<bool> rebindRequested{false};
+    std::atomic<uint64_t> rebindCount{0ULL};
+    std::atomic<uint64_t> rebindErrs{0ULL};
     std::atomic<uint8_t> cachedTherm{0u};
     std::atomic<uint64_t> cachedThermUs{0ULL};
     id<NSObject> thermObserver = nil;
@@ -1107,26 +1126,57 @@ bool send_frame(
     return true;
 }
 
-void udp_send_rsp(int ufd, const struct sockaddr_in * peer, socklen_t plen,
-                  const uint8_t * frame, size_t fsz, uint16_t req_flags) {
-    if (ufd < 0 || !peer || fsz == 0u) return;
+bool is_fatal_udp_send_errno(int e) {
+    return e == EBADF || e == ENETDOWN || e == ENETRESET ||
+           e == EPIPE || e == ENOTCONN || e == EDESTADDRREQ || e == EADDRNOTAVAIL;
+}
+
+bool udp_send_dgram(int ufd, const void * data, size_t len,
+                    const struct sockaddr_in * peer, socklen_t plen,
+                    int * out_err = nullptr) {
+    if (out_err) *out_err = 0;
+    if (ufd < 0 || !data || len == 0u || !peer) {
+        if (out_err) *out_err = EINVAL;
+        return false;
+    }
+    ssize_t w = -1;
+    do {
+        w = sendto(ufd, data, len, MSG_DONTWAIT,
+                   reinterpret_cast<const struct sockaddr *>(peer), plen);
+    } while (w < 0 && errno == EINTR);
+    if (w < 0 || static_cast<size_t>(w) != len) {
+        if (out_err) *out_err = (w < 0) ? errno : EIO;
+        g_ep2().udpSendErrs.fetch_add(1ULL, std::memory_order_relaxed);
+        return false;
+    }
+    return true;
+}
+
+bool udp_send_rsp(int ufd, const struct sockaddr_in * peer, socklen_t plen,
+                  const uint8_t * frame, size_t fsz, uint16_t req_flags,
+                  bool * out_fatal = nullptr) {
+    if (out_fatal) *out_fatal = false;
+    if (ufd < 0 || !peer || fsz == 0u) return false;
     const size_t direct_max = ((req_flags & MOCHI_EP2_FLAG_RSP_FRAG) != 0u) ? 1472u : static_cast<size_t>(MOCHI_EP2_UDP_MAX_BYTES);
     if (fsz <= direct_max) {
-        if (sendto(ufd, frame, fsz, 0, reinterpret_cast<const struct sockaddr *>(peer), plen) < 0) {
-            g_ep2().udpSendErrs.fetch_add(1ULL, std::memory_order_relaxed);
+        int err = 0;
+        if (!udp_send_dgram(ufd, frame, fsz, peer, plen, &err)) {
+            if (out_fatal) *out_fatal = is_fatal_udp_send_errno(err);
+            return false;
         }
-        return;
+        return true;
     }
     if ((req_flags & MOCHI_EP2_FLAG_RSP_FRAG) == 0u || fsz < sizeof(MochiEP2Header) ||
         fsz > sizeof(MochiEP2Header) + MOCHI_EP2_FRAG_MAX_FULL) {
-        return;
+        g_ep2().udpSendErrs.fetch_add(1ULL, std::memory_order_relaxed);
+        return false;
     }
     MochiEP2Header rh{};
     std::memcpy(&rh, frame, sizeof(rh));
     const uint32_t full_pay = rh.payload_len;
-    if (sizeof(MochiEP2Header) + static_cast<size_t>(full_pay) != fsz) return;
+    if (sizeof(MochiEP2Header) + static_cast<size_t>(full_pay) != fsz) return false;
     const uint16_t nf = static_cast<uint16_t>((full_pay + MOCHI_EP2_FRAG_CHUNK_MAX - 1u) / MOCHI_EP2_FRAG_CHUNK_MAX);
-    if (nf < 2u || nf > MOCHI_EP2_FRAG_MAX_N) return;
+    if (nf < 2u || nf > MOCHI_EP2_FRAG_MAX_N) return false;
 
     uint8_t pkt[sizeof(MochiEP2Header) + sizeof(MochiEP2FragHdr) + MOCHI_EP2_FRAG_CHUNK_MAX];
     for (uint16_t fi = 0u; fi < nf; ++fi) {
@@ -1138,11 +1188,13 @@ void udp_send_rsp(int ufd, const struct sockaddr_in * peer, socklen_t plen,
         std::memcpy(pkt, &fh, sizeof(fh));
         std::memcpy(pkt + sizeof(fh), &fm, sizeof(fm));
         std::memcpy(pkt + sizeof(fh) + sizeof(fm), frame + sizeof(MochiEP2Header) + off, len);
-        if (sendto(ufd, pkt, sizeof(fh) + sizeof(fm) + len, 0,
-                   reinterpret_cast<const struct sockaddr *>(peer), plen) < 0) {
-            g_ep2().udpSendErrs.fetch_add(1ULL, std::memory_order_relaxed);
+        int err = 0;
+        if (!udp_send_dgram(ufd, pkt, sizeof(fh) + sizeof(fm) + len, peer, plen, &err)) {
+            if (out_fatal) *out_fatal = is_fatal_udp_send_errno(err);
+            return false;
         }
     }
+    return true;
 }
 
 size_t format_exec_error(
@@ -1400,7 +1452,12 @@ bool begin_pending_hello(EP2ServerState & srv, int lfd, PendingHello & ph) {
     sockaddr_in peer{};
     socklen_t plen = sizeof(peer);
     const int cfd = accept(lfd, reinterpret_cast<sockaddr *>(&peer), &plen);
-    if (cfd < 0) return false;
+    if (cfd < 0) {
+        if (errno == EMFILE || errno == ENFILE) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        return false;
+    }
     const bool addrOk = srv.strictNcm.load(std::memory_order_relaxed)
         ? is_ncm_ipv4_no_loopback(peer.sin_addr.s_addr)
         : is_private_or_loopback_ipv4(peer.sin_addr.s_addr);
@@ -1427,6 +1484,23 @@ bool begin_pending_hello(EP2ServerState & srv, int lfd, PendingHello & ph) {
     (void)setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     set_sock_bufs(cfd, 4 * 1024 * 1024);
     apply_net_service_type(cfd);
+    if (srv.keepaliveOn.load(std::memory_order_relaxed)) {
+        int kaOn = 1;
+        (void)setsockopt(cfd, SOL_SOCKET, SO_KEEPALIVE, &kaOn, sizeof(kaOn));
+#ifdef TCP_KEEPALIVE
+        // Darwin XNU uses TCP_KEEPALIVE (seconds), not Linux TCP_KEEPIDLE.
+        int kaIdleSec = 2;
+        (void)setsockopt(cfd, IPPROTO_TCP, TCP_KEEPALIVE, &kaIdleSec, sizeof(kaIdleSec));
+#endif
+#ifdef TCP_KEEPINTVL
+        int kaIntvSec = 1;
+        (void)setsockopt(cfd, IPPROTO_TCP, TCP_KEEPINTVL, &kaIntvSec, sizeof(kaIntvSec));
+#endif
+#ifdef TCP_KEEPCNT
+        int kaCnt = 3;
+        (void)setsockopt(cfd, IPPROTO_TCP, TCP_KEEPCNT, &kaCnt, sizeof(kaCnt));
+#endif
+    }
     set_fd_nonblock_cloexec(cfd);
 
     ph.fd = cfd;
@@ -1571,16 +1645,16 @@ bool complete_hello_frame(
 }
 
 void close_session(EP2ServerState & srv, ClientSession & sess) {
+    {
+        std::lock_guard<std::mutex> lk(srv.mu);
+        srv.clientFd = -1;
+    }
     if (sess.fd >= 0) {
         close(sess.fd);
         sess.fd = -1;
     }
     sess.tcpRx.clear();
     sess.peerAddr = 0u;
-    {
-        std::lock_guard<std::mutex> lk(srv.mu);
-        srv.clientFd = -1;
-    }
     srv.connected.store(false);
 }
 
@@ -1672,6 +1746,59 @@ void handle_exec_req_common(
     }
 }
 
+void close_faulted_udp(EP2ServerState & srv, int & ufd) {
+    if (ufd >= 0) {
+        close(ufd);
+        ufd = -1;
+    }
+    {
+        std::lock_guard<std::mutex> lk(srv.mu);
+        srv.udpFd = -1;
+    }
+    srv.rebindErrs.fetch_add(1ULL, std::memory_order_relaxed);
+}
+
+bool bind_ep2_pair(in_addr bindAddr, uint16_t effTcp, uint16_t effUdp, int * outLfd, int * outUfd) {
+    if (!outLfd || !outUfd) return false;
+    const int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    const int ufd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (lfd < 0 || ufd < 0) {
+        if (lfd >= 0) close(lfd);
+        if (ufd >= 0) close(ufd);
+        return false;
+    }
+    int one = 1;
+    (void)setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    (void)setsockopt(ufd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+#ifdef SO_NOSIGPIPE
+    (void)setsockopt(lfd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+    set_sock_bufs(lfd, 4 * 1024 * 1024);
+    set_sock_bufs(ufd, 4 * 1024 * 1024);
+    apply_net_service_type(ufd);
+    set_fd_nonblock_cloexec(lfd);
+    set_fd_nonblock_cloexec(ufd);
+
+    sockaddr_in sa{};
+    sa.sin_family = AF_INET;
+    sa.sin_addr = bindAddr;
+    sa.sin_port = htons(effTcp);
+    if (bind(lfd, reinterpret_cast<sockaddr *>(&sa), sizeof(sa)) != 0 || listen(lfd, 4) != 0) {
+        close(lfd);
+        close(ufd);
+        return false;
+    }
+    sa.sin_port = htons(effUdp);
+    if (bind(ufd, reinterpret_cast<sockaddr *>(&sa), sizeof(sa)) != 0) {
+        close(lfd);
+        close(ufd);
+        return false;
+    }
+    *outLfd = lfd;
+    *outUfd = ufd;
+    return true;
+}
+
 void server_loop() {
     (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     auto & srv = g_ep2();
@@ -1702,12 +1829,20 @@ void server_loop() {
 
     while (srv.running.load()) {
         struct pollfd pfds[5];
-        nfds_t nf = 3;
+        nfds_t nf = 1;
+        int udpIdx = -1;
+        int lisIdx = -1;
         int sessIdx = -1;
         int pendIdx = -1;
         pfds[0] = { wakeR, POLLIN, 0 };
-        pfds[1] = { ufd, POLLIN, 0 };
-        pfds[2] = { lfd, POLLIN, 0 };
+        if (ufd >= 0) {
+            udpIdx = static_cast<int>(nf);
+            pfds[nf++] = { ufd, POLLIN, 0 };
+        }
+        if (lfd >= 0) {
+            lisIdx = static_cast<int>(nf);
+            pfds[nf++] = { lfd, POLLIN, 0 };
+        }
         if (sess.fd >= 0) {
             sessIdx = static_cast<int>(nf);
             pfds[nf++] = { sess.fd, POLLIN, 0 };
@@ -1726,6 +1861,65 @@ void server_loop() {
         if ((pfds[0].revents & POLLIN) != 0) {
             drain_wakeup_pipe(wakeR);
             if (!srv.running.load()) break;
+            bool doRebind = false;
+            in_addr curAddr{};
+            in_addr targetAddr{};
+            uint16_t tcpPort = MOCHI_EP2_DEFAULT_PORT;
+            uint16_t udpPort = MOCHI_EP2_DEFAULT_UDP_PORT;
+            {
+                std::lock_guard<std::mutex> lk(srv.mu);
+                if (srv.rebindRequested.exchange(false, std::memory_order_acq_rel)) {
+                    doRebind = true;
+                    curAddr = srv.bindAddr;
+                    targetAddr = srv.pendingBindAddr;
+                    tcpPort = srv.tcpPort;
+                    udpPort = srv.udpPort;
+                }
+            }
+            if (doRebind) {
+                const bool sameIp = (targetAddr.s_addr == curAddr.s_addr);
+                if (sameIp) {
+                    // Darwin XNU SO_REUSEADDR rejects binding onto an active same IP:port.
+                    // Close old descriptors first so rebind does not fail with EADDRINUSE.
+                    pendingHello.reset();
+                    close_session(srv, sess);
+                    fragPool->reset();
+                    dedupPool->reset();
+                    if (lfd >= 0) { close(lfd); lfd = -1; }
+                    if (ufd >= 0) { close(ufd); ufd = -1; }
+                    {
+                        std::lock_guard<std::mutex> lk(srv.mu);
+                        srv.listenFd = -1;
+                        srv.udpFd = -1;
+                    }
+                }
+                int newLfd = -1;
+                int newUfd = -1;
+                if (bind_ep2_pair(targetAddr, tcpPort, udpPort, &newLfd, &newUfd)) {
+                    if (lfd >= 0) close(lfd);
+                    if (ufd >= 0) close(ufd);
+                    lfd = newLfd;
+                    ufd = newUfd;
+                    {
+                        std::lock_guard<std::mutex> lk(srv.mu);
+                        srv.listenFd = lfd;
+                        srv.udpFd = ufd;
+                        srv.bindAddr = targetAddr;
+                    }
+                    if (!sameIp) {
+                        pendingHello.reset();
+                        close_session(srv, sess);
+                        fragPool->reset();
+                        dedupPool->reset();
+                    }
+                    srv.rebindCount.fetch_add(1ULL, std::memory_order_relaxed);
+                    continue;
+                }
+                srv.rebindErrs.fetch_add(1ULL, std::memory_order_relaxed);
+                if (sameIp) {
+                    continue;
+                }
+            }
         }
 
         if (pendingHello.fd >= 0 && now_us() >= pendingHello.deadlineUs) {
@@ -1734,7 +1928,16 @@ void server_loop() {
         }
 
         // Queue incoming TCP peer non-blockingly so UDP 48733 never stalls during HELLO auth.
-        if ((pfds[2].revents & POLLIN) != 0) {
+        if (lisIdx >= 0 && lfd >= 0 && (pfds[lisIdx].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+            // Prevent 100% CPU busy-spin on faulted listener post-unplug until rebind restores lfd.
+            close(lfd);
+            lfd = -1;
+            {
+                std::lock_guard<std::mutex> lk(srv.mu);
+                srv.listenFd = -1;
+            }
+            srv.rebindErrs.fetch_add(1ULL, std::memory_order_relaxed);
+        } else if (lisIdx >= 0 && lfd >= 0 && (pfds[lisIdx].revents & POLLIN) != 0) {
             if (begin_pending_hello(srv, lfd, pendingHello)) {
                 // Skip revents from any evicted old socket at pendIdx on this poll iteration.
                 pendIdx = -1;
@@ -1743,7 +1946,7 @@ void server_loop() {
 
         // Advance pending non-blocking HELLO; displace active session only after full valid auth.
         if (pendIdx >= 0 && pendingHello.fd >= 0 &&
-            (pfds[pendIdx].revents & (POLLIN | POLLERR | POLLHUP)) != 0) {
+            (pfds[pendIdx].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL)) != 0) {
             const size_t wantTotal = sizeof(pendingHello.buf);
             bool dropPending = false;
             while (pendingHello.got < wantTotal) {
@@ -1793,8 +1996,12 @@ void server_loop() {
         }
 
         // UDP 48733 receive loop (bound strictly to the currently authenticated peer IPv4).
-        if ((pfds[1].revents & POLLIN) != 0) {
+        if (udpIdx >= 0 && ufd >= 0 && (pfds[udpIdx].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+            // Prevent 100% CPU busy-spin on faulted UDP socket post-unplug until rebind restores ufd.
+            close_faulted_udp(srv, ufd);
+        } else if (udpIdx >= 0 && ufd >= 0 && (pfds[udpIdx].revents & POLLIN) != 0) {
             for (uint32_t ui = 0; ui < MOCHI_EP2_FRAG_MAX_N && srv.running.load(); ++ui) {
+                bool udpDead = false;
                 sockaddr_in peer{};
                 socklen_t plen = sizeof(peer);
                 const ssize_t rn = recvfrom(ufd, udpRx.data(), udpRx.size(), MSG_DONTWAIT,
@@ -1803,7 +2010,14 @@ void server_loop() {
                     if (errno == EINTR) continue;
                     break;
                 }
-                if (sess.fd < 0 || !srv.connected.load()) continue;
+                if (sess.fd < 0 || !srv.connected.load()) {
+                    // Bound pre-auth datagram draining per poll tick so UDP spam cannot starve TCP HELLO.
+                    if (ui >= 3u) break;
+                    continue;
+                }
+                if (plen < static_cast<socklen_t>(sizeof(sockaddr_in)) || peer.sin_family != AF_INET) {
+                    continue;
+                }
                 if (peer.sin_addr.s_addr != sess.peerAddr || !is_private_or_loopback_ipv4(peer.sin_addr.s_addr)) {
                     continue;
                 }
@@ -1853,13 +2067,19 @@ void server_loop() {
                             hdr.seq, peer.sin_addr.s_addr, peer.sin_port, reqFlags, effOp
                         );
                         if (dhit) {
-                            udp_send_rsp(ufd, &peer, plen, dhit->buf, dhit->fsz, reqFlags);
+                            bool fatal = false;
+                            if (!udp_send_rsp(ufd, &peer, plen, dhit->buf, dhit->fsz, reqFlags, &fatal) && fatal) {
+                                udpDead = true;
+                            }
                         } else {
                             size_t fsz = 0u;
                             handle_exec_req_common(srv, sess, effOp, hdr.seq, pay, payLen,
                                                    tx, pairsBuf, xTile, yTile, &reqFlags, &fsz);
                             if (fsz > 0u) {
-                                udp_send_rsp(ufd, &peer, plen, tx.data(), fsz, reqFlags);
+                                bool fatal = false;
+                                if (!udp_send_rsp(ufd, &peer, plen, tx.data(), fsz, reqFlags, &fatal) && fatal) {
+                                    udpDead = true;
+                                }
                                 bool cacheReply = false;
                                 if (fsz >= sizeof(MochiEP2Header) + sizeof(MochiEP2ExpertRsp)) {
                                     MochiEP2ExpertRsp rspHdr{};
@@ -1876,18 +2096,26 @@ void server_loop() {
                                payLen <= kMaxCsyncBytes &&
                                (payLen == sess.peerCsyncBytes || payLen == kLegacyDS1214CsyncBytes)) {
                         build_csync_reply(srv, hdr.seq, payLen, tx);
-                        (void)sendto(ufd, tx.data(), tx.size(), 0,
-                                     reinterpret_cast<const sockaddr *>(&peer), plen);
+                        int sendErr = 0;
+                        if (!udp_send_dgram(ufd, tx.data(), tx.size(), &peer, plen, &sendErr) &&
+                            is_fatal_udp_send_errno(sendErr)) {
+                            udpDead = true;
+                        }
                     }
                     if (fragSlot >= 0) {
                         fragPool->slots[fragSlot].active = false;
                     }
+                    if (udpDead) {
+                        close_faulted_udp(srv, ufd);
+                        break;
+                    }
                 }
+                if (udpDead) break;
             }
         }
 
         // TCP 48732 receive loop (no fatal lastSeq drop; handles 0x0020/0x0022/0x0031/0x0040/0x0030).
-        if (sessIdx >= 0 && sess.fd >= 0 && (pfds[sessIdx].revents & (POLLIN | POLLERR | POLLHUP)) != 0) {
+        if (sessIdx >= 0 && sess.fd >= 0 && (pfds[sessIdx].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL)) != 0) {
             uint8_t chunk[64 * 1024];
             bool dead = false;
             for (;;) {
@@ -2084,6 +2312,12 @@ int32_t mochi_ep2_set_model_dir(const char * dir_path) {
     std::lock_guard<std::mutex> lk(g_ep2().mu);
     g_ep2().modelDir = dir_path;
     return 0;
+}
+
+void mochi_ep2_clear_model_dir(void) {
+    std::lock_guard<std::mutex> lk(g_ep2().mu);
+    g_ep2().modelDir.clear();
+    g_ep2().modelDir.shrink_to_fit();
 }
 
 int32_t mochi_ep2_load_q4_pack(const char * pack_dir, int32_t verify_sha) {
@@ -2407,6 +2641,12 @@ int32_t mochi_ep2_server_start_ex(uint16_t tcp_port, uint16_t udp_port) {
         strictNcm = (sncm && sncm[0] == '1' && sncm[1] == '\0');
         srv.strictNcm.store(strictNcm, std::memory_order_relaxed);
     }
+    {
+        // Default-OFF parity with PC LLAMA_MOE_EP_RECONNECT=0.
+        const char * kaEnv = std::getenv("MOCHI_EP2_KEEPALIVE");
+        const bool enableKa = (kaEnv && kaEnv[0] == '1' && kaEnv[1] == '\0');
+        srv.keepaliveOn.store(enableKa, std::memory_order_relaxed);
+    }
     srv.udpSendErrs.store(0ULL, std::memory_order_relaxed);
     in_addr bindAddr{};
     if (allowLan) {
@@ -2456,6 +2696,8 @@ int32_t mochi_ep2_server_start_ex(uint16_t tcp_port, uint16_t udp_port) {
     set_sock_bufs(lfd, 4 * 1024 * 1024);
     set_sock_bufs(ufd, 4 * 1024 * 1024);
     apply_net_service_type(ufd);
+    set_fd_nonblock_cloexec(lfd);
+    set_fd_nonblock_cloexec(ufd);
 
     sockaddr_in sa{};
     sa.sin_family = AF_INET;
@@ -2501,6 +2743,9 @@ int32_t mochi_ep2_server_start_ex(uint16_t tcp_port, uint16_t udp_port) {
         std::lock_guard<std::mutex> lk(srv.mu);
         srv.tcpPort = effTcp;
         srv.udpPort = effUdp;
+        srv.effectiveAllowLan = allowLan;
+        srv.bindAddr = bindAddr;
+        srv.pendingBindAddr = bindAddr;
         srv.listenFd = lfd;
         srv.udpFd = ufd;
         srv.wakeupPipe[0] = pfd[0];
@@ -2527,19 +2772,17 @@ void mochi_ep2_server_stop(void) {
     const bool wasRunning = srv.running.exchange(false);
     if (wasRunning) {
         int wakeW = -1;
-        int cfd = -1;
         {
             std::lock_guard<std::mutex> lk(srv.mu);
             wakeW = srv.wakeupPipe[1];
-            cfd = srv.clientFd;
+            if (srv.clientFd >= 0) {
+                (void)shutdown(srv.clientFd, SHUT_RDWR);
+            }
         }
         if (wakeW >= 0) {
             const uint8_t b = 1u;
             const ssize_t wr = write(wakeW, &b, 1u);
             (void)wr;
-        }
-        if (cfd >= 0) {
-            (void)shutdown(cfd, SHUT_RDWR);
         }
         if (srv.worker.joinable()) {
             srv.worker.join();
@@ -2565,11 +2808,63 @@ void mochi_ep2_server_stop(void) {
     srv.useGpuRaw.store(false, std::memory_order_relaxed);
     srv.rejectQ4AO.store(true, std::memory_order_relaxed);
     srv.strictNcm.store(false, std::memory_order_relaxed);
+    srv.keepaliveOn.store(false, std::memory_order_relaxed);
+    srv.rebindRequested.store(false, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lk(srv.mu);
+        srv.effectiveAllowLan = false;
+        srv.bindAddr = in_addr{};
+        srv.pendingBindAddr = in_addr{};
+    }
     mochi_ep2_unload_q4_pack();
 }
 
 int32_t mochi_ep2_is_connected(void) {
     return g_ep2().connected.load() ? 1 : 0;
+}
+
+int32_t mochi_ep2_server_rebind_sockets(const char * bind_ip_or_null) {
+    auto & srv = g_ep2();
+    std::lock_guard<std::mutex> lk(srv.mu);
+    if (!srv.running.load() || srv.wakeupPipe[1] < 0) return -ENOTCONN;
+    const bool allowLan = srv.effectiveAllowLan;
+    const bool strict = srv.strictNcm.load(std::memory_order_relaxed);
+    in_addr nextAddr{};
+    if (bind_ip_or_null && bind_ip_or_null[0] != '\0') {
+        if (inet_pton(AF_INET, bind_ip_or_null, &nextAddr) != 1) {
+            return -EINVAL;
+        }
+        if (!allowLan) {
+            if (nextAddr.s_addr != htonl(INADDR_LOOPBACK)) return -EINVAL;
+        } else if (!(strict ? is_ncm_ipv4_no_loopback(nextAddr.s_addr) : is_private_or_loopback_ipv4(nextAddr.s_addr))) {
+            return -EINVAL;
+        }
+    } else {
+        nextAddr = srv.bindAddr;
+        if (!allowLan && nextAddr.s_addr != htonl(INADDR_LOOPBACK)) return -EINVAL;
+        if (allowLan && strict && !is_ncm_ipv4_no_loopback(nextAddr.s_addr)) return -EINVAL;
+    }
+    srv.pendingBindAddr = nextAddr;
+    srv.rebindRequested.store(true, std::memory_order_release);
+    const uint8_t b = 1u;
+    ssize_t wr = -1;
+    do {
+        wr = write(srv.wakeupPipe[1], &b, 1u);
+    } while (wr < 0 && errno == EINTR);
+    if (wr < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+        srv.pendingBindAddr = srv.bindAddr;
+        srv.rebindRequested.store(false, std::memory_order_release);
+        return -EIO;
+    }
+    return 0;
+}
+
+uint64_t mochi_ep2_rebind_count(void) {
+    return g_ep2().rebindCount.load(std::memory_order_relaxed);
+}
+
+uint64_t mochi_ep2_rebind_errs(void) {
+    return g_ep2().rebindErrs.load(std::memory_order_relaxed);
 }
 
 } // extern "C"

@@ -342,7 +342,7 @@ public enum LivingMind {
 
     private static func contentTokens(_ text: String, limit: Int = 40) -> Set<String> {
         var out: Set<String> = []
-        let lowered = text.lowercased()
+        let lowered = text.precomposedStringWithCanonicalMapping.lowercased()
         let parts = lowered.split { !$0.isLetter && !$0.isNumber && $0 != "_" && $0 != "'" }
         for raw in parts {
             let tok = raw.trimmingCharacters(in: CharacterSet(charactersIn: "'"))
@@ -2710,7 +2710,8 @@ public enum LivingMind {
 
         if !probeText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !cleanReply.isEmpty {
             // Never let unverified single_web or self_echo content overwrite grounded TitansSTCEngram facts.
-            if !isSingleWeb && !isSelfEcho && reconGuard.allowEngramWrite {
+            // Never let background idle turns write into the episodic fast-weight engram (S-98/bio_allow_write=False).
+            if !isIdle && !isSingleWeb && !isSelfEcho && reconGuard.allowEngramWrite {
                 let engram = TitansSTCEngram.load(from: payload)
                 let bpNES = clamp01(0.50 * neDiss + 0.50 * next.effectiveNE)
                 let bpDAS = clamp01(0.50 * daRPE + 0.50 * next.effectiveDA)
@@ -4991,6 +4992,8 @@ public struct DesireTrace: Codable, Equatable, Sendable {
     public var errFast: Double
     public var errSlow: Double
     public var lpEMA: Double
+    public var varErr: Double
+    public var nObs: Int
 
     enum CodingKeys: String, CodingKey {
         case desireID = "desire_id"
@@ -5017,6 +5020,8 @@ public struct DesireTrace: Codable, Equatable, Sendable {
         case errFast = "err_fast"
         case errSlow = "err_slow"
         case lpEMA = "lp_ema"
+        case varErr = "var_err"
+        case nObs = "n_obs"
     }
 
     public init(
@@ -5042,7 +5047,9 @@ public struct DesireTrace: Codable, Equatable, Sendable {
         errPrev: Double = 0.85,
         errFast: Double? = nil,
         errSlow: Double? = nil,
-        lpEMA: Double = 0.0
+        lpEMA: Double = 0.0,
+        varErr: Double = 0.0,
+        nObs: Int = 0
     ) {
         self.desireID = desireID
         self.origin = origin
@@ -5067,6 +5074,8 @@ public struct DesireTrace: Codable, Equatable, Sendable {
         self.errFast = errFast ?? errPrev
         self.errSlow = errSlow ?? errPrev
         self.lpEMA = lpEMA
+        self.varErr = varErr.isFinite ? max(0.0, varErr) : 0.0
+        self.nObs = max(0, nObs)
     }
 
     public init(from decoder: Decoder) throws {
@@ -5095,6 +5104,9 @@ public struct DesireTrace: Codable, Equatable, Sendable {
         self.errFast = try c.decodeIfPresent(Double.self, forKey: .errFast) ?? ep
         self.errSlow = try c.decodeIfPresent(Double.self, forKey: .errSlow) ?? ep
         self.lpEMA = try c.decodeIfPresent(Double.self, forKey: .lpEMA) ?? 0.0
+        let rawVarErr = try c.decodeIfPresent(Double.self, forKey: .varErr) ?? 0.0
+        self.varErr = rawVarErr.isFinite ? max(0.0, rawVarErr) : 0.0
+        self.nObs = max(0, (try c.decodeIfPresent(Int.self, forKey: .nObs)) ?? 0)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -5319,6 +5331,8 @@ public struct DesireMetaOverlay: Codable, Equatable, Sendable {
     public var boredom: Double?
     public var refractory: Double?
     public var streak: Double?
+    public var varErr: Double?
+    public var nObs: Double?
 
     enum CodingKeys: String, CodingKey {
         case errPrev = "err_prev"
@@ -5328,6 +5342,8 @@ public struct DesireMetaOverlay: Codable, Equatable, Sendable {
         case boredom
         case refractory
         case streak
+        case varErr = "var_err"
+        case nObs = "n_obs"
     }
 
     public init(
@@ -5337,7 +5353,9 @@ public struct DesireMetaOverlay: Codable, Equatable, Sendable {
         lpEMA: Double? = nil,
         boredom: Double? = nil,
         refractory: Double? = nil,
-        streak: Double? = nil
+        streak: Double? = nil,
+        varErr: Double? = nil,
+        nObs: Double? = nil
     ) {
         self.errPrev = errPrev
         self.errFast = errFast
@@ -5346,6 +5364,8 @@ public struct DesireMetaOverlay: Codable, Equatable, Sendable {
         self.boredom = boredom
         self.refractory = refractory
         self.streak = streak
+        self.varErr = varErr
+        self.nObs = nObs
     }
 }
 
@@ -5410,6 +5430,8 @@ public struct ConativeDesireState: Codable, Equatable, Sendable {
                     if let v = ov.boredom, v.isFinite { parsedDesires[idx].boredom = max(0.0, min(1.0, v)) }
                     if let v = ov.refractory, v.isFinite { parsedDesires[idx].refractory = max(0.0, min(1.0, v)) }
                     if let v = ov.streak, v.isFinite { parsedDesires[idx].streak = max(0, Int(v.rounded())) }
+                    if let v = ov.varErr, v.isFinite { parsedDesires[idx].varErr = max(0.0, v) }
+                    if let v = ov.nObs, v.isFinite { parsedDesires[idx].nObs = max(0, Int(v.rounded())) }
                 }
             }
         }
@@ -5453,7 +5475,9 @@ public struct ConativeDesireState: Codable, Equatable, Sendable {
                 lpEMA: d.lpEMA,
                 boredom: d.boredom,
                 refractory: d.refractory,
-                streak: Double(max(0, d.streak))
+                streak: Double(max(0, d.streak)),
+                varErr: d.varErr.isFinite ? max(0.0, d.varErr) : 0.0,
+                nObs: Double(max(0, d.nObs))
             )
         }
         if !metaMap.isEmpty {
@@ -8879,12 +8903,17 @@ extension LivingMind {
 
     private static func unsentThoughtID(topic: String, tsZ: String) -> String {
         let raw = "\(topic)|\(tsZ)"
+        #if canImport(CryptoKit)
+        let digest = SHA256.hash(data: Data(raw.utf8))
+        return digest.prefix(6).map { String(format: "%02x", $0) }.joined()
+        #else
         var h: UInt64 = 14695981039346656037
         for b in raw.utf8 {
             h ^= UInt64(b)
             h &*= 1099511628211
         }
         return String(format: "%012llx", h & 0x0000_FFFF_FFFF_FFFF)
+        #endif
     }
 
     private static func normalizeUnsentEntry(_ raw: [String: Any]) -> [String: Any]? {
@@ -8963,13 +8992,85 @@ extension LivingMind {
         return raw
     }
 
-    public static func saveUnsentThoughts(_ queue: [[String: Any]], into payload: inout [String: Any], act247: ACT247Controller? = nil) {
+    public static func saveUnsentThoughts(_ queue: [[String: Any]], into payload: inout [String: Any], act247: ACT247Controller? = nil, now: Date = Date()) {
         var lm = (payload["living_mind_state"] as? [String: Any]) ?? [:]
-        lm["unsent_thoughts"] = Array(queue.suffix(unsentThoughtsCap))
+        lm["unsent_thoughts"] = pruneUnsentQueue(queue, now: now, cap: unsentThoughtsCap).0
         if let ctrl = act247 {
             lm[act247VaultKey] = ctrl.toDict()
         }
         payload["living_mind_state"] = lm
+    }
+
+    private static func stripUntrustedDelimiters(_ text: String) -> String {
+        let noOpen = text.replacingOccurrences(of: "<<<[^>]{1,64}>>>", with: " ", options: .regularExpression)
+        return noOpen.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+
+    private static func extractSubstantiveSentences(_ text: String, maxSentences: Int = 2, maxChars: Int = 240) -> String {
+        let planPrefixes = ["let me ", "i should ", "i will ", "first, ", "next, ", "step ", "hmm", "wait,"]
+        let cleaned = stripUntrustedDelimiters(text)
+        guard !cleaned.isEmpty else { return "" }
+        let pieces = cleaned.split { $0 == "." || $0 == "!" || $0 == "?" || $0 == "\n" }
+        var kept: [String] = []
+        for raw in pieces {
+            let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard s.count >= 16 else { continue }
+            let low = s.lowercased()
+            if planPrefixes.contains(where: { low.hasPrefix($0) }) { continue }
+            if MemoryStore.containsInternalOpinionMetaLeak(s) { continue }
+            kept.append(s)
+        }
+        guard !kept.isEmpty else { return "" }
+        let joined = kept.suffix(max(1, maxSentences)).joined(separator: ". ")
+        return excerpt(joined, limit: maxChars)
+    }
+
+    private static func firstCleanFinding(_ excerpts: [String], maxChars: Int = 240) -> String {
+        let errorPrefixes = [
+            "error:", "no results", "no offline archive", "http 4", "http 5",
+            "timeout", "failed to", "unable to", "no matching",
+        ]
+        for raw in excerpts {
+            let s = stripUntrustedDelimiters(raw)
+            guard s.count >= 16 else { continue }
+            let low = s.lowercased()
+            if errorPrefixes.contains(where: { low.hasPrefix($0) }) { continue }
+            if MemoryStore.containsInternalOpinionMetaLeak(s) { continue }
+            return excerpt(s, limit: maxChars)
+        }
+        return ""
+    }
+
+    /// Formats Desktop-parity idle_log receipt ("Looked up '<topic>': ... | Takeaway:/Finding: ... [src: ...]").
+    public static func formatIdleReceipt(
+        topic: String,
+        sourceExcerpts: [String] = [],
+        thought: String = "",
+        reply: String = "",
+        citeTag: String = "inner_reflection"
+    ) -> String? {
+        let cleanTopic = String(topic.replacingOccurrences(of: "'", with: "").split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(120))
+        guard !cleanTopic.isEmpty else { return nil }
+        let cleanCite = citeTag.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "inner_reflection" : String(citeTag.prefix(400))
+        let cleanReply = stripUntrustedDelimiters(reply)
+        if !cleanReply.isEmpty {
+            let body = excerpt(cleanReply, limit: 360)
+            let takeaway = extractSubstantiveSentences(cleanReply, maxSentences: 2, maxChars: 220)
+            let tail = takeaway.isEmpty ? body : takeaway
+            return "Looked up '\(cleanTopic)': \(body) | Takeaway: \(tail) [src: \(cleanCite)]"
+        }
+        let cleanThought = thought.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleanThought.count >= 60 {
+            let takeaway = extractSubstantiveSentences(cleanThought, maxSentences: 2, maxChars: 240)
+            if !takeaway.isEmpty {
+                return "Looked up '\(cleanTopic)': \(takeaway) | Takeaway: \(takeaway) [src: \(cleanCite)]"
+            }
+        }
+        let finding = firstCleanFinding(sourceExcerpts, maxChars: 240)
+        if !finding.isEmpty {
+            return "Looked up '\(cleanTopic)': \(finding) | Finding: \(finding) [src: \(cleanCite)]"
+        }
+        return nil
     }
 
     public static func enqueueUnsentThought(
@@ -9368,16 +9469,24 @@ public struct ACT247Controller: Sendable {
             - backoffCost
             - 0.30 * Self.clamp01(aversion)
         let sayPassesUnified = (unifiedEFE.scores["say"] ?? -1.0) >= (unifiedEFE.scores["silent_observe"] ?? 0.0)
+        let wanderScore = unifiedEFE.scores["wander"] ?? -1.0
+        let sayScore = unifiedEFE.scores["say"] ?? -1.0
+        let preferWander = (unansweredStreak >= 1) || ((wanderScore > sayScore + 1e-6) && lastAction != "wander")
 
-        if efeSpeak >= 0.74 && sayPassesUnified && recentN < maxInitiationsPer24H && cooldownOK {
+        if !preferWander && efeSpeak >= 0.74 && sayPassesUnified && recentN < maxInitiationsPer24H && cooldownOK {
             initTimesH.append(tVal)
             lastInitH = tVal
             unansweredStreak += 1
             speakInitEvents += 1
             stcTagsSaved += 1
-            lastAction = "initiate_speak"; updatedEpochS = max(0.0, tVal * 3600.0); return ACT247Decision(action: "INITIATE_SPEAK", kTok: 16, loopSteps: 1, efeScore: LivingMind.round3(efeSpeak), nextADO: adoVal)
+            lastAction = "say"; updatedEpochS = max(0.0, tVal * 3600.0); return ACT247Decision(action: "INITIATE_SPEAK", kTok: 16, loopSteps: 1, efeScore: LivingMind.round3(efeSpeak), nextADO: adoVal)
         }
         let recentDMN = recentDMNCount(tH: tVal)
+        if !quietHours && headroomOK && recentDMN < maxDMNPer24H && wanderScore >= (unifiedEFE.scores["silent_observe"] ?? 0.0) && lastAction != "wander" {
+            dmnTimesH.append(tVal)
+            dmnDriftEvents += 1
+            lastAction = "wander"; updatedEpochS = max(0.0, tVal * 3600.0); return ACT247Decision(action: "WANDER", kTok: 12, loopSteps: 1, efeScore: LivingMind.round3(wanderScore), nextADO: adoVal)
+        }
         if Self.clamp01(wanting) >= 0.42 && adoVal < 0.65 && recentDMN < maxDMNPer24H {
             dmnTimesH.append(tVal)
             dmnDriftEvents += 1

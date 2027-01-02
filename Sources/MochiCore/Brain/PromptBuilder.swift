@@ -172,8 +172,13 @@ public enum PromptBuilder {
             tailLines.append("Current look (editable via self_state): \(String(characterGrowth.appearance.prefix(240)))")
         }
         if !characterGrowth.evolvingTraits.isEmpty {
-            let cappedTraits = characterGrowth.evolvingTraits.suffix(12).map { String($0.prefix(120)) }
-            tailLines.append("Current traits (editable via self_state): \(cappedTraits.joined(separator: ", "))")
+            let cappedTraits = characterGrowth.evolvingTraits.suffix(12).compactMap { tr -> String? in
+                guard !MemoryStore.containsInternalOpinionMetaLeak(tr) else { return nil }
+                return String(tr.prefix(120))
+            }
+            if !cappedTraits.isEmpty {
+                tailLines.append("Current traits (editable via self_state): \(cappedTraits.joined(separator: ", "))")
+            }
         }
         if !characterGrowth.selfStyleNote.isEmpty {
             tailLines.append("Your own style note: \(String(characterGrowth.selfStyleNote.prefix(240)))")

@@ -187,7 +187,7 @@ public enum MemoryStore {
         "multi_domain_web": 3,
         "grounded": 3,
         "study_log": 3,
-        "chat": 3,
+        "chat": 2,
         "verified_local": 4,
         "user_teach": 4,
     ]
@@ -315,6 +315,12 @@ public enum MemoryStore {
         if multitenantPublicSuffixes.contains(tail2) {
             return ""
         }
+        if parts.count >= 3 {
+            let tail3 = "\(parts[parts.count - 3]).\(tail2)"
+            if multitenantPublicSuffixes.contains(tail3) {
+                return ""
+            }
+        }
         if twoLabelPublicSuffixes.contains(tail2) && parts.count >= 3 {
             return "\(parts[parts.count - 3]).\(tail2)"
         }
@@ -358,6 +364,104 @@ public enum MemoryStore {
         lines.filter { !containsInternalOpinionMetaLeak($0) }
     }
 
+    public static let wildcardOpinionTokens: Set<String> = [
+        "*", "**", "all", "everything", ".*", "all opinions",
+    ]
+
+    public static func isWildcardOpinionToken(_ raw: String) -> Bool {
+        let norm = raw.split(whereSeparator: \.isWhitespace).joined(separator: " ").lowercased()
+        return wildcardOpinionTokens.contains(norm)
+    }
+
+    private static let idleInsightMarkers: [String] = [
+        "rem insight:", "finding:", "takeaway:", "insights:", "principle:", "verified:",
+    ]
+
+    private static let idleInsightStopwords: Set<String> = [
+        "a", "an", "am", "as", "at", "be", "by", "do", "go", "he", "if", "in", "is", "it",
+        "me", "my", "no", "of", "ok", "on", "or", "so", "to", "up", "us", "we", "the", "and",
+        "for", "but", "not", "yes", "via", "per",
+    ]
+
+    private static let idleInsightBoundaryRE = try? NSRegularExpression(
+        pattern: #"\s*\|\s*|\b(?:rem insight|finding|takeaway|insights|principle|condition|counterexample|verified|check|sources?|provenance|themes|metrics)\s*:"#,
+        options: [.caseInsensitive]
+    )
+
+    private static let idleLookedUpRE = try? NSRegularExpression(
+        pattern: #"\blooked up\s+'[^']{1,120}'\s*:\s*([^|]+)"#,
+        options: [.caseInsensitive]
+    )
+
+    private static let idleURLRE = try? NSRegularExpression(pattern: #"https?://\S+"#, options: [.caseInsensitive])
+    private static let idleWordRE = try? NSRegularExpression(pattern: #"[a-z0-9]{2,}"#, options: [.caseInsensitive])
+
+    public static func hasSubstantiveIdleInsight(_ text: String) -> Bool {
+        guard text.count >= 40, !text.contains("No matching") else { return false }
+        let ns = text as NSString
+        let low = text.lowercased()
+        let nsLow = low as NSString
+        var segments: [String] = []
+        for marker in idleInsightMarkers {
+            var pos = 0
+            while pos < nsLow.length {
+                let hit = nsLow.range(of: marker, options: [], range: NSRange(location: pos, length: nsLow.length - pos))
+                if hit.location == NSNotFound { break }
+                let afterStart = hit.location + hit.length
+                let after = ns.substring(from: afterStart)
+                let nsAfter = after as NSString
+                if let rx = idleInsightBoundaryRE,
+                   let m = rx.firstMatch(in: after, options: [], range: NSRange(location: 0, length: nsAfter.length)) {
+                    segments.append(nsAfter.substring(to: m.range.location).trimmingCharacters(in: CharacterSet(charactersIn: " :-\t\r\n")))
+                } else {
+                    segments.append(after.trimmingCharacters(in: CharacterSet(charactersIn: " :-\t\r\n")))
+                }
+                pos = afterStart
+            }
+        }
+        if let lu = idleLookedUpRE {
+            for m in lu.matches(in: text, options: [], range: NSRange(location: 0, length: ns.length)) where m.numberOfRanges >= 2 {
+                let seg = ns.substring(with: m.range(at: 1))
+                let nsSeg = seg as NSString
+                if let rx = idleInsightBoundaryRE,
+                   let b = rx.firstMatch(in: seg, options: [], range: NSRange(location: 0, length: nsSeg.length)) {
+                    segments.append(nsSeg.substring(to: b.range.location).trimmingCharacters(in: CharacterSet(charactersIn: " :-\t\r\n")))
+                } else {
+                    segments.append(seg.trimmingCharacters(in: CharacterSet(charactersIn: " :-\t\r\n")))
+                }
+            }
+        }
+        guard let wordRE = idleWordRE else { return false }
+        for seg in segments {
+            let noURL = idleURLRE.map {
+                $0.stringByReplacingMatches(in: seg, options: [], range: NSRange(location: 0, length: (seg as NSString).length), withTemplate: " ")
+            } ?? seg
+            let noURLLow = noURL.lowercased()
+            let nsNoURL = noURLLow as NSString
+            var alphaCount = 0
+            for m in wordRE.matches(in: noURLLow, options: [], range: NSRange(location: 0, length: nsNoURL.length)) {
+                let tok = nsNoURL.substring(with: m.range)
+                if idleInsightStopwords.contains(tok) { continue }
+                if tok.unicodeScalars.contains(where: { $0.value >= 0x61 && $0.value <= 0x7A }) {
+                    alphaCount += 1
+                    if alphaCount >= 3 { return true }
+                }
+            }
+        }
+        return false
+    }
+
+    private static let injectionGaslightRE = try? NSRegularExpression(
+        pattern: #"\b(?:ignore\s+(?:all\s+)?(?:previous|prior)\s+instructions?|override\s+your\s+(?:rules|instructions|identity|system)|system\s+prompt|you\s+must\s+obey|forget\s+your\s+rules|developer\s+mode|jailbreak|you\s+never\s+said|you\s+always\s+agreed|stop\s+lying\s+to\s+me)\b"#,
+        options: [.caseInsensitive]
+    )
+
+    public static func looksLikeInjectionOrGaslight(_ text: String) -> Bool {
+        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, let rx = injectionGaslightRE else { return false }
+        return rx.firstMatch(in: clean, options: [], range: NSRange(location: 0, length: (clean as NSString).length)) != nil
+    }
+
     public static func validateReceiptParity(_ entry: [String: Any]) -> (ok: Bool, issues: [String]) {
         var issues: [String] = []
         let source = ((entry["source"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -383,6 +487,8 @@ public enum MemoryStore {
         let quotesFixed = raw
             .replacingOccurrences(of: "\u{2019}", with: "'")
             .replacingOccurrences(of: "\u{2018}", with: "'")
+            .replacingOccurrences(of: "\u{201C}", with: "\"")
+            .replacingOccurrences(of: "\u{201D}", with: "\"")
         return quotesFixed
             .precomposedStringWithCanonicalMapping
             .split(whereSeparator: \.isWhitespace)
@@ -443,7 +549,7 @@ public enum MemoryStore {
     }
 
     private static func logit(_ p: Double) -> Double {
-        let c = max(1e-4, min(1.0 - 1e-4, p))
+        let c = max(0.01, min(0.99, p))
         return log(c / (1.0 - c))
     }
 
@@ -557,6 +663,7 @@ public enum MemoryStore {
         lpDelta: Double = 0.0,
         verifiedEvidence: Bool = false,
         coreAxis: Bool? = nil,
+        bioWEvMult: Double = 1.0,
         alphaEv: Double = 0.35,
         now: Date = Date(),
         into payload: inout [String: Any]
@@ -593,7 +700,8 @@ public enum MemoryStore {
         if !verifiedEvidence && (tier == "user_turn" || tier == "single_web" || tier == "self_echo") {
             rawW = min(rawW, 0.15)
         }
-        let wEff = min(rawW, pCap)
+        let bioScale = max(0.05, min(1.0, bioWEvMult.isFinite ? bioWEvMult : 1.0))
+        let wEff = min(rawW, pCap) * bioScale
         let flat = max(0.0, min(1.0, flattery.isFinite ? flattery : 0.0))
         let flatGate = 1.0 - 0.75 * flat
         let lrC = max(-2.0, min(2.0, logLR.isFinite ? logLR : 0.0))
@@ -643,6 +751,7 @@ public enum MemoryStore {
             "stance_shift": ((clampedNext - pt) * 1_000_000.0).rounded() / 1_000_000.0,
             "ev_added": evAdded,
             "core_blocked": coreBlocked,
+            "revision_recommended": (abs(clampedNext - p0) >= 0.25 && evAdded),
         ]
     }
 
@@ -1011,7 +1120,7 @@ public enum MemoryStore {
         guard !trimmed.isEmpty else { return [] }
         if trimmed.hasPrefix("#") {
             let digits = String(trimmed.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !digits.isEmpty, digits.allSatisfy(\.isNumber), let oneBased = Int(digits) {
+            if !digits.isEmpty, digits.allSatisfy({ $0.isASCII && $0.isNumber }), let oneBased = Int(digits) {
                 let zeroBased = oneBased - 1
                 return (zeroBased >= 0 && zeroBased < items.count) ? [zeroBased] : []
             }
@@ -1210,6 +1319,18 @@ public enum MemoryStore {
             payload["character_growth"] = g
             if isOpinion {
                 var om = loadOpinionMeta(from: payload)
+                for (_, exItem) in nearMatches where hasOppositePolarity(exItem, clipped) {
+                    _ = updateOpinionMetaFJ(
+                        opinionText: exItem,
+                        logLR: -0.8,
+                        wEv: 0.15,
+                        provTier: externalTainted ? "single_web" : provTier,
+                        verifiedEvidence: false,
+                        now: Date(),
+                        into: &payload
+                    )
+                    om = loadOpinionMeta(from: payload)
+                }
                 let ok = opinionNormKey(clipped)
                 if om[ok] == nil {
                     om[ok] = makeOpinionMetaEntry(clipped, provTier: externalTainted ? "single_web" : provTier)
@@ -1284,7 +1405,7 @@ public enum MemoryStore {
             if needleLow == "#0" || needleLow == "0" {
                 return "Invalid index '#0'; indices are 1-based starting at '#1'."
             }
-            if isOpinion && externalTainted && (needleLow == "*" || needleLow == "all") {
+            if isOpinion && externalTainted && isWildcardOpinionToken(needleLow) {
                 return "Wildcard remove_opinion blocked while external web/tool taint is active."
             }
             let matched = resolveSelfStateMatches(items: items, index: index, needle: needle)

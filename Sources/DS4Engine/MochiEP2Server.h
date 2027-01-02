@@ -19,6 +19,9 @@ int32_t mochi_ep2_set_bind_mode(int32_t allow_lan);
 // Configure the active model shard directory for live MTLIO micro-benchmarks.
 int32_t mochi_ep2_set_model_dir(const char * dir_path);
 
+// Clear the active model shard directory so stale paths are never reused after unload.
+void mochi_ep2_clear_model_dir(void);
+
 // Load and validate a Q4EP v1 packed expert set into shared MTLBuffer slabs (<= 19 slabs).
 // Closes all pack file descriptors before returning so serve loop executes with zero flash I/O.
 int32_t mochi_ep2_load_q4_pack(const char * pack_dir, int32_t verify_sha);
@@ -41,6 +44,14 @@ void mochi_ep2_server_stop(void);
 
 // Returns 1 if an authenticated EP=2 laptop peer is currently connected.
 int32_t mochi_ep2_is_connected(void);
+
+// Rebind TCP listen and UDP sockets onto bind_ip_or_null (or last configured IP if NULL)
+// without unloading resident Q4EP Metal slabs. Returns 0 if queued, negative errno on error.
+int32_t mochi_ep2_server_rebind_sockets(const char * bind_ip_or_null);
+
+// Monotonic counters for completed socket rebinds and failed rebind attempts.
+uint64_t mochi_ep2_rebind_count(void);
+uint64_t mochi_ep2_rebind_errs(void);
 
 #ifdef __cplusplus
 }

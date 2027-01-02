@@ -47,7 +47,14 @@ static const uint16_t MOCHI_EP2_QWEN4_FF_DIM     = 512;
 #define MOCHI_EP2_CAP_Q4_ACT        0x20u
 #define MOCHI_EP2_CAP_HITMASK64     0x40u
 #define MOCHI_EP2_CAP_REQ_FRAG      0x80u
-#define MOCHI_EP2_CORE_CAPS         0xFFu
+#define MOCHI_EP2_CORE_CAPS         0xCFu  /* 0xFFu & ~(Q4_OUT | Q4_ACT) */
+#ifdef __cplusplus
+static_assert(MOCHI_EP2_CORE_CAPS == (0xFFu & ~(MOCHI_EP2_CAP_Q4_OUT | MOCHI_EP2_CAP_Q4_ACT)), "MOCHI_EP2_CORE_CAPS must equal 0xCFu");
+static_assert((MOCHI_EP2_CORE_CAPS & (MOCHI_EP2_CAP_Q4_OUT | MOCHI_EP2_CAP_Q4_ACT)) == 0u, "Q4_A/O cap bits must stay cleared");
+#else
+_Static_assert(MOCHI_EP2_CORE_CAPS == (0xFFu & ~(MOCHI_EP2_CAP_Q4_OUT | MOCHI_EP2_CAP_Q4_ACT)), "MOCHI_EP2_CORE_CAPS must equal 0xCFu");
+_Static_assert((MOCHI_EP2_CORE_CAPS & (MOCHI_EP2_CAP_Q4_OUT | MOCHI_EP2_CAP_Q4_ACT)) == 0u, "Q4_A/O cap bits must stay cleared");
+#endif
 #define MOCHI_EP2_CAP2_RSP_FRAG     0x01u
 #define MOCHI_EP2_CAP2_SEQ_DEDUP    0x02u
 

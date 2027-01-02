@@ -913,7 +913,8 @@ public final class MochiEngine: @unchecked Sendable {
         }
         let effectiveAvailMiB = min(availMiB, capMiB)
         let capNeed = max(0, (currentCacheMiB + requestedIncomingMiB) - maxCacheMiB)
-        let warnNeed = effectiveAvailMiB < soloWarnAvailMiB ? max(0, soloWarnAvailMiB - effectiveAvailMiB) : 0
+        let warnAvailMiB = (qwen4Active || miniCPM5Active) ? minSafeMiB : soloWarnAvailMiB
+        let warnNeed = effectiveAvailMiB < warnAvailMiB ? max(0, warnAvailMiB - effectiveAvailMiB) : 0
         let thermNeed = (currentCacheMiB * Self.thermalEvictPct(for: thermalState)) / 100
         let evictMiB = min(currentCacheMiB, max(capNeed, max(warnNeed, thermNeed)))
         let reusedMiB = min(requestedIncomingMiB, reusablePoolMiB)
@@ -1161,20 +1162,20 @@ public final class MochiEngine: @unchecked Sendable {
                     cont.resume(throwing: MochiEngineError.notLoaded)
                     return
                 }
+                let resolvedGGUFURL = Self.resolveGGUFEntry(in: modelDir)
+                if resolvedGGUFURL != nil &&
+                    MochiSolo763BMetalStreamer.pollLiveThermalState() == .critical {
+                    cont.resume(throwing: MochiEngineError.thermalCritical)
+                    return
+                }
                 self.closeSyncInternal()
                 self.configureEnvironment(modelDir: modelDir, cacheMB: cacheMB, systemPrompt: systemPrompt)
-                if let ggufURL = Self.resolveGGUFEntry(in: modelDir) {
+                if let ggufURL = resolvedGGUFURL {
                     let isMiniCPM5 = Self.isMiniCPM5Model(path: ggufURL.path) || Self.isMiniCPM5Model(path: modelDir.path)
                     let isQwen4 = !isMiniCPM5 && (Self.isQwen4Model(in: modelDir) || Self.isQwen4Model(path: ggufURL.path))
                     let hasNativeMTP = isQwen4 && Self.hasNativeMTP(in: modelDir)
                     let hasDFlash2 = isQwen4 && !hasNativeMTP && Self.hasDFlash2(in: modelDir)
                     let effCtx = isQwen4 ? Self.qwen4ContextLimit : (isMiniCPM5 ? 32_768 : Self.contextLimit)
-                    let liveThermal = MochiSolo763BMetalStreamer.pollLiveThermalState()
-                    if liveThermal == .critical {
-                        cont.resume(throwing: MochiEngineError.thermalCritical)
-                        return
-                    }
-                    _ = modelDir.path.withCString { dirPtr in mochi_ep2_set_model_dir(dirPtr) }
                     // ds4_open() configures the bounded staging ring before calling mochi_mtlio_init(),
                     // avoiding the redundant 8 x 4 MiB = 32 MiB cold-start allocation spike.
                     let effKVMode: MiniCPM5KVMode = .tail2Q8Q4
@@ -1215,6 +1216,7 @@ public final class MochiEngine: @unchecked Sendable {
                         cont.resume(throwing: MochiEngineError.loadFailed(err.isEmpty ? "DS4OpenFailed" : err))
                         return
                     }
+                    _ = modelDir.path.withCString { dirPtr in mochi_ep2_set_model_dir(dirPtr) }
                     self.ds4Session = ds
                     self.loadedContextLimit = effCtx
                     self.loadedLock.withLock { $0 = true }
@@ -1807,6 +1809,7 @@ public final class MochiEngine: @unchecked Sendable {
             lastKnownContextTokens = 0
             tf_qwen4_close(s)
         }
+        mochi_ep2_clear_model_dir()
     }
 
     private static func cError(_ errTuple: inout (CChar, CChar, CChar, CChar, CChar, CChar, CChar, CChar,

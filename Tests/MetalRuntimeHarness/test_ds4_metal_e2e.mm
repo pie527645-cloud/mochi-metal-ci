@@ -874,7 +874,9 @@ static void test_q4_ep2_gpu_and_wire_smoke(const std::string & fix_dir) {
                     "test7 hello ack invalid");
     MochiEP2HelloAck hack{};
     std::memcpy(&hack, ap.data(), sizeof(hack));
-    require_or_fail(hack.hot_cache_slots == recs.size() && hack.reserved[0] == MOCHI_EP2_CORE_CAPS &&
+    require_or_fail(hack.hot_cache_slots == recs.size() && hack.reserved[0] == 0xCFu &&
+                    hack.reserved[0] == MOCHI_EP2_CORE_CAPS &&
+                    (hack.reserved[0] & (MOCHI_EP2_CAP_Q4_OUT | MOCHI_EP2_CAP_Q4_ACT)) == 0u &&
                     hack.reserved[1] == (MOCHI_EP2_CAP2_RSP_FRAG | MOCHI_EP2_CAP2_SEQ_DEDUP),
                     "test7 hello ack caps/slots mismatch");
     uint8_t ack_in[9 + 32], exp_ack[32];

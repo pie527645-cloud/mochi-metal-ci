@@ -9,6 +9,7 @@
 #import <sys/stat.h>
 #import <unistd.h>
 #include <dispatch/dispatch.h>
+#include <CommonCrypto/CommonDigest.h>
 #if TARGET_OS_IPHONE
 #import <os/proc.h>
 #endif
@@ -19,6 +20,8 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
+#include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -149,6 +152,13 @@ struct AsyncTicket {
     std::vector<BoundOp> bound;
 };
 
+struct FileIdentity {
+    dev_t dev = 0;
+    ino_t ino = 0;
+    uint64_t size = 0;
+    bool valid = false;
+};
+
 struct MTLIOState {
     std::mutex mu;
     bool initialized = false;
@@ -162,7 +172,9 @@ struct MTLIOState {
     id lowPrefetchQueue = nil;
     std::unordered_map<std::string, id> handles;
     std::unordered_map<std::string, uint64_t> fileSizes;
+    std::unordered_map<std::string, FileIdentity> handleMeta;
     std::unordered_map<std::string, int> nocacheFds;
+    std::unordered_map<std::string, FileIdentity> nocacheMeta;
     std::vector<id<MTLBuffer>> stagingPool;
     std::vector<bool> slotBusy;
     std::vector<PrefetchEntry> prefetchRing;
@@ -177,6 +189,9 @@ struct MTLIOState {
     std::atomic<uint32_t> inflightCBs{0};
     std::atomic<uint32_t> inflightPrefetchCBs{0};
     bool spOpen = false;
+    bool spClosing = false;
+    uint32_t spActiveCalls = 0;
+    std::condition_variable spCallsCV;
     bool spUseNoCache = false;
     std::string spPath;
     int spFd = -1;
@@ -291,7 +306,8 @@ void apply_env_ring_config(MTLIOState & s) {
     size_t slotB = kDefaultStagingSlotBytes;
     size_t slotKiB = 0;
     if (parse_env_size("MOCHI_MTLIO_SLOT_KIB", &slotKiB) && slotKiB > 0) {
-        slotB = std::clamp<size_t>(slotKiB * 1024, kMinStagingSlotBytes, kMaxStagingSlotBytes);
+        const size_t clampedKiB = (slotKiB > (kMaxStagingSlotBytes / 1024)) ? (kMaxStagingSlotBytes / 1024) : slotKiB;
+        slotB = std::clamp<size_t>(clampedKiB * 1024, kMinStagingSlotBytes, kMaxStagingSlotBytes);
         slotB = (slotB + kPageAlign - 1) & ~(kPageAlign - 1);
     }
     const size_t maxDepthForCap = std::max<size_t>(kMinStagingSlots, kMaxTotalRingBytes / slotB);
@@ -359,15 +375,24 @@ uint8_t current_thermal_u8() {
 }
 
 id get_or_open_io_handle(MTLIOState & s, const std::string & path, uint64_t * out_size = nullptr) {
+    struct stat st{};
+    const bool statOk = (stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0);
     auto it = s.handles.find(path);
     if (it != s.handles.end()) {
-        if (out_size) {
-            auto sit = s.fileSizes.find(path);
-            *out_size = (sit != s.fileSizes.end()) ? sit->second : 0;
+        auto mit = s.handleMeta.find(path);
+        const bool match = statOk && mit != s.handleMeta.end() && mit->second.valid &&
+            mit->second.dev == st.st_dev &&
+            mit->second.ino == st.st_ino &&
+            mit->second.size == static_cast<uint64_t>(st.st_size);
+        if (match) {
+            if (out_size) *out_size = mit->second.size;
+            return it->second;
         }
-        return it->second;
+        s.handles.erase(it);
+        s.fileSizes.erase(path);
+        if (mit != s.handleMeta.end()) s.handleMeta.erase(mit);
     }
-    if (!s.device || !s.ioQueue) {
+    if (!statOk || !s.device || !s.ioQueue) {
         return nil;
     }
 #if !TARGET_OS_SIMULATOR
@@ -380,13 +405,10 @@ id get_or_open_io_handle(MTLIOState & s, const std::string & path, uint64_t * ou
             if (!h || err != nil) {
                 return nil;
             }
-            uint64_t fsz = 0;
-            struct stat st{};
-            if (stat(path.c_str(), &st) == 0 && st.st_size > 0) {
-                fsz = static_cast<uint64_t>(st.st_size);
-            }
+            const uint64_t fsz = static_cast<uint64_t>(st.st_size);
             s.handles.emplace(path, h);
             s.fileSizes.emplace(path, fsz);
+            s.handleMeta[path] = FileIdentity{st.st_dev, st.st_ino, fsz, true};
             if (out_size) *out_size = fsz;
             return h;
         }
@@ -396,16 +418,43 @@ id get_or_open_io_handle(MTLIOState & s, const std::string & path, uint64_t * ou
 }
 
 int get_or_open_nocache_fd(MTLIOState & s, const std::string & path) {
+    struct stat st{};
+    const bool statOk = (stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0);
     auto it = s.nocacheFds.find(path);
     if (it != s.nocacheFds.end()) {
-        return it->second;
+        auto mit = s.nocacheMeta.find(path);
+        const bool match = statOk && mit != s.nocacheMeta.end() && mit->second.valid &&
+            mit->second.dev == st.st_dev &&
+            mit->second.ino == st.st_ino &&
+            mit->second.size == static_cast<uint64_t>(st.st_size);
+        if (match) {
+            return it->second;
+        }
+        if (it->second >= 0) close(it->second);
+        s.nocacheFds.erase(it);
+        if (mit != s.nocacheMeta.end()) s.nocacheMeta.erase(mit);
     }
-    int fd = open(path.c_str(), O_RDONLY);
-    if (fd >= 0) {
-        fcntl(fd, F_NOCACHE, 1);
-        fcntl(fd, F_RDAHEAD, 0);
-        s.nocacheFds.emplace(path, fd);
+    if (!statOk) {
+        return -1;
     }
+    int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) {
+        return -1;
+    }
+    struct stat fst{};
+    if (fstat(fd, &fst) != 0 || !S_ISREG(fst.st_mode) || fst.st_size <= 0 ||
+        fst.st_dev != st.st_dev || fst.st_ino != st.st_ino) {
+        close(fd);
+        return -1;
+    }
+    if (fcntl(fd, F_NOCACHE, 1) != 0) {
+        std::fprintf(stderr, "[mochi-mtlio] warn: F_NOCACHE failed (errno=%d)\n", errno);
+    }
+    if (fcntl(fd, F_RDAHEAD, 0) != 0) {
+        std::fprintf(stderr, "[mochi-mtlio] warn: F_RDAHEAD failed (errno=%d)\n", errno);
+    }
+    s.nocacheFds.emplace(path, fd);
+    s.nocacheMeta[path] = FileIdentity{fst.st_dev, fst.st_ino, static_cast<uint64_t>(fst.st_size), true};
     return fd;
 }
 
@@ -424,7 +473,12 @@ bool align_extent_4k(
     const uint64_t mask = static_cast<uint64_t>(kPageAlign) - 1ULL;
     const uint64_t aoff = file_offset & ~mask;
     const size_t head = static_cast<size_t>(file_offset - aoff);
-    uint64_t alen = (static_cast<uint64_t>(head) + static_cast<uint64_t>(nbytes) + mask) & ~mask;
+    const uint64_t headU = static_cast<uint64_t>(head);
+    const uint64_t nbytesU = static_cast<uint64_t>(nbytes);
+    if (headU > UINT64_MAX - nbytesU || (headU + nbytesU) > UINT64_MAX - mask) {
+        return false;
+    }
+    uint64_t alen = (headU + nbytesU + mask) & ~mask;
     if (file_size > 0 && aoff + alen > file_size) {
         alen = file_size - aoff;
     }
@@ -476,6 +530,10 @@ int32_t pread_all_fd(int fd, uint64_t off, void * dst, size_t nbytes) {
     uint8_t * out = static_cast<uint8_t *>(dst);
     size_t got = 0;
     while (got < nbytes) {
+        if (off > static_cast<uint64_t>(INT64_MAX) - got) {
+            errno = EOVERFLOW;
+            return -2;
+        }
         ssize_t r = pread(fd, out + got, nbytes - got, static_cast<off_t>(off + got));
         if (r > 0) {
             got += static_cast<size_t>(r);
@@ -502,8 +560,51 @@ bool validate_q4sp_header_and_table(const Q4SPHeader & hdr, const uint32_t * tab
         if (sl >= kQ4SPTableEntries || seen[sl]) return false;
         seen[sl] = 1;
     }
+    // Fail-closed SHA-256 verification over raw LE slot_table[0..10239] (offsets [96, 41056)).
+    static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "Q4SP table_sha256 assumes little-endian host");
+    static_assert(CC_SHA256_DIGEST_LENGTH == 32, "SHA-256 digest must be 32 bytes");
+    bool any_nonzero = false;
+    for (size_t i = 0; i < sizeof(hdr.table_sha256); ++i) {
+        if (hdr.table_sha256[i] != 0) {
+            any_nonzero = true;
+            break;
+        }
+    }
+    if (!any_nonzero) return false;
+    uint8_t digest[CC_SHA256_DIGEST_LENGTH] = {};
+    CC_SHA256(table, static_cast<CC_LONG>(kQ4SPTableEntries * sizeof(uint32_t)), digest);
+    uint8_t diff = 0;
+    for (size_t i = 0; i < CC_SHA256_DIGEST_LENGTH; ++i) {
+        diff |= static_cast<uint8_t>(digest[i] ^ hdr.table_sha256[i]);
+    }
+    if (diff != 0) return false;
     return true;
 }
+
+struct SuperpackCallGuard {
+    bool entered = false;
+    SuperpackCallGuard() {
+        MTLIOState & s = state();
+        std::lock_guard<std::mutex> lk(s.mu);
+        if (s.spOpen && !s.spClosing && s.spFd >= 0 && s.spSlotTable.size() == kQ4SPTableEntries) {
+            s.spActiveCalls++;
+            entered = true;
+        }
+    }
+    ~SuperpackCallGuard() {
+        if (!entered) return;
+        MTLIOState & s = state();
+        bool notify = false;
+        {
+            std::lock_guard<std::mutex> lk(s.mu);
+            if (s.spActiveCalls > 0) s.spActiveCalls--;
+            notify = (s.spActiveCalls == 0);
+        }
+        if (notify) s.spCallsCV.notify_all();
+    }
+    SuperpackCallGuard(const SuperpackCallGuard &) = delete;
+    SuperpackCallGuard & operator=(const SuperpackCallGuard &) = delete;
+};
 
 int32_t pread_nocache_fallback(const char * path, uint64_t off, void * dst, size_t nbytes) {
     int fd = -1;
@@ -518,6 +619,10 @@ int32_t pread_nocache_fallback(const char * path, uint64_t off, void * dst, size
     uint8_t * out = static_cast<uint8_t *>(dst);
     size_t got = 0;
     while (got < nbytes) {
+        if (off > static_cast<uint64_t>(INT64_MAX) - got) {
+            errno = EOVERFLOW;
+            return -2;
+        }
         ssize_t r = pread(fd, out + got, nbytes - got, static_cast<off_t>(off + got));
         if (r > 0) {
             got += static_cast<size_t>(r);
@@ -650,8 +755,15 @@ int32_t mochi_mtlio_configure_ring_ex(uint32_t ring_depth, uint32_t reserve_sync
     if (reserve_sync_slots > maxReserve) {
         return -1;
     }
+    ActiveCallGuard callGuard;
+    if (!callGuard.entered) {
+        return -2;
+    }
     MTLIOState & s = state();
     std::lock_guard<std::mutex> lk(s.mu);
+    if (s.shuttingDown || s.activeCalls > 1) {
+        return -3;
+    }
     for (int32_t i = 0; i < kMaxAsyncTickets; ++i) {
         if (s.tickets[i].active) return -3;
     }
@@ -1884,11 +1996,28 @@ int32_t mochi_mtlio_bench_random_237m(
             NSArray<NSString *> * items = [NSFileManager.defaultManager contentsOfDirectoryAtPath:dirStr error:nil];
             struct ShardInfo { std::string path; uint64_t size; id<MTLIOFileHandle> handle; };
             std::vector<ShardInfo> shards;
+#if TARGET_OS_IPHONE
+            {
+                uint32_t availMiB = 0, footMiB = 0;
+                uint8_t therm = 0;
+                mochi_mtlio_snapshot_telemetry(&availMiB, &footMiB, &therm);
+                const uint32_t estMiB = static_cast<uint32_t>(
+                    (static_cast<uint64_t>(std::min<uint32_t>(effQD, 24)) * static_cast<uint64_t>(kBenchChunkBytes) + (1024ULL * 1024ULL - 1ULL)) /
+                    (1024ULL * 1024ULL)
+                );
+                if (availMiB < estMiB + 240u) {
+                    out->avail_jetsam_mib = availMiB;
+                    out->phys_footprint_mib = footMiB;
+                    out->thermal_state = therm;
+                    return -6;
+                }
+            }
+#endif
             for (NSString * fn in items) {
                 if (![fn.lowercaseString hasSuffix:@".gguf"]) continue;
                 NSString * full = [dirStr stringByAppendingPathComponent:fn];
                 struct stat st{};
-                if (stat(full.UTF8String, &st) == 0 && static_cast<uint64_t>(st.st_size) > (1ULL << 30)) {
+                if (stat(full.UTF8String, &st) == 0 && S_ISREG(st.st_mode) && static_cast<uint64_t>(st.st_size) > (1ULL << 30)) {
                     id<MTLIOFileHandle> h = nil;
                     {
                         std::lock_guard<std::mutex> lk(s.mu);
@@ -2012,11 +2141,28 @@ int32_t mochi_mtlio_bench_qwen4_io(
             std::vector<ShardInfo> shards;
             std::string fallbackPath;
             uint64_t fallbackSize = 0;
+#if TARGET_OS_IPHONE
+            {
+                uint32_t availMiB = 0, footMiB = 0;
+                uint8_t therm = 0;
+                mochi_mtlio_snapshot_telemetry(&availMiB, &footMiB, &therm);
+                const uint32_t estMiB = static_cast<uint32_t>(
+                    (static_cast<uint64_t>(effQD) * static_cast<uint64_t>(kQwen4ContigBytes) + (1024ULL * 1024ULL - 1ULL)) /
+                    (1024ULL * 1024ULL)
+                );
+                if (availMiB < estMiB + 240u) {
+                    out->avail_jetsam_mib = availMiB;
+                    out->phys_footprint_mib = footMiB;
+                    out->thermal_state = therm;
+                    return -6;
+                }
+            }
+#endif
             for (NSString * fn in items) {
                 if (![fn.lowercaseString hasSuffix:@".gguf"]) continue;
                 NSString * full = [dirStr stringByAppendingPathComponent:fn];
                 struct stat st{};
-                if (stat(full.UTF8String, &st) != 0 || st.st_size <= 0) continue;
+                if (stat(full.UTF8String, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) continue;
                 const uint64_t fsz = static_cast<uint64_t>(st.st_size);
                 if (fsz > (1ULL << 30)) {
                     id<MTLIOFileHandle> h = nil;
@@ -2151,7 +2297,7 @@ int32_t mochi_mtlio_superpack_open(const char * superpack_path, uint8_t use_noca
     }
     (void)mochi_mtlio_init();
 
-    int fd = open(superpack_path, O_RDONLY);
+    int fd = open(superpack_path, O_RDONLY | O_NOFOLLOW);
     if (fd < 0) {
         return -3;
     }
@@ -2172,25 +2318,23 @@ int32_t mochi_mtlio_superpack_open(const char * superpack_path, uint8_t use_noca
         return -5;
     }
 
-    int oldFd = -1;
-    std::string oldPath;
+    bool busy = false;
     {
         MTLIOState & s = state();
         std::lock_guard<std::mutex> lk(s.mu);
-        oldFd = s.spFd;
-        oldPath = std::move(s.spPath);
-        s.spFd = fd;
-        s.spPath = superpack_path;
-        s.spSlotTable = std::move(table);
-        s.spUseNoCache = (use_nocache_pread != 0);
-        s.spOpen = true;
-        if (!oldPath.empty() && oldPath != s.spPath) {
-            s.handles.erase(oldPath);
-            s.fileSizes.erase(oldPath);
+        if (s.spClosing || s.spOpen) {
+            busy = true;
+        } else {
+            s.spFd = fd;
+            s.spPath = superpack_path;
+            s.spSlotTable = std::move(table);
+            s.spUseNoCache = (use_nocache_pread != 0);
+            s.spOpen = true;
         }
     }
-    if (oldFd >= 0) {
-        close(oldFd);
+    if (busy) {
+        close(fd);
+        return -6;
     }
     return 0;
 }
@@ -2198,7 +2342,7 @@ int32_t mochi_mtlio_superpack_open(const char * superpack_path, uint8_t use_noca
 int32_t mochi_mtlio_superpack_is_ready(void) {
     MTLIOState & s = state();
     std::lock_guard<std::mutex> lk(s.mu);
-    return (s.spOpen && s.spFd >= 0 && s.spSlotTable.size() == kQ4SPTableEntries) ? 1 : 0;
+    return (s.spOpen && !s.spClosing && s.spFd >= 0 && s.spSlotTable.size() == kQ4SPTableEntries) ? 1 : 0;
 }
 
 int32_t mochi_mtlio_superpack_read_experts(
@@ -2207,12 +2351,16 @@ int32_t mochi_mtlio_superpack_read_experts(
     void * const * dsts,
     int32_t count
 ) {
-    if (!layers || !experts || !dsts || count <= 0) {
+    if (!layers || !experts || !dsts || count <= 0 || count > static_cast<int32_t>(kQ4SPTableEntries)) {
         return -1;
     }
     ActiveCallGuard callGuard;
     if (!callGuard.entered) {
         return -2;
+    }
+    SuperpackCallGuard spGuard;
+    if (!spGuard.entered) {
+        return -3;
     }
     struct SPReq {
         uint64_t off;
@@ -2226,7 +2374,7 @@ int32_t mochi_mtlio_superpack_read_experts(
     {
         MTLIOState & s = state();
         std::lock_guard<std::mutex> lk(s.mu);
-        if (!s.spOpen || s.spFd < 0 || s.spSlotTable.size() != kQ4SPTableEntries) {
+        if (!s.spOpen || s.spClosing || s.spFd < 0 || s.spSlotTable.size() != kQ4SPTableEntries) {
             return -3;
         }
         spPath = s.spPath;
@@ -2288,27 +2436,142 @@ int32_t mochi_mtlio_superpack_read_experts(
     return mochi_mtlio_read_batch(paths.data(), offs.data(), outDsts.data(), lens.data(), static_cast<int32_t>(reqs.size()));
 }
 
-void mochi_mtlio_superpack_close(void) {
-    int oldFd = -1;
-    std::string oldPath;
+int32_t mochi_mtlio_superpack_read_experts_scatter(
+    const int32_t * layers,
+    const int32_t * experts,
+    void * const * dst_gates,
+    void * const * dst_ups,
+    void * const * dst_downs,
+    int32_t count
+) {
+    if (!layers || !experts || !dst_gates || !dst_ups || !dst_downs || count <= 0 || count > static_cast<int32_t>(kQ4SPTableEntries)) {
+        return -1;
+    }
+    ActiveCallGuard callGuard;
+    if (!callGuard.entered) {
+        return -2;
+    }
+    SuperpackCallGuard spGuard;
+    if (!spGuard.entered) {
+        return -3;
+    }
+    struct SPScatterReq {
+        uint64_t off;
+        void * dst_gate;
+        void * dst_up;
+        void * dst_down;
+    };
+    std::vector<SPScatterReq> reqs;
+    reqs.reserve(static_cast<size_t>(count));
+    std::string spPath;
+    int spFd = -1;
+    bool useNoCache = false;
     {
         MTLIOState & s = state();
         std::lock_guard<std::mutex> lk(s.mu);
+        if (!s.spOpen || s.spClosing || s.spFd < 0 || s.spSlotTable.size() != kQ4SPTableEntries) {
+            return -3;
+        }
+        spPath = s.spPath;
+        spFd = s.spFd;
+        useNoCache = s.spUseNoCache;
+        for (int32_t i = 0; i < count; ++i) {
+            const int32_t l = layers[i];
+            const int32_t e = experts[i];
+            if (l < 0 || static_cast<uint32_t>(l) >= kQ4SPLayers ||
+                e < 0 || static_cast<uint32_t>(e) >= kQ4SPExperts ||
+                !dst_gates[i] || !dst_ups[i] || !dst_downs[i]) {
+                return -1;
+            }
+            const uint32_t sl = s.spSlotTable[static_cast<size_t>(l) * kQ4SPExperts + static_cast<size_t>(e)];
+            const uint64_t off = static_cast<uint64_t>(kQ4SPHeaderBytes) +
+                                 static_cast<uint64_t>(sl) * static_cast<uint64_t>(kQ4SPSlotStride);
+            reqs.push_back({off, dst_gates[i], dst_ups[i], dst_downs[i]});
+        }
+    }
+    std::sort(reqs.begin(), reqs.end(), [](const SPScatterReq & a, const SPScatterReq & b) {
+        return a.off < b.off;
+    });
+    const uint64_t upOff = static_cast<uint64_t>(kQ4SPGateBytes);
+    const uint64_t downOff = upOff + static_cast<uint64_t>(kQ4SPUpBytes);
+    if (useNoCache || current_thermal_u8() >= 3) {
+        const size_t n = reqs.size();
+        const size_t workers = std::min<size_t>(n, 8);
+        std::atomic<int32_t> firstErr{0};
+        if (workers <= 1) {
+            for (const auto & r : reqs) {
+                int32_t rc = pread_all_fd(spFd, r.off, r.dst_gate, kQ4SPGateBytes);
+                if (rc == 0) rc = pread_all_fd(spFd, r.off + upOff, r.dst_up, kQ4SPUpBytes);
+                if (rc == 0) rc = pread_all_fd(spFd, r.off + downOff, r.dst_down, kQ4SPDownBytes);
+                if (rc != 0) return rc;
+            }
+            return 0;
+        }
+        const SPScatterReq * reqPtr = reqs.data();
+        std::atomic<int32_t> * firstErrPtr = &firstErr;
+        dispatch_apply(workers, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t w) {
+            for (size_t i = w; i < n; i += workers) {
+                if (firstErrPtr->load(std::memory_order_acquire) != 0) break;
+                const SPScatterReq & r = reqPtr[i];
+                int32_t rc = pread_all_fd(spFd, r.off, r.dst_gate, kQ4SPGateBytes);
+                if (rc == 0) rc = pread_all_fd(spFd, r.off + upOff, r.dst_up, kQ4SPUpBytes);
+                if (rc == 0) rc = pread_all_fd(spFd, r.off + downOff, r.dst_down, kQ4SPDownBytes);
+                if (rc != 0) {
+                    int32_t exp0 = 0;
+                    (void)firstErrPtr->compare_exchange_strong(exp0, rc, std::memory_order_acq_rel);
+                    break;
+                }
+            }
+        });
+        return firstErr.load(std::memory_order_acquire);
+    }
+    const size_t nParts = reqs.size() * 3u;
+    std::vector<const char *> paths(nParts, spPath.c_str());
+    std::vector<uint64_t> offs(nParts, 0);
+    std::vector<void *> outDsts(nParts, nullptr);
+    std::vector<size_t> lens(nParts, 0);
+    for (size_t i = 0; i < reqs.size(); ++i) {
+        const size_t j = i * 3u;
+        offs[j] = reqs[i].off;                outDsts[j] = reqs[i].dst_gate;     lens[j] = kQ4SPGateBytes;
+        offs[j + 1u] = reqs[i].off + upOff;   outDsts[j + 1u] = reqs[i].dst_up;  lens[j + 1u] = kQ4SPUpBytes;
+        offs[j + 2u] = reqs[i].off + downOff; outDsts[j + 2u] = reqs[i].dst_down; lens[j + 2u] = kQ4SPDownBytes;
+    }
+    return mochi_mtlio_read_batch(paths.data(), offs.data(), outDsts.data(), lens.data(), static_cast<int32_t>(nParts));
+}
+
+void mochi_mtlio_superpack_close(void) {
+    MTLIOState & s = state();
+    int oldFd = -1;
+    std::string oldPath;
+    {
+        std::unique_lock<std::mutex> lk(s.mu);
+        if (s.spClosing || (!s.spOpen && s.spFd < 0 && s.spPath.empty())) {
+            s.spCallsCV.wait(lk, [&]() { return !s.spClosing; });
+            return;
+        }
+        s.spClosing = true;
+        s.spOpen = false;
+        s.spCallsCV.wait(lk, [&]() { return s.spActiveCalls == 0; });
         oldFd = s.spFd;
         oldPath = std::move(s.spPath);
         s.spFd = -1;
         s.spPath.clear();
         s.spSlotTable.clear();
         s.spUseNoCache = false;
-        s.spOpen = false;
         if (!oldPath.empty()) {
             s.handles.erase(oldPath);
             s.fileSizes.erase(oldPath);
+            s.handleMeta.erase(oldPath);
         }
     }
     if (oldFd >= 0) {
         close(oldFd);
     }
+    {
+        std::lock_guard<std::mutex> lk(s.mu);
+        s.spClosing = false;
+    }
+    s.spCallsCV.notify_all();
 }
 
 int32_t mochi_mtlio_bench_qwen4_superpack_io(
@@ -2344,7 +2607,7 @@ int32_t mochi_mtlio_bench_qwen4_superpack_io(
 
 #if !TARGET_OS_SIMULATOR
     if (@available(iOS 16.0, macOS 13.0, *)) {
-        int fd = open(superpack_path, O_RDONLY);
+        int fd = open(superpack_path, O_RDONLY | O_NOFOLLOW);
         if (fd < 0) {
             mochi_mtlio_snapshot_telemetry(&out->avail_jetsam_mib, &out->phys_footprint_mib, &out->thermal_state);
             return -3;
@@ -2363,18 +2626,52 @@ int32_t mochi_mtlio_bench_qwen4_superpack_io(
             return -4;
         }
 
+#if TARGET_OS_IPHONE
+        {
+            uint32_t availMiB = 0, footMiB = 0;
+            uint8_t therm = 0;
+            mochi_mtlio_snapshot_telemetry(&availMiB, &footMiB, &therm);
+            const uint32_t estMiB = static_cast<uint32_t>(
+                (static_cast<uint64_t>(effQD) * static_cast<uint64_t>(kQ4SPSlotStride) + (1024ULL * 1024ULL - 1ULL)) /
+                (1024ULL * 1024ULL)
+            );
+            if (availMiB < estMiB + 240u) {
+                close(fd);
+                out->avail_jetsam_mib = availMiB;
+                out->phys_footprint_mib = footMiB;
+                out->thermal_state = therm;
+                return -6;
+            }
+        }
+#endif
         MTLIOState & s = state();
         id<MTLDevice> dev = nil;
         id<MTLIOCommandQueue> queue = nil;
         id<MTLIOFileHandle> spHandle = nil;
+        bool hadHandleBefore = false;
         {
             std::lock_guard<std::mutex> lk(s.mu);
+            hadHandleBefore = (s.handles.find(superpack_path) != s.handles.end());
             dev = s.device;
             queue = static_cast<id<MTLIOCommandQueue>>(s.ioQueue);
             if (dev && queue) {
                 spHandle = static_cast<id<MTLIOFileHandle>>(get_or_open_io_handle(s, superpack_path));
             }
         }
+        struct BenchHandleCleanup {
+            MTLIOState & st;
+            std::string path;
+            bool active;
+            ~BenchHandleCleanup() {
+                if (!active) return;
+                std::lock_guard<std::mutex> lk(st.mu);
+                if (!st.spOpen || st.spPath != path) {
+                    st.handles.erase(path);
+                    st.fileSizes.erase(path);
+                    st.handleMeta.erase(path);
+                }
+            }
+        } benchCleanup{s, superpack_path, !hadHandleBefore && spHandle != nil};
         if (!dev || !queue || !spHandle) {
             close(fd);
             mochi_mtlio_snapshot_telemetry(&out->avail_jetsam_mib, &out->phys_footprint_mib, &out->thermal_state);
@@ -2525,8 +2822,10 @@ void mochi_mtlio_shutdown(void) {
         if (kv.second >= 0) close(kv.second);
     }
     s.nocacheFds.clear();
+    s.nocacheMeta.clear();
     s.handles.clear();
     s.fileSizes.clear();
+    s.handleMeta.clear();
     s.prefetchRing.clear();
     s.stagingPool.clear();
     s.slotBusy.clear();

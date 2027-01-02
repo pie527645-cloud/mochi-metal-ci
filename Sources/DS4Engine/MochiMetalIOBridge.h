@@ -128,6 +128,7 @@ int32_t mochi_mtlio_bench_qwen4_io(
 
 // Open and validate a Q4SP v1 16 KiB-aligned super-pack (40 x 256 x 1,703,936 B triples + bijection slot_table).
 // When use_nocache_pread != 0, reads bypass MTLIOFileHandle and use O_RDONLY + F_NOCACHE=1 + F_RDAHEAD=0 pread.
+// Returns -6 if a super-pack is already open or closing; call mochi_mtlio_superpack_close() before reopening.
 int32_t mochi_mtlio_superpack_open(const char * superpack_path, uint8_t use_nocache_pread);
 
 // Returns 1 if a validated Q4SP super-pack is currently open, else 0.
@@ -138,6 +139,17 @@ int32_t mochi_mtlio_superpack_read_experts(
     const int32_t * layers,
     const int32_t * experts,
     void * const * dsts,
+    int32_t count
+);
+
+// Option B zero-copy 3-dst scatter read: splits contiguous [gate(557056)|up(557056)|down(589824)]
+// triples directly into separate g.banks[0..2] pointers without a bounce buffer.
+int32_t mochi_mtlio_superpack_read_experts_scatter(
+    const int32_t * layers,
+    const int32_t * experts,
+    void * const * dst_gates,
+    void * const * dst_ups,
+    void * const * dst_downs,
     int32_t count
 );
 

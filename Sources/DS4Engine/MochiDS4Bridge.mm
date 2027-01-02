@@ -691,6 +691,10 @@ static bool native_mtp_init(MochiDS4Session * s) {
     mtp.chain_stochastic_enabled = env_flag_default_true("MOCHI_MTP_CHAIN_STOCHASTIC");
     mtp.strict_two_shape = env_flag_enabled("MOCHI_MTP_2SHAPE");
     mtp.amortize_mode = env_flag_enabled("MOCHI_Q4_MTP_AMORTIZE");
+    if (mtp.strict_two_shape && mtp.amortize_mode) {
+        std::fprintf(stderr, "[mochi-mtp] MOCHI_Q4_MTP_AMORTIZE=1 overrides MOCHI_MTP_2SHAPE=1\n");
+        mtp.strict_two_shape = false;
+    }
     if (mtp.strict_two_shape && mtp.two_shape) {
         mtp.n_draft_cur = (mtp.n_draft_max >= 7) ? 7 : mtp.n_draft_max;
     }
@@ -3052,7 +3056,7 @@ int32_t ds4_chat_role(
                     upd(session->mtp.ema_acc, acc_r);
                 }
                 bool skip_cold_ema = false;
-                if (session->mtp.strict_two_shape) {
+                if (session->mtp.strict_two_shape || session->mtp.amortize_mode) {
                     uint64_t step_misses = 0ULL;
                     if (track_misses) {
                         llama_moe_apple_stats moe_after{};
@@ -3094,25 +3098,7 @@ int32_t ds4_chat_role(
                     const double b4 = session->mtp.ema_ms_b4;
                     const double b6 = session->mtp.ema_ms_b6;
                     const double b8 = session->mtp.ema_ms_b8;
-                    if (session->mtp.strict_two_shape) {
-                        const int32_t s_lo = std::min<int32_t>(3, cap);
-                        const int32_t s_hi = std::min<int32_t>(7, cap);
-                        if (s_hi > s_lo) {
-                            if (session->mtp.n_draft_cur <= s_lo) {
-                                if (b8 <= 0.0 || reprobe || (b4 > 0.0 && b8 <= b4 * 1.05)) {
-                                    if (reprobe) session->mtp.ema_ms_b8 = 0.0;
-                                    session->mtp.n_draft_cur = s_hi;
-                                }
-                            } else {
-                                if (b4 <= 0.0 || reprobe || (b8 > 0.0 && b4 * 1.05 < b8)) {
-                                    if (reprobe) session->mtp.ema_ms_b4 = 0.0;
-                                    session->mtp.n_draft_cur = s_lo;
-                                }
-                            }
-                        } else {
-                            session->mtp.n_draft_cur = s_hi;
-                        }
-                    } else if (session->mtp.amortize_mode) {
+                    if (session->mtp.amortize_mode) {
                         // Solo NVMe mode: climb/drop purely on measured ms/tok hysteresis (auto-drops to B=1 when rho < rho*).
                         if (session->mtp.n_draft_cur == 0) {
                             if (cap >= 3 && (b4 <= 0.0 || reprobe || (b1 > 0.0 && b4 < b1 * 0.98))) {
@@ -3137,6 +3123,24 @@ int32_t ds4_chat_role(
                             if (b6 > 0.0 && b8 > b6 * 1.02) {
                                 session->mtp.n_draft_cur = 5;
                             }
+                        }
+                    } else if (session->mtp.strict_two_shape) {
+                        const int32_t s_lo = std::min<int32_t>(3, cap);
+                        const int32_t s_hi = std::min<int32_t>(7, cap);
+                        if (s_hi > s_lo) {
+                            if (session->mtp.n_draft_cur <= s_lo) {
+                                if (b8 <= 0.0 || reprobe || (b4 > 0.0 && b8 <= b4 * 1.05)) {
+                                    if (reprobe) session->mtp.ema_ms_b8 = 0.0;
+                                    session->mtp.n_draft_cur = s_hi;
+                                }
+                            } else {
+                                if (b4 <= 0.0 || reprobe || (b8 > 0.0 && b4 * 1.05 < b8)) {
+                                    if (reprobe) session->mtp.ema_ms_b4 = 0.0;
+                                    session->mtp.n_draft_cur = s_lo;
+                                }
+                            }
+                        } else {
+                            session->mtp.n_draft_cur = s_hi;
                         }
                     } else if (session->mtp.n_draft_cur == 0) {
                         if (cap >= 3 && (b4 <= 0.0 || reprobe || (b1 > 0.0 && b4 < b1 * 0.98))) {
