@@ -305,7 +305,7 @@ jobs:
 
           EP2_POST_SRC="${GITHUB_WORKSPACE}/metal_kernels/ep2_q4_post.metal"
           test -f "$EP2_POST_SRC"
-          xcrun -sdk macosx metal -std=metal3.0 -O2 -Wall -Werror -c "$EP2_POST_SRC" -o /tmp/ep2_q4_post_mac.air
+          xcrun -sdk macosx metal -std=metal3.0 -O2 -fno-fast-math -Wall -Werror -c "$EP2_POST_SRC" -o /tmp/ep2_q4_post_mac.air
           xcrun -sdk macosx metallib /tmp/ep2_q4_post_mac.air -o /tmp/q4_e2e_fixture/ep2_q4_post.metallib
 
           xcrun clang++ -fobjc-arc -ObjC++ -std=c++17 -O2 \
@@ -499,7 +499,7 @@ jobs:
 
           EP2_POST_SRC="${GITHUB_WORKSPACE}/metal_kernels/ep2_q4_post.metal"
           test -f "$EP2_POST_SRC"
-          xcrun -sdk iphoneos metal -std=metal3.0 -O2 -mtargetos=ios17.0 -Wall -Werror -c "$EP2_POST_SRC" -o /tmp/ep2_q4_post.air
+          xcrun -sdk iphoneos metal -std=metal3.0 -O2 -fno-fast-math -mtargetos=ios17.0 -Wall -Werror -c "$EP2_POST_SRC" -o /tmp/ep2_q4_post.air
           xcrun -sdk iphoneos metallib /tmp/ep2_q4_post.air -o "$APP_PATH/ep2_q4_post.metallib"
           cp "$EP2_POST_SRC" "$APP_PATH/ep2_q4_post.metal"
           test -s "$APP_PATH/ep2_q4_post.metallib"

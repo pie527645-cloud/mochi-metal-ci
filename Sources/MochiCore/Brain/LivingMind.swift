@@ -76,6 +76,7 @@ public enum LivingMind {
     public static let cfRegretVaultKey: String = "cf_regret_policy"
     public static let stirImpulseBankVaultKey: String = "stir_impulse_bank"
     public static let seJepaWorldModelVaultKey: String = "se_jepa_world_model"
+    public static let act247VaultKey: String = "act247"
     public static let maxActiveDesires: Int = 8
     public static let maxConatusJSONBytes: Int = 61_440
     public static let deltaExpProbsBMaxAbsDefault: Float = 0.08
@@ -479,6 +480,7 @@ public enum LivingMind {
         if let eps = payload["episodes"] as? [[String: Any]] {
             for ep in eps.reversed().prefix(20) {
                 if (ep["stale"] as? Bool) == true || (ep["deleted"] as? Bool) == true { continue }
+                if ((ep["prov_tier"] as? String) ?? "").lowercased() == "self_echo" { continue }
                 let txt = (ep["summary"] as? String) ?? (ep["text"] as? String) ?? (ep["content"] as? String) ?? ""
                 if !txt.isEmpty { candidates.append(txt) }
             }
@@ -2533,6 +2535,7 @@ public enum LivingMind {
         priorRecord: [String: Any]? = nil,
         priorRecordSHA256: String? = nil,
         interoceptor: LatentInteroceptorV2? = LatentInteroceptorV2.shared,
+        provTier: String? = nil,
         into payload: inout [String: Any],
         now: Date = Date()
     ) -> (synapticTag: Double, shouldSleep: Bool, ado: Double, entryIDs: [Int]) {
@@ -2542,6 +2545,17 @@ public enum LivingMind {
         } else {
             effEventKind = isIdle ? "idle_heartbeat" : "chat_turn"
         }
+        let normProv: String = {
+            let explicit = MemoryStore.normalizeProvTier(provTier ?? "")
+            if !explicit.isEmpty { return explicit }
+            let srcLow = source.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if isIdle || ["rsi_log", "dream", "self_echo", "rem"].contains(srcLow) {
+                return "self_echo"
+            }
+            return ""
+        }()
+        let isSingleWeb = (normProv == "single_web")
+        let isSelfEcho = (normProv == "self_echo")
 
         let cleanUser = userText.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanReply = replyText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2571,6 +2585,9 @@ public enum LivingMind {
                 baselineNLL: baselineNLL
             )
             stag = HippoRAGPPR.gateSynapticTag(baseTag: stag, surprise: ms)
+        }
+        if isSingleWeb {
+            stag = min(stag, 0.30)
         }
 
         let normUser = userText.split(whereSeparator: \.isWhitespace).joined(separator: " ")
@@ -2690,8 +2707,9 @@ public enum LivingMind {
         )
 
         if !probeText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !cleanReply.isEmpty {
-            let engram = TitansSTCEngram.load(from: payload)
-            if reconGuard.allowEngramWrite {
+            // Never let unverified single_web wander content overwrite grounded TitansSTCEngram facts.
+            if !isSingleWeb && reconGuard.allowEngramWrite {
+                let engram = TitansSTCEngram.load(from: payload)
                 let bpNES = clamp01(0.50 * neDiss + 0.50 * next.effectiveNE)
                 let bpDAS = clamp01(0.50 * daRPE + 0.50 * next.effectiveDA)
                 let bpCort = clamp01(max(0.0, next.effectiveNE - next.serotonin5ht) + 0.25 * max(0.0, -next.valenceEMA))
@@ -2707,7 +2725,7 @@ public enum LivingMind {
                     key: kEmb,
                     value: vEmb,
                     synapticTag: stag,
-                    isSupersession: isSupersessionAttempt && reconGuard.allowSupersession,
+                    isSupersession: !isSelfEcho && isSupersessionAttempt && reconGuard.allowSupersession,
                     etaOverride: bpInfo["eta_eff"]
                 )
                 TitansSTCEngram.save(engram, into: &payload)
@@ -2720,6 +2738,8 @@ public enum LivingMind {
         let stirThinkClean = (thinkOpenCount == thinkCloseCount)
         if persistEntries
             && !isIdle
+            && !isSingleWeb
+            && !isSelfEcho
             && !cleanUser.isEmpty
             && !cleanReply.isEmpty
             && stirThinkClean
@@ -2760,6 +2780,8 @@ public enum LivingMind {
         // Update SE-JEPA fast within-episode latent world model (fail-closed desktop parity).
         if persistEntries
             && !isIdle
+            && !isSingleWeb
+            && !isSelfEcho
             && !cleanUser.isEmpty
             && reconGuard.allowEngramWrite
             && reconGuard.action != "RESIST_HOLD"
@@ -2804,6 +2826,7 @@ public enum LivingMind {
                     tags: tags.isEmpty ? "chat,\(source)" : tags,
                     synapticTag: stag,
                     affectVec: affectVec6,
+                    provTier: normProv,
                     into: &payload
                 )
                 if let stream = payload["autobiographical_stream"] as? [[String: Any]],
@@ -2826,6 +2849,7 @@ public enum LivingMind {
                     tags: tags.isEmpty ? source : tags,
                     synapticTag: stag,
                     affectVec: affectVec6,
+                    provTier: normProv,
                     into: &payload
                 )
                 if let stream = payload["autobiographical_stream"] as? [[String: Any]],
@@ -3087,13 +3111,36 @@ public enum LivingMind {
                 calmReason = detectCalmContradiction(oldText: oldText, newText: newText)
                 if calmReason.isEmpty { continue }
             }
+            let rawFirstSource = ((first["source"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+                .replacingOccurrences(of: "-", with: "_")
+                .replacingOccurrences(of: " ", with: "_")
+            let firstSource = rawFirstSource.isEmpty ? "idle_log" : rawFirstSource
+            let rawFirstSpeaker = ((first["speaker"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            let rawFirstProv = MemoryStore.normalizeProvTier((first["prov_tier"] as? String) ?? "")
             let rawLastSource = ((last["source"] as? String) ?? "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
                 .lowercased()
                 .replacingOccurrences(of: "-", with: "_")
                 .replacingOccurrences(of: " ", with: "_")
             let lastSource = rawLastSource.isEmpty ? "idle_log" : rawLastSource
-            if selfEchoRevisionSources.contains(lastSource) || !groundedRevisionSources.contains(lastSource) {
+            let rawLastSpeaker = ((last["speaker"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            let rawLastProv = MemoryStore.normalizeProvTier((last["prov_tier"] as? String) ?? "")
+            let blockedSpeakers: Set<String> = ["sleep_consolidate", "rem_dream"]
+            let blockedProv: Set<String> = ["self_echo", "single_web"]
+            if blockedSpeakers.contains(rawFirstSpeaker)
+                || blockedProv.contains(rawFirstProv)
+                || selfEchoRevisionSources.contains(firstSource)
+                || !groundedRevisionSources.contains(firstSource)
+                || blockedSpeakers.contains(rawLastSpeaker)
+                || blockedProv.contains(rawLastProv)
+                || selfEchoRevisionSources.contains(lastSource)
+                || !groundedRevisionSources.contains(lastSource) {
                 echoRevisionsBlocked += 1
                 seenPairs.insert(pairKey)
                 continue
@@ -3140,7 +3187,11 @@ public enum LivingMind {
         } else {
             let remCandidates = Array(
                 nonTool
-                    .filter { ((($0["speaker"] as? String) ?? "") != "rem_dream") }
+                    .filter {
+                        let spk = (($0["speaker"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                        let prov = MemoryStore.normalizeProvTier(($0["prov_tier"] as? String) ?? "")
+                        return spk != "rem_dream" && spk != "sleep_consolidate" && prov != "self_echo" && prov != "single_web"
+                    }
                     .sorted { a, b in
                         let qa = (((a["text"] as? String) ?? "").contains("?") ? 0.35 : 0.0)
                         let qb = (((b["text"] as? String) ?? "").contains("?") ? 0.35 : 0.0)
@@ -3184,6 +3235,7 @@ public enum LivingMind {
                                 tags: "rsi_log,rem_dream,cross_memory",
                                 synapticTag: 0.78,
                                 affectVec: fBefore.toDict(),
+                                provTier: "self_echo",
                                 into: &payload
                             )
                             if let st = payload["autobiographical_stream"] as? [[String: Any]],
@@ -3237,6 +3289,8 @@ public enum LivingMind {
                 rehearsalItems.append([
                     "episode_id": eid,
                     "source": (row["source"] as? String) ?? "chat",
+                    "speaker": (row["speaker"] as? String) ?? "",
+                    "prov_tier": MemoryStore.normalizeProvTier((row["prov_tier"] as? String) ?? ""),
                     "ts": (row["ts"] as? String) ?? "",
                     "synaptic_tag": round4(stag),
                     "valence": round3(asDouble(row["valence"]) ?? 0.0),
@@ -3297,9 +3351,13 @@ public enum LivingMind {
             var consolidated = 0
             var lastRecallNorm = 0.0
             let echoSources: Set<String> = ["rsi_log", "dream", "self_echo", "rem"]
+            let echoSpeakers: Set<String> = ["sleep_consolidate", "rem_dream"]
+            let echoProv: Set<String> = ["self_echo", "single_web"]
             for row in replayed {
                 let src = ((row["source"] as? String) ?? "").lowercased()
-                if echoSources.contains(src) { continue }
+                let spk = ((row["speaker"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let prov = MemoryStore.normalizeProvTier((row["prov_tier"] as? String) ?? "")
+                if echoSources.contains(src) || echoSpeakers.contains(spk) || echoProv.contains(prov) { continue }
                 let txt = ((row["text"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 if txt.isEmpty { continue }
                 let stag = asDouble(row["synaptic_tag"]) ?? 0.0
@@ -3406,6 +3464,7 @@ public enum LivingMind {
                 tags: "study_log,sleep_compress",
                 synapticTag: avgTag > 0.0 ? avgTag : 0.45,
                 affectVec: fAfter.toDict(),
+                provTier: "self_echo",
                 into: &payload
             )
         }
@@ -3490,7 +3549,9 @@ public enum LivingMind {
             let role = (raw["cls_role"] as? String) ?? ""
             if ((raw["is_core"] as? Bool) ?? false) || role == "core_anchor" { continue }
             let src = ((raw["source"] as? String) ?? "").lowercased()
-            if selfEcho.contains(src) { continue }
+            let spk = ((raw["speaker"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let prov = MemoryStore.normalizeProvTier((raw["prov_tier"] as? String) ?? "")
+            if selfEcho.contains(src) || spk == "sleep_consolidate" || spk == "rem_dream" || prov == "self_echo" || prov == "single_web" { continue }
             let txt = (((raw["excerpt"] as? String) ?? (raw["text"] as? String)) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             if txt.isEmpty { continue }
             let lower = txt.lowercased()
@@ -8950,6 +9011,122 @@ public struct ACT247Controller: Sendable {
         }
         silenceEvents += 1
         return ACT247Decision(action: "SILENT_OBSERVE", kTok: 0, loopSteps: 0, efeScore: LivingMind.round3(efeSpeak), nextADO: adoVal)
+    }
+
+    private static func parseFiniteDouble(_ raw: Any?) -> Double? {
+        guard let raw else { return nil }
+        if let d = raw as? Double { return d.isFinite ? d : nil }
+        if let i = raw as? Int { return Double(i) }
+        if let n = raw as? NSNumber {
+            #if canImport(CoreFoundation)
+            if CFGetTypeID(n) == CFBooleanGetTypeID() { return nil }
+            #endif
+            let d = n.doubleValue
+            return d.isFinite ? d : nil
+        }
+        return nil
+    }
+
+    private static func parseNonNegInt(_ raw: Any?) -> Int {
+        guard let d = parseFiniteDouble(raw), d >= 0.0 else { return 0 }
+        return Int(min(d.rounded(.down), Double(Int.max)))
+    }
+
+    /// Serializes controller state using UTC Unix epoch seconds so cooldowns and streaks survive restart/reboot.
+    public func toDict() -> [String: Any] {
+        let initEpochs = initTimesH.suffix(64).filter { $0.isFinite && $0 > 0.0 }.map { $0 * 3600.0 }
+        let dmnEpochs = dmnTimesH.suffix(64).filter { $0.isFinite && $0 > 0.0 }.map { $0 * 3600.0 }
+        var out: [String: Any] = [
+            "schema_version": 1,
+            "time_base": "utc_epoch_s",
+            "init_times_epoch_s": initEpochs,
+            "dmn_times_epoch_s": dmnEpochs,
+            "last_init_epoch_s": (lastInitH.isFinite && lastInitH > -1e8 && lastInitH > 0.0) ? (lastInitH * 3600.0) : 0.0,
+            "last_sleep_epoch_s": (lastSleepH.isFinite && lastSleepH > -1e8 && lastSleepH > 0.0) ? (lastSleepH * 3600.0) : 0.0,
+            "unanswered_streak": max(0, unansweredStreak),
+            "sleep_events": max(0, sleepEvents),
+            "silence_events": max(0, silenceEvents),
+            "dmn_drift_events": max(0, dmnDriftEvents),
+            "speak_init_events": max(0, speakInitEvents),
+            "stc_tags_saved": max(0, stcTagsSaved),
+        ]
+        if let ft = firstTickH, ft.isFinite, ft > 0.0 {
+            out["first_tick_epoch_s"] = ft * 3600.0
+        }
+        return out
+    }
+
+    public static func fromDict(
+        _ raw: Any?,
+        maxInitiationsPer24H: Int = LivingMind.defaultMaxInitiationsPer24H,
+        minCooldownH: Double = LivingMind.defaultInitiationCooldownHours,
+        sleepCooldownH: Double = LivingMind.defaultSleepCooldownHours,
+        sleepADOReset: Double = LivingMind.defaultSleepADOReset,
+        tempLimitC: Double = LivingMind.defaultTempLimitC,
+        minBatteryPct: Double = LivingMind.defaultMinBatteryPct,
+        maxDMNPer24H: Int = 8
+    ) -> ACT247Controller {
+        var ctrl = ACT247Controller(
+            maxInitiationsPer24H: maxInitiationsPer24H,
+            minCooldownH: minCooldownH,
+            sleepCooldownH: sleepCooldownH,
+            sleepADOReset: sleepADOReset,
+            tempLimitC: tempLimitC,
+            minBatteryPct: minBatteryPct,
+            maxDMNPer24H: maxDMNPer24H
+        )
+        guard let d = raw as? [String: Any] else { return ctrl }
+        if let arr = d["init_times_epoch_s"] as? [Any] {
+            ctrl.initTimesH = arr.compactMap { parseFiniteDouble($0) }.filter { $0 > 0.0 }.suffix(64).map { $0 / 3600.0 }
+        }
+        if let arr = d["dmn_times_epoch_s"] as? [Any] {
+            ctrl.dmnTimesH = arr.compactMap { parseFiniteDouble($0) }.filter { $0 > 0.0 }.suffix(64).map { $0 / 3600.0 }
+        }
+        if let li = parseFiniteDouble(d["last_init_epoch_s"]), li > 0.0 {
+            ctrl.lastInitH = li / 3600.0
+        }
+        if let ls = parseFiniteDouble(d["last_sleep_epoch_s"]), ls > 0.0 {
+            ctrl.lastSleepH = ls / 3600.0
+        }
+        if let ft = parseFiniteDouble(d["first_tick_epoch_s"]), ft > 0.0 {
+            ctrl.firstTickH = ft / 3600.0
+        }
+        ctrl.unansweredStreak = parseNonNegInt(d["unanswered_streak"])
+        ctrl.sleepEvents = parseNonNegInt(d["sleep_events"])
+        ctrl.silenceEvents = parseNonNegInt(d["silence_events"])
+        ctrl.dmnDriftEvents = parseNonNegInt(d["dmn_drift_events"])
+        ctrl.speakInitEvents = parseNonNegInt(d["speak_init_events"])
+        ctrl.stcTagsSaved = parseNonNegInt(d["stc_tags_saved"])
+        return ctrl
+    }
+
+    public static func load(
+        from payload: [String: Any],
+        maxInitiationsPer24H: Int = LivingMind.defaultMaxInitiationsPer24H,
+        minCooldownH: Double = LivingMind.defaultInitiationCooldownHours,
+        sleepCooldownH: Double = LivingMind.defaultSleepCooldownHours,
+        sleepADOReset: Double = LivingMind.defaultSleepADOReset,
+        tempLimitC: Double = LivingMind.defaultTempLimitC,
+        minBatteryPct: Double = LivingMind.defaultMinBatteryPct,
+        maxDMNPer24H: Int = 8
+    ) -> ACT247Controller {
+        let lm = payload["living_mind_state"] as? [String: Any]
+        return fromDict(
+            lm?[LivingMind.act247VaultKey],
+            maxInitiationsPer24H: maxInitiationsPer24H,
+            minCooldownH: minCooldownH,
+            sleepCooldownH: sleepCooldownH,
+            sleepADOReset: sleepADOReset,
+            tempLimitC: tempLimitC,
+            minBatteryPct: minBatteryPct,
+            maxDMNPer24H: maxDMNPer24H
+        )
+    }
+
+    public static func save(_ ctrl: ACT247Controller, into payload: inout [String: Any]) {
+        var lm = (payload["living_mind_state"] as? [String: Any]) ?? [:]
+        lm[LivingMind.act247VaultKey] = ctrl.toDict()
+        payload["living_mind_state"] = lm
     }
 }
 

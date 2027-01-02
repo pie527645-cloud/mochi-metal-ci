@@ -365,4 +365,93 @@ final class VaultParityTests: XCTestCase {
         XCTAssertNotNil(lastNode["created_ts"] as? String)
         XCTAssertFalse(MemoryStore.searchMemories(query: "Antikythera epicyclic", in: payload).isEmpty)
     }
+
+    func testWave6ACT247UTCPersistenceAndEncryptedRoundTrip() throws {
+        // 1. ACT247Controller persists UTC Unix epoch seconds in living_mind_state.act247 and preserves cooldown across restart.
+        let t0EpochS = 1_798_848_000.0
+        let t0H = t0EpochS / 3600.0
+        var ctrl = ACT247Controller()
+        let speak = ctrl.decideTick(
+            tH: t0H, hourOfDay: 14.0, wanting: 0.9, tension: 0.8, lpEMA: 0.4, surprise: 0.6,
+            ado: 0.2, tempC: 40.0, batteryPct: 82.0, userRepliedSinceLast: false, userActiveChat: false
+        )
+        XCTAssertEqual(speak.action, "INITIATE_SPEAK")
+        let dmn = ctrl.decideTick(
+            tH: t0H + 0.1, hourOfDay: 14.1, wanting: 0.6, tension: 0.2, lpEMA: 0.0, surprise: 0.1,
+            ado: 0.2, tempC: 40.0, batteryPct: 82.0, userRepliedSinceLast: false, userActiveChat: false
+        )
+        XCTAssertEqual(dmn.action, "DMN_INNER_DRIFT")
+
+        var payload = MochiVault.defaultPayload()
+        ACT247Controller.save(ctrl, into: &payload)
+        let lm = try XCTUnwrap(payload["living_mind_state"] as? [String: Any])
+        let rawACT = try XCTUnwrap(lm[LivingMind.act247VaultKey] as? [String: Any])
+        XCTAssertEqual(rawACT["schema_version"] as? Int, 1)
+        XCTAssertEqual(rawACT["time_base"] as? String, "utc_epoch_s")
+        XCTAssertEqual(rawACT["unanswered_streak"] as? Int, 1)
+        XCTAssertEqual(rawACT["speak_init_events"] as? Int, 1)
+        XCTAssertEqual(rawACT["dmn_drift_events"] as? Int, 1)
+        let lastInitEpoch = try XCTUnwrap(rawACT["last_init_epoch_s"] as? Double)
+        XCTAssertEqual(lastInitEpoch, t0EpochS, accuracy: 1e-3)
+
+        // Full encrypted MCHV1 vault round-trip with pending_reflections, prov_tier, episodes, and act247.
+        _ = MemoryStore.appendPendingReflection(
+            tool: "self_state",
+            action: "add",
+            summary: "Deferred opinion change",
+            arguments: ["field": "opinion", "value": "Test opinion"],
+            provTier: "single_web",
+            into: &payload
+        )
+        MemoryStore.appendNote("Web-sourced note check", provTier: "single_web", into: &payload)
+        _ = MemoryStore.learnFact(subject: "Vesta", relation: "has", object: "Rheasilvia basin", provTier: "single_web", into: &payload)
+        let conv = ConversationThread(id: "conv_w6", title: "Wave 6 Check", messages: [
+            ChatMessage(role: "user", text: "Check asteroid crater depths"),
+            ChatMessage(role: "assistant", text: "Rheasilvia spans most of Vesta's southern hemisphere."),
+        ])
+        XCTAssertTrue(MemoryStore.recordSessionEpisode(for: conv, reason: "lock", into: &payload))
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("mochi_w6_vault_\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let vault = MochiVault(directoryURL: dir)
+        _ = try vault.unlock(passphrase: "wave6secure")
+        try vault.savePayload(payload)
+        vault.lockVault()
+        let reloaded = try vault.unlock(passphrase: "wave6secure")
+
+        var restored = ACT247Controller.load(from: reloaded)
+        XCTAssertEqual(restored.unansweredStreak, 1)
+        XCTAssertEqual(restored.speakInitEvents, 1)
+        XCTAssertEqual(restored.dmnDriftEvents, 1)
+        XCTAssertEqual(restored.lastInitH, t0H, accuracy: 1e-6)
+
+        // Immediate repeat tick 10 minutes after restart must honor persisted cooldown (not INITIATE_SPEAK).
+        let afterRestart = restored.decideTick(
+            tH: t0H + (10.0 / 60.0), hourOfDay: 14.2, wanting: 0.9, tension: 0.8, lpEMA: 0.4, surprise: 0.6,
+            ado: 0.2, tempC: 40.0, batteryPct: 80.0, userRepliedSinceLast: false, userActiveChat: false
+        )
+        XCTAssertNotEqual(afterRestart.action, "INITIATE_SPEAK")
+
+        XCTAssertEqual(MemoryStore.listPendingReflections(from: reloaded, status: "pending").count, 1)
+        let eps = try XCTUnwrap(reloaded["episodes"] as? [[String: Any]])
+        XCTAssertEqual(eps.count, 1)
+        XCTAssertEqual(eps[0]["prov_tier"] as? String, "chat")
+        let notes = try XCTUnwrap(reloaded["life_notes"] as? [[String: Any]])
+        XCTAssertEqual(notes.last?["prov_tier"] as? String, "single_web")
+        let facts = try XCTUnwrap(reloaded["knowledge_nodes"] as? [[String: Any]])
+        XCTAssertEqual(facts.last?["prov_tier"] as? String, "single_web")
+
+        // Corrupt/bool fields must fail closed without crashing or coercing true -> 1.
+        let badRaw: [String: Any] = [
+            "init_times_epoch_s": [-5.0, Double.nan, Double.infinity, true],
+            "last_init_epoch_s": true,
+            "unanswered_streak": true,
+            "speak_init_events": -4,
+        ]
+        let safeCtrl = ACT247Controller.fromDict(badRaw)
+        XCTAssertTrue(safeCtrl.initTimesH.isEmpty)
+        XCTAssertEqual(safeCtrl.lastInitH, -1e9)
+        XCTAssertEqual(safeCtrl.unansweredStreak, 0)
+        XCTAssertEqual(safeCtrl.speakInitEvents, 0)
+    }
 }

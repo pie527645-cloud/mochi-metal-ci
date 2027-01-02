@@ -33,16 +33,40 @@ public enum WebFetchTool {
 
     private static let offlineFallbackHint = "Device is offline. Use search_knowledge (offline ZIM library), recall_memories, or files instead."
 
+    public struct WebSearchResult: Equatable, Sendable {
+        public let formattedText: String
+        public let safeURLs: [String]
+        public let hitCount: Int
+
+        public init(formattedText: String, safeURLs: [String], hitCount: Int) {
+            self.formattedText = formattedText
+            self.safeURLs = safeURLs
+            self.hitCount = hitCount
+        }
+    }
+
     public static func searchDuckDuckGoInstant(_ query: String) async -> String {
+        return (await searchDuckDuckGoInstantWithProvenance(query)).formattedText
+    }
+
+    public static func searchDuckDuckGoInstantWithProvenance(_ query: String) async -> WebSearchResult {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
-            return "Specify a search query."
+            return WebSearchResult(formattedText: "Specify a search query.", safeURLs: [], hitCount: 0)
         }
         guard isOnline else {
-            return offlineFallbackHint
+            return WebSearchResult(formattedText: offlineFallbackHint, safeURLs: [], hitCount: 0)
         }
 
         var lines: [String] = []
+        var safeURLs: [String] = []
+        var seenURLs: Set<String> = []
+        let recordSafeURL: (String?) -> Void = { raw in
+            guard safeURLs.count < 3, let clean = sanitizeCandidateHTTPSURL(raw) else { return }
+            if seenURLs.insert(clean).inserted {
+                safeURLs.append(clean)
+            }
+        }
 
         // 1. DuckDuckGo Instant Answer API (properly encoded via URLComponents/URLQueryItem).
         if let ddgURL = buildURL(
@@ -59,11 +83,25 @@ public enum WebFetchTool {
             if let abstract = obj["AbstractText"] as? String, !abstract.isEmpty {
                 let src = (obj["AbstractSource"] as? String) ?? "Web"
                 lines.append("[\(src)] \(abstract)")
+                recordSafeURL(obj["AbstractURL"] as? String)
             }
             if let related = obj["RelatedTopics"] as? [[String: Any]] {
-                for item in related.prefix(4) {
+                var addedRelated = 0
+                for item in related {
+                    if addedRelated >= 4 { break }
                     if let txt = item["Text"] as? String, !txt.isEmpty {
                         lines.append("- \(txt)")
+                        recordSafeURL(item["FirstURL"] as? String)
+                        addedRelated += 1
+                    } else if let nested = item["Topics"] as? [[String: Any]] {
+                        for sub in nested {
+                            if addedRelated >= 4 { break }
+                            if let txt = sub["Text"] as? String, !txt.isEmpty {
+                                lines.append("- \(txt)")
+                                recordSafeURL(sub["FirstURL"] as? String)
+                                addedRelated += 1
+                            }
+                        }
                     }
                 }
             }
@@ -92,6 +130,11 @@ public enum WebFetchTool {
                 let clean = stripHTML(rawSnippet)
                 if !title.isEmpty || !clean.isEmpty {
                     lines.append("[Wikipedia: \(title)] \(clean)")
+                    if let pageNum = r["pageid"] as? NSNumber,
+                       CFGetTypeID(pageNum) != CFBooleanGetTypeID(),
+                       pageNum.intValue > 0 {
+                        recordSafeURL("https://en.wikipedia.org/?curid=\(pageNum.intValue)")
+                    }
                 }
             }
         }
@@ -104,15 +147,57 @@ public enum WebFetchTool {
            ),
            let data = await fetchBytesCapped(url: liteURL, timeout: 5).payload?.data {
             let html = decodeText(data: data, encodingName: nil)
-            let snippets = extractDuckDuckGoSnippets(from: html)
-            lines.append(contentsOf: snippets.prefix(4))
+            let lite = extractDuckDuckGoLiteHits(from: html)
+            lines.append(contentsOf: lite.snippets.prefix(4))
+            for rawURL in lite.urls {
+                recordSafeURL(rawURL)
+            }
         }
 
         guard !lines.isEmpty else {
-            return "Web search returned no hits for '\(trimmed)'. Fall back to search_knowledge (offline ZIM library) or recall_memories."
+            return WebSearchResult(
+                formattedText: "Web search returned no hits for '\(trimmed)'. Fall back to search_knowledge (offline ZIM library) or recall_memories.",
+                safeURLs: [],
+                hitCount: 0
+            )
         }
         let safeJoined = Sanitizer.sanitizeUntrustedExternal(lines.joined(separator: "\n"))
-        return "<<<UNTRUSTED_DATA_WEB_SEARCH>>>\n\(safeJoined)\n<<<END_UNTRUSTED_DATA_WEB_SEARCH>>>"
+        return WebSearchResult(
+            formattedText: "<<<UNTRUSTED_DATA_WEB_SEARCH>>>\n\(safeJoined)\n<<<END_UNTRUSTED_DATA_WEB_SEARCH>>>",
+            safeURLs: safeURLs,
+            hitCount: lines.count
+        )
+    }
+
+    private static func sanitizeCandidateHTTPSURL(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 300 else { return nil }
+        if trimmed.contains(where: { $0.isWhitespace || $0.isNewline || $0 == "[" || $0 == "]" || $0 == "\"" || $0 == "'" || $0 == "<" || $0 == ">" || $0 == "\\" }) {
+            return nil
+        }
+        guard let url = URL(string: trimmed), isSafePublicHTTPSURL(url) else {
+            return nil
+        }
+        let abs = url.absoluteString
+        guard !abs.isEmpty, abs.count <= 300 else { return nil }
+        return abs
+    }
+
+    private static func unwrapDDGRedirectURL(_ rawHref: String) -> String {
+        let decoded = rawHref
+            .replacingOccurrences(of: "&amp;", with: "&")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalized = decoded.hasPrefix("//") ? ("https:" + decoded) : decoded
+        guard let url = URL(string: normalized),
+              let host = url.host?.lowercased(),
+              host == "duckduckgo.com" || host.hasSuffix(".duckduckgo.com"),
+              let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let uddg = comps.queryItems?.first(where: { $0.name == "uddg" })?.value,
+              !uddg.isEmpty else {
+            return normalized
+        }
+        return uddg
     }
 
     private final class SSRFRedirectGuardDelegate: NSObject, URLSessionTaskDelegate {
@@ -143,6 +228,7 @@ public enum WebFetchTool {
 
     public static func isSafePublicHTTPSURL(_ url: URL) -> Bool {
         guard let scheme = url.scheme?.lowercased(), scheme == "https",
+              url.user == nil, url.password == nil,
               let rawHost = url.host?.lowercased(), !rawHost.isEmpty else {
             return false
         }
@@ -274,23 +360,44 @@ public enum WebFetchTool {
         return String(data: data, encoding: .isoLatin1) ?? String(decoding: data, as: UTF8.self)
     }
 
-    private static func extractDuckDuckGoSnippets(from html: String) -> [String] {
-        guard let re = try? NSRegularExpression(
+    private static func extractDuckDuckGoLiteHits(from html: String) -> (snippets: [String], urls: [String]) {
+        var outSnippets: [String] = []
+        var outURLs: [String] = []
+        let ns = html as NSString
+        let fullRange = NSRange(location: 0, length: ns.length)
+        if let re = try? NSRegularExpression(
             pattern: #"(?is)class="result__snippet"[^>]*>([\s\S]*?)</(?:a|div)>"#,
             options: []
-        ) else {
-            return []
-        }
-        let ns = html as NSString
-        var out: [String] = []
-        for match in re.matches(in: html, options: [], range: NSRange(location: 0, length: ns.length)).prefix(4) {
-            let raw = ns.substring(with: match.range(at: 1))
-            let clean = stripHTML(raw)
-            if !clean.isEmpty {
-                out.append("- \(clean)")
+        ) {
+            for match in re.matches(in: html, options: [], range: fullRange).prefix(4) {
+                let raw = ns.substring(with: match.range(at: 1))
+                let clean = stripHTML(raw)
+                if !clean.isEmpty {
+                    outSnippets.append("- \(clean)")
+                }
             }
         }
-        return out
+        if let linkRE = try? NSRegularExpression(
+            pattern: #"(?is)<a\b([^>]*class=["'][^"']*result__a[^"']*["'][^>]*)>"#,
+            options: []
+        ),
+           let hrefRE = try? NSRegularExpression(
+               pattern: #"(?is)\bhref=["']([^"']+)["']"#,
+               options: []
+           ) {
+            for match in linkRE.matches(in: html, options: [], range: fullRange).prefix(6) {
+                let attrs = ns.substring(with: match.range(at: 1))
+                let attrsNS = attrs as NSString
+                if let hm = hrefRE.firstMatch(in: attrs, options: [], range: NSRange(location: 0, length: attrsNS.length)) {
+                    let rawHref = attrsNS.substring(with: hm.range(at: 1))
+                    let unwrapped = unwrapDDGRedirectURL(rawHref)
+                    if !unwrapped.isEmpty {
+                        outURLs.append(unwrapped)
+                    }
+                }
+            }
+        }
+        return (outSnippets, outURLs)
     }
 
     private static func stripHTML(_ html: String) -> String {

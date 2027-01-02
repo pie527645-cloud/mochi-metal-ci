@@ -264,6 +264,10 @@ int32_t mochi_q4_ws_encode_table(
     int32_t has_src3
 );
 
+// Pin/unpin EP=2 slab MTLBuffers in the private MTLResidencySet (iOS 18+ / macOS 15+; no-op on older OS).
+// Call with (nullptr, 0) inside packMu before releasing slabs on unload. Returns 0 on success.
+int32_t mochi_q4_ep2_set_residency_slabs(void * const * slab_bufs, uint32_t n_slabs);
+
 // Execute one Qwen4 EP=2 MoE layer on Metal across multi-slab MTLBuffers (buf_id 0..18).
 // Chains gate IQ4_XS + up IQ4_XS -> SwiGLU+clamp -> down Q4_K -> weighted reduce in one command buffer per wave.
 // Returns 0 on success, non-zero on validation or GPU error.

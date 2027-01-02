@@ -627,7 +627,7 @@ final class BrainAndParserTests: XCTestCase {
         XCTAssertTrue(cappedTurn.contains("[#4] opinion 4"))
         XCTAssertTrue(cappedTurn.contains("[#7] opinion 7"))
         XCTAssertTrue(cappedTurn.contains("obsidian markdown workflow"))
-        let dupRangeCount = cappedTurn.components(separatedBy: "solar keyboard battery needs tuning").count - 1
+        let dupRangeCount = cappedTurn.lowercased().components(separatedBy: "solar keyboard battery needs tuning").count - 1
         XCTAssertEqual(dupRangeCount, 1)
 
         // 2. self_state strict 1-based index, word-boundary >=6, remove all dupes, raw-variant dedup tombstone, no auto-merge.
@@ -645,7 +645,7 @@ final class BrainAndParserTests: XCTestCase {
         XCTAssertTrue(shortRm.contains("Could not find"))
         let nonBoundaryRm = MemoryStore.manageSelfState(action: "remove", field: "opinion", value: "typing!", into: &payload)
         XCTAssertTrue(nonBoundaryRm.contains("Removed"))
-        // Restore test array to verify dedup keeps opposite polarity and tombstones only the differing raw variant.
+        // Restore test array and clear tombstones from the prior remove so dedup is verified cleanly.
         payload["character_growth"] = [
             "formed_opinions": [
                 "I like strict typing",
@@ -653,6 +653,7 @@ final class BrainAndParserTests: XCTestCase {
                 "I don't like strict typing",
             ]
         ]
+        payload["sync_tombstones"] = [[String: Any]]()
         let dedupMsg = MemoryStore.manageSelfState(action: "dedup", field: "opinion", into: &payload)
         XCTAssertTrue(dedupMsg.contains("Removed 1 exact duplicate"))
         XCTAssertTrue(dedupMsg.contains("no auto-merge"))
@@ -664,6 +665,20 @@ final class BrainAndParserTests: XCTestCase {
         let tombs = (payload["sync_tombstones"] as? [[String: Any]]) ?? []
         XCTAssertFalse(tombs.contains(where: { ($0["kind"] as? String) == "opinion" && ($0["hash"] as? String) == keptFoldHash }))
         XCTAssertTrue(dedupMsg.contains("1 variant tombstone"))
+
+        // Reverse-order dedup: kept punctuated item must never be deleted by tombstoning its folded hash.
+        var revDedupPayload = MochiVault.defaultPayload()
+        revDedupPayload["character_growth"] = [
+            "formed_opinions": [
+                "I like, strict typing!",
+                "I like strict typing",
+            ]
+        ]
+        let revDedupMsg = MemoryStore.manageSelfState(action: "dedup", field: "opinion", into: &revDedupPayload)
+        XCTAssertTrue(revDedupMsg.contains("Removed 1 exact duplicate"))
+        let revTombs = (revDedupPayload["sync_tombstones"] as? [[String: Any]]) ?? []
+        XCTAssertFalse(revTombs.contains(where: { ($0["kind"] as? String) == "opinion" && ($0["hash"] as? String) == keptFoldHash }))
+        XCTAssertTrue(revDedupMsg.contains("0 variant tombstone"))
 
         // Replace rejects duplicate against another index.
         let dupRep = MemoryStore.manageSelfState(action: "replace", field: "opinion", value: "I don't like strict typing", index: 1, into: &payload)
@@ -748,5 +763,174 @@ final class BrainAndParserTests: XCTestCase {
         )
         XCTAssertNotNil(chosen)
         XCTAssertTrue((chosen ?? "").lowercased().contains("josephson"), "Expected desire-aligned topic, got '\(chosen ?? "")'")
+    }
+
+    func testWave6SelfEchoProvTierPendingReflectionsAndEpisodes() {
+        // 1. runBiologicalSleep emits prov_tier="self_echo" on sleep_consolidate receipt and REM dream.
+        var sleepPayload = MochiVault.defaultPayload()
+        MemoryStore.appendStreamEntry(source: "chat", text: "Earlier discussion about quantum oscillators and phase locking.", convID: "c1", ts: "2026-12-18T10:00:00Z", salience: 0.9, into: &sleepPayload)
+        MemoryStore.appendStreamEntry(source: "chat", text: "Followup on oscillators actually contradicts the naive damping bound?", convID: "c2", ts: "2026-12-20T10:00:00Z", salience: 0.9, into: &sleepPayload)
+        let sleep1 = LivingMind.runBiologicalSleep(
+            into: &sleepPayload,
+            host: LivingMind.HostInteroception(thermalNominal: true),
+            now: MemoryStore.parseTimestamp("2026-12-21T02:00:00Z") ?? Date()
+        )
+        XCTAssertEqual(sleep1["ok"] as? Bool, true)
+        let stream1 = (sleepPayload["autobiographical_stream"] as? [[String: Any]]) ?? []
+        let sleepReceipt = stream1.first(where: { ($0["speaker"] as? String) == "sleep_consolidate" })
+        XCTAssertEqual(sleepReceipt?["prov_tier"] as? String, "self_echo")
+        if let remEntry = stream1.first(where: { ($0["speaker"] as? String) == "rem_dream" }) {
+            XCTAssertEqual(remEntry["prov_tier"] as? String, "self_echo")
+        }
+
+        // 2. Subsequent sleep cycle blocks sleep_consolidate & single_web from forming belief_revisions or Titans writes.
+        var echoPayload = MochiVault.defaultPayload()
+        MemoryStore.appendStreamEntry(source: "chat", text: "Magnetar crust fracture threshold stays bounded.", convID: "c1", ts: "2026-12-22T10:00:00Z", valence: 0.2, salience: 0.9, synapticTag: 0.85, into: &echoPayload)
+        MemoryStore.appendStreamEntry(source: "study_log", text: "Actually magnetar crust fracture threshold is wrong and unbounded.", speaker: "sleep_consolidate", convID: "c2", ts: "2026-12-22T12:00:00Z", valence: -0.7, salience: 0.9, synapticTag: 0.85, provTier: "self_echo", into: &echoPayload)
+        let sleep2 = LivingMind.runBiologicalSleep(
+            into: &echoPayload,
+            host: LivingMind.HostInteroception(thermalNominal: true),
+            now: MemoryStore.parseTimestamp("2026-12-23T02:00:00Z") ?? Date()
+        )
+        XCTAssertEqual(sleep2["belief_revisions_added"] as? Int, 0)
+        XCTAssertGreaterThanOrEqual((sleep2["echo_revisions_blocked"] as? Int) ?? 0, 1)
+        let titansSleep = (sleep2["titans_sleep"] as? [String: Any]) ?? [:]
+        XCTAssertEqual(titansSleep["consolidated_count"] as? Int, 1) // Only the grounded chat row, never sleep_consolidate.
+
+        var webOnlyPayload = MochiVault.defaultPayload()
+        MemoryStore.appendStreamEntry(source: "chat", text: "Baseline turbine blade resonance stays below threshold.", convID: "w1", ts: "2026-12-22T10:00:00Z", valence: 0.1, salience: 0.9, synapticTag: 0.8, into: &webOnlyPayload)
+        MemoryStore.appendStreamEntry(source: "study_log", text: "Actually turbine blade resonance is wrong above threshold.", speaker: "web_reader", convID: "w2", ts: "2026-12-22T11:00:00Z", valence: -0.6, salience: 0.9, synapticTag: 0.8, provTier: "single_web", into: &webOnlyPayload)
+        let sleepWeb = LivingMind.runBiologicalSleep(
+            into: &webOnlyPayload,
+            host: LivingMind.HostInteroception(thermalNominal: true),
+            now: MemoryStore.parseTimestamp("2026-12-23T02:00:00Z") ?? Date()
+        )
+        XCTAssertEqual(sleepWeb["belief_revisions_added"] as? Int, 0)
+        XCTAssertGreaterThanOrEqual((sleepWeb["echo_revisions_blocked"] as? Int) ?? 0, 1)
+
+        var legacyFirstPayload = MochiVault.defaultPayload()
+        MemoryStore.appendStreamEntry(source: "idle_log", text: "Legacy idle speculation about asteroid xenon isotopes stays high.", convID: "lf1", ts: "2026-12-22T09:00:00Z", valence: 0.2, salience: 0.9, synapticTag: 0.85, into: &legacyFirstPayload)
+        MemoryStore.appendStreamEntry(source: "chat", text: "Actually asteroid xenon isotopes are wrong and stay low.", convID: "lf2", ts: "2026-12-22T12:00:00Z", valence: -0.6, salience: 0.9, synapticTag: 0.85, into: &legacyFirstPayload)
+        let sleepLegacyFirst = LivingMind.runBiologicalSleep(
+            into: &legacyFirstPayload,
+            host: LivingMind.HostInteroception(thermalNominal: true),
+            now: MemoryStore.parseTimestamp("2026-12-23T02:00:00Z") ?? Date()
+        )
+        XCTAssertEqual(sleepLegacyFirst["belief_revisions_added"] as? Int, 0)
+        XCTAssertGreaterThanOrEqual((sleepLegacyFirst["echo_revisions_blocked"] as? Int) ?? 0, 1)
+
+        // 3. SleepGate skips sleep_consolidate, self_echo, and single_web.
+        let gateRes = LivingMind.resolveProactiveInterference(rehearsalItems: [
+            ["episode_id": 1, "source": "chat", "speaker": "user", "ts": "2026-12-20T00:00:00Z", "excerpt": "Project uses SQLite storage engine version 3.45.", "synaptic_tag": 0.9],
+            ["episode_id": 2, "source": "study_log", "speaker": "sleep_consolidate", "prov_tier": "self_echo", "ts": "2026-12-21T00:00:00Z", "excerpt": "Project stopped SQLite storage engine version 3.45.", "synaptic_tag": 0.9],
+            ["episode_id": 3, "source": "study_log", "speaker": "reader", "prov_tier": "single_web", "ts": "2026-12-22T00:00:00Z", "excerpt": "Project cancelled SQLite storage engine version 3.45.", "synaptic_tag": 0.9],
+        ])
+        XCTAssertEqual(gateRes["superseded_count"] as? Int, 0)
+
+        // 4. afterResponse with provTier="single_web" caps synapticTag <= 0.30 and skips TitansSTCEngram overwrite.
+        var taintPayload = MochiVault.defaultPayload()
+        let baseEngram = TitansSTCEngram(dim: TitansSTCEngram.defaultCompactDim)
+        let kVec = LivingMind.hashUnitEmbedding("grounded orbital mechanics rule", dim: baseEngram.dim)
+        baseEngram.write(key: kVec, value: kVec, synapticTag: 0.9, isSupersession: false)
+        TitansSTCEngram.save(baseEngram, into: &taintPayload)
+        let engramBefore = taintPayload[LivingMind.titansEngramVaultKey] as? String
+        XCTAssertNotNil(engramBefore)
+        let webOut = LivingMind.afterResponse(
+            userText: "[idle wander] dramatic surprising contradictory rumor",
+            replyText: "Wait, this unverified web rumor claims everything reversed completely!",
+            source: "idle_log",
+            isIdle: true,
+            eventKind: "web_discovery",
+            host: LivingMind.HostInteroception(thermalNominal: true),
+            persistUserEntry: false,
+            provTier: "single_web",
+            into: &taintPayload
+        )
+        XCTAssertLessThanOrEqual(webOut.synapticTag, 0.30 + 1e-9)
+        XCTAssertEqual(taintPayload[LivingMind.titansEngramVaultKey] as? String, engramBefore)
+        let lmTaint = (taintPayload["living_mind_state"] as? [String: Any]) ?? [:]
+        XCTAssertNil(lmTaint[LivingMind.stirImpulseBankVaultKey])
+        XCTAssertNil(lmTaint[LivingMind.seJepaWorldModelVaultKey])
+        let webEntry = ((taintPayload["autobiographical_stream"] as? [[String: Any]])?.last) ?? [:]
+        XCTAssertEqual(webEntry["prov_tier"] as? String, "single_web")
+
+        // 5. Monotonic provenance floor + pending_reflections + tainted note/fact guards.
+        XCTAssertEqual(MemoryStore.minProvenanceTier(["user_teach", "single_web"]), "single_web")
+        XCTAssertEqual(MemoryStore.minProvenanceTier(["single_web", "self_echo"]), "self_echo")
+        XCTAssertEqual(MemoryStore.minProvenanceTier(["chat", "archive"]), "archive")
+
+        var refPayload = MochiVault.defaultPayload()
+        let refID = MemoryStore.appendPendingReflection(
+            tool: "remove_opinion",
+            action: "remove",
+            summary: "Deferred removal",
+            arguments: ["opinion": "test"],
+            provTier: "single_web",
+            into: &refPayload
+        )
+        XCTAssertEqual(MemoryStore.listPendingReflections(from: refPayload, status: "pending").count, 1)
+        XCTAssertTrue(MemoryStore.resolvePendingReflection(id: refID, status: "reviewed", into: &refPayload))
+        XCTAssertEqual(MemoryStore.listPendingReflections(from: refPayload, status: "pending").count, 0)
+
+        MemoryStore.appendNote("Tentative web note about comet trajectory", provTier: "single_web", into: &refPayload)
+        let lastNote = ((refPayload["life_notes"] as? [[String: Any]])?.last) ?? [:]
+        XCTAssertEqual(lastNote["prov_tier"] as? String, "single_web")
+        let lastMemo = ((refPayload["autobiographical_stream"] as? [[String: Any]])?.last) ?? [:]
+        XCTAssertEqual(lastMemo["prov_tier"] as? String, "single_web")
+
+        _ = MemoryStore.learnFact(subject: "Ceres", relation: "has", object: "cryovolcanoes", into: &refPayload)
+        let preserveMsg = MemoryStore.learnFact(subject: "Ceres", relation: "has", object: "cryovolcanoes", provTier: "single_web", into: &refPayload)
+        XCTAssertTrue(preserveMsg.contains("Preserved existing grounded fact"))
+        let nodes = (refPayload["knowledge_nodes"] as? [[String: Any]]) ?? []
+        XCTAssertEqual(nodes.first?["source"] as? String, "user_teach")
+        XCTAssertNil(nodes.first?["prov_tier"])
+
+        let webFactMsg = MemoryStore.learnFact(subject: "Europa", relation: "shows", object: "plume hint", provTier: "single_web", into: &refPayload)
+        XCTAssertTrue(webFactMsg.contains("single_web"))
+        let webNode = ((refPayload["knowledge_nodes"] as? [[String: Any]])?.last) ?? [:]
+        XCTAssertEqual(webNode["source"] as? String, "single_web")
+        XCTAssertEqual(webNode["prov_tier"] as? String, "single_web")
+        XCTAssertEqual(webNode["stability_h"] as? Double, 24.0)
+
+        // Explicit clean user_teach confirmation upgrades a prior single_web node to grounded user_teach.
+        _ = MemoryStore.learnFact(subject: "Europa", relation: "shows", object: "plume hint", into: &refPayload)
+        let upgradedNode = ((refPayload["knowledge_nodes"] as? [[String: Any]])?.last) ?? [:]
+        XCTAssertEqual(upgradedNode["source"] as? String, "user_teach")
+        XCTAssertNil(upgradedNode["prov_tier"])
+        XCTAssertGreaterThanOrEqual((upgradedNode["stability_h"] as? Double) ?? 0.0, 96.0)
+        XCTAssertGreaterThanOrEqual((upgradedNode["act_prior"] as? Double) ?? 0.0, 0.70)
+
+        // 6. Solo iOS session episodes persistence, deduplication, and self_echo curiosity exclusion.
+        var epPayload = MochiVault.defaultPayload()
+        let emptyConv = ConversationThread(id: "c_empty", title: "Empty", messages: [ChatMessage(role: "user", text: "hi")])
+        XCTAssertFalse(MemoryStore.recordSessionEpisode(for: emptyConv, reason: "lock", into: &epPayload))
+        let stoppedConv = ConversationThread(id: "c_stop", title: "Stopped", messages: [
+            ChatMessage(role: "user", text: "check"),
+            ChatMessage(role: "assistant", text: "(stopped)"),
+        ])
+        XCTAssertFalse(MemoryStore.recordSessionEpisode(for: stoppedConv, reason: "lock", into: &epPayload))
+
+        var conv = ConversationThread(id: "c_ep1", title: "Orbital Notes", messages: [
+            ChatMessage(role: "user", text: "Explain tidal locking on exoplanets orbiting red dwarfs"),
+            ChatMessage(role: "assistant", text: "Strong tidal torque rapidly synchronizes spin and orbital periods."),
+        ])
+        XCTAssertTrue(MemoryStore.recordSessionEpisode(for: conv, reason: "lock", into: &epPayload))
+        XCTAssertFalse(MemoryStore.recordSessionEpisode(for: conv, reason: "lock", into: &epPayload))
+        let eps1 = (epPayload["episodes"] as? [[String: Any]]) ?? []
+        XCTAssertEqual(eps1.count, 1)
+        XCTAssertEqual(eps1[0]["reason"] as? String, "lock")
+        XCTAssertEqual(eps1[0]["prov_tier"] as? String, "chat")
+        XCTAssertFalse(MemoryStore.searchMemories(query: "tidal locking exoplanets", in: epPayload).isEmpty)
+
+        conv.messages.append(ChatMessage(role: "user", text: "Does atmospheric circulation prevent nightside collapse?"))
+        conv.messages.append(ChatMessage(role: "assistant", text: "Thick atmospheres redistribute heat efficiently across the terminator."))
+        XCTAssertTrue(MemoryStore.recordSessionEpisode(for: conv, reason: "day_rollover", day: "2026-12-20", into: &epPayload))
+        let eps2 = (epPayload["episodes"] as? [[String: Any]]) ?? []
+        XCTAssertEqual(eps2.count, 2)
+        XCTAssertEqual(eps2[1]["day"] as? String, "2026-12-20")
+
+        var echoCuriosityPayload = MochiVault.defaultPayload()
+        _ = MemoryStore.appendEpisode("echoed idle daydream about neon umbrellas", provTier: "self_echo", into: &echoCuriosityPayload)
+        XCTAssertNil(LivingMind.pickCuriosityTopic(in: echoCuriosityPayload, recentMessages: [], allowSeedFallback: false))
     }
 }

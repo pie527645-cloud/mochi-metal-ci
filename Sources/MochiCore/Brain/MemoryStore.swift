@@ -162,6 +162,210 @@ public enum MemoryStore {
     public static let maxTraitChars = 1000
     public static let maxOpinionChars = 1000
 
+    private static let provTierRanks: [String: Int] = [
+        "self_echo": 0,
+        "single_web": 1,
+        "external": 1,
+        "archive": 2,
+        "tool_log": 2,
+        "grounded": 3,
+        "study_log": 3,
+        "chat": 3,
+        "user_teach": 4,
+    ]
+
+    public static func normalizeProvTier(_ raw: String) -> String {
+        let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !clean.isEmpty else { return "" }
+        return String(clean.prefix(32))
+    }
+
+    /// Monotonic provenance floor: returns the weakest recognized tier across parent tiers.
+    public static func minProvenanceTier(_ tiers: [String]) -> String {
+        var bestTier = ""
+        var bestRank = Int.max
+        for raw in tiers {
+            let norm = normalizeProvTier(raw)
+            guard !norm.isEmpty else { continue }
+            let rank = provTierRanks[norm] ?? 0
+            if rank < bestRank {
+                bestRank = rank
+                bestTier = norm
+            }
+        }
+        return bestTier
+    }
+
+    @discardableResult
+    public static func appendPendingReflection(
+        tool: String,
+        action: String = "",
+        summary: String,
+        arguments: [String: String] = [:],
+        provTier: String = "single_web",
+        into payload: inout [String: Any],
+        maxCount: Int = 200
+    ) -> String {
+        let cleanTool = String(tool.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().prefix(48))
+        let cleanAction = String(action.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().prefix(48))
+        let cleanSummary = String(summary.trimmingCharacters(in: .whitespacesAndNewlines).prefix(800))
+        let normProv = normalizeProvTier(provTier)
+        var cleanArgs: [String: String] = [:]
+        for (k, v) in arguments.prefix(16) {
+            let ck = String(k.trimmingCharacters(in: .whitespacesAndNewlines).prefix(48))
+            if !ck.isEmpty {
+                cleanArgs[ck] = String(v.trimmingCharacters(in: .whitespacesAndNewlines).prefix(400))
+            }
+        }
+        let id = "pr_\(UUID().uuidString.prefix(12).lowercased())"
+        let entry: [String: Any] = [
+            "id": id,
+            "ts": nowUTCString(),
+            "day": todayDateKey(),
+            "tool": cleanTool,
+            "action": cleanAction,
+            "summary": cleanSummary,
+            "args": cleanArgs,
+            "prov_tier": normProv.isEmpty ? "single_web" : normProv,
+            "status": "pending",
+        ]
+        var list = (payload["pending_reflections"] as? [[String: Any]]) ?? []
+        list.append(entry)
+        if list.count > max(1, maxCount) {
+            list = Array(list.suffix(max(1, maxCount)))
+        }
+        payload["pending_reflections"] = list
+        return id
+    }
+
+    public static func listPendingReflections(
+        from payload: [String: Any],
+        status: String = "pending",
+        limit: Int = 20
+    ) -> [[String: Any]] {
+        let list = (payload["pending_reflections"] as? [[String: Any]]) ?? []
+        let targetStatus = status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let filtered = targetStatus.isEmpty
+            ? list
+            : list.filter { (($0["status"] as? String) ?? "pending").lowercased() == targetStatus }
+        return Array(filtered.suffix(max(1, limit)))
+    }
+
+    @discardableResult
+    public static func resolvePendingReflection(
+        id: String,
+        status: String = "reviewed",
+        into payload: inout [String: Any]
+    ) -> Bool {
+        let cleanID = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanID.isEmpty,
+              var list = payload["pending_reflections"] as? [[String: Any]],
+              let idx = list.firstIndex(where: { ($0["id"] as? String) == cleanID }) else {
+            return false
+        }
+        let cleanStatus = status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        list[idx]["status"] = cleanStatus.isEmpty ? "reviewed" : String(cleanStatus.prefix(32))
+        list[idx]["resolved_ts"] = nowUTCString()
+        payload["pending_reflections"] = list
+        return true
+    }
+
+    @discardableResult
+    public static func appendEpisode(
+        _ summary: String,
+        convID: String = "",
+        reason: String = "",
+        day: String = "",
+        ts: String? = nil,
+        msgCount: Int? = nil,
+        provTier: String = "",
+        into payload: inout [String: Any],
+        maxEpisodes: Int = 500
+    ) -> Bool {
+        let collapsed = summary.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        let clean = String(collapsed.prefix(600))
+        guard !clean.isEmpty else { return false }
+        let stamp = (ts?.isEmpty == false) ? ts! : nowUTCString()
+        let resolvedDay = day.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? String(stamp.prefix(10))
+            : String(day.trimmingCharacters(in: .whitespacesAndNewlines).prefix(10))
+        let cleanConv = String(convID.trimmingCharacters(in: .whitespacesAndNewlines).prefix(96))
+        let cleanReason = String(reason.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().prefix(48))
+        let normProv = normalizeProvTier(provTier)
+        let targetKey = normalizedKey(clean)
+
+        var eps = (payload["episodes"] as? [[String: Any]]) ?? []
+        let duplicate = eps.suffix(40).contains { ep in
+            if (ep["stale"] as? Bool) == true || (ep["deleted"] as? Bool) == true { return false }
+            let existingText = (ep["summary"] as? String) ?? (ep["text"] as? String) ?? (ep["content"] as? String) ?? ""
+            if normalizedKey(existingText) == targetKey { return true }
+            if let mc = msgCount, !cleanConv.isEmpty,
+               (ep["conv_id"] as? String) == cleanConv,
+               (ep["day"] as? String) == resolvedDay,
+               (ep["msg_count"] as? Int) == mc {
+                return true
+            }
+            return false
+        }
+        guard !duplicate else { return false }
+
+        var ep: [String: Any] = [
+            "id": "ep_\(UUID().uuidString.prefix(12).lowercased())",
+            "day": resolvedDay,
+            "ts": stamp,
+            "summary": clean,
+            "text": clean,
+            "source": "ios_solo",
+        ]
+        if !cleanConv.isEmpty { ep["conv_id"] = cleanConv }
+        if !cleanReason.isEmpty { ep["reason"] = cleanReason }
+        if let mc = msgCount, mc > 0 { ep["msg_count"] = mc }
+        if !normProv.isEmpty { ep["prov_tier"] = normProv }
+        eps.append(ep)
+        if eps.count > max(1, maxEpisodes) {
+            eps = Array(eps.suffix(max(1, maxEpisodes)))
+        }
+        payload["episodes"] = eps
+        clearTombstone(kind: "episode", hash: stableHash(kind: "episode", text: clean), from: &payload)
+        return true
+    }
+
+    @discardableResult
+    public static func recordSessionEpisode(
+        for conv: ConversationThread,
+        reason: String = "wind_down",
+        day: String = "",
+        into payload: inout [String: Any]
+    ) -> Bool {
+        let userMsgs = conv.messages.filter {
+            $0.role == "user" && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        let assistantMsgs = conv.messages.filter {
+            let t = $0.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            return $0.role == "assistant" && !t.isEmpty && t != "(stopped)"
+        }
+        guard let lastUser = userMsgs.last, let lastAsst = assistantMsgs.last else {
+            return false
+        }
+        let cleanTitle = conv.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let titlePart = (!cleanTitle.isEmpty && cleanTitle != "New Chat") ? " '\(String(cleanTitle.prefix(64)))'" : ""
+        let uClean = Sanitizer.normalizeHumanTypography(Sanitizer.stripStageActions(lastUser.text).text)
+            .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        let aClean = Sanitizer.normalizeHumanTypography(Sanitizer.stripStageActions(lastAsst.text).text)
+            .split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        guard !uClean.isEmpty, !aClean.isEmpty else { return false }
+        let summary = "Chat\(titlePart) (\(conv.messages.count) msgs): discussed \"\(String(uClean.prefix(140)))\"; takeaway \"\(String(aClean.prefix(180)))\""
+        return appendEpisode(
+            summary,
+            convID: conv.id,
+            reason: reason,
+            day: day,
+            msgCount: conv.messages.count,
+            provTier: "chat",
+            into: &payload
+        )
+    }
+
     public static func nowUTCString() -> String {
         let fmt = ISO8601DateFormatter()
         fmt.formatOptions = [.withInternetDateTime]
@@ -538,8 +742,11 @@ public enum MemoryStore {
             } else if oldItem.caseInsensitiveCompare(clipped) != .orderedSame {
                 let oldRaw = rawVariantHash(kind: tombKind, text: oldItem)
                 let newRaw = rawVariantHash(kind: tombKind, text: clipped)
+                let newFold = stableHash(kind: tombKind, text: clipped)
                 if oldRaw != newRaw {
-                    recordTombstone(kind: tombKind, hash: oldRaw, into: &payload)
+                    if oldRaw != newFold {
+                        recordTombstone(kind: tombKind, hash: oldRaw, into: &payload)
+                    }
                     clearTombstone(kind: tombKind, hash: newRaw, from: &payload)
                 }
             }
@@ -582,7 +789,8 @@ public enum MemoryStore {
                 } else {
                     exactRemoved += 1
                     let dupRawHash = rawVariantHash(kind: tombKind, text: item)
-                    if let keptRawHash = keptRawHashByFold[k], dupRawHash != keptRawHash {
+                    let keptFoldHash = stableHash(kind: tombKind, text: item)
+                    if let keptRawHash = keptRawHashByFold[k], dupRawHash != keptRawHash, dupRawHash != keptFoldHash {
                         recordTombstone(kind: tombKind, hash: dupRawHash, into: &payload)
                         variantsTombstoned += 1
                     }
@@ -1221,9 +1429,10 @@ public enum MemoryStore {
         recordTombstone(kind: "conversation", hash: id.lowercased(), into: &payload)
     }
 
-    public static func appendNote(_ note: String, into payload: inout [String: Any], maxNotes: Int = 5000) {
+    public static func appendNote(_ note: String, provTier: String = "", into payload: inout [String: Any], maxNotes: Int = 5000) {
         let clean = note.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }
+        let normProv = normalizeProvTier(provTier)
         let now = nowUTCString()
         let day = todayDateKey()
         let targetKey = normalizedKey(clean)
@@ -1238,7 +1447,9 @@ public enum MemoryStore {
             return false
         }
         if !exists {
-            notes.append(["day": day, "text": clean, "ts": now])
+            var noteDict: [String: Any] = ["day": day, "text": clean, "ts": now]
+            if !normProv.isEmpty { noteDict["prov_tier"] = normProv }
+            notes.append(noteDict)
         }
         if notes.count > maxNotes { notes = Array(notes.suffix(maxNotes)) }
         payload["life_notes"] = notes
@@ -1246,8 +1457,10 @@ public enum MemoryStore {
             source: "memo",
             text: clean,
             speaker: "memo",
-            salience: 0.85,
-            tags: "memo",
+            salience: normProv == "single_web" ? 0.35 : 0.85,
+            tags: normProv == "single_web" ? "memo,single_web" : "memo",
+            synapticTag: normProv == "single_web" ? 0.25 : nil,
+            provTier: normProv,
             into: &payload
         )
     }
@@ -1300,6 +1513,7 @@ public enum MemoryStore {
         subject: String,
         relation: String,
         object: String,
+        provTier: String = "",
         into payload: inout [String: Any]
     ) -> String {
         let s = String(subject.split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(100))
@@ -1307,6 +1521,8 @@ public enum MemoryStore {
         let o = String(object.split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(100))
         let factText = [s, r, o].filter { !$0.isEmpty }.joined(separator: " ")
         guard !factText.isEmpty else { return "Empty fact ignored." }
+        let normProv = normalizeProvTier(provTier)
+        let isSingleWeb = (normProv == "single_web")
         let now = nowUTCString()
 
         var nodes = (payload["knowledge_nodes"] as? [[String: Any]]) ?? []
@@ -1316,10 +1532,28 @@ public enum MemoryStore {
             return tr.map { String(describing: $0).lowercased() } == sig
         }) {
             var existing = nodes[idx]
+            let existingProv = normalizeProvTier((existing["prov_tier"] as? String) ?? "")
+            let existingSrc = ((existing["source"] as? String) ?? "").lowercased()
+            let existingIsGrounded = (existingSrc == "user_teach" && existingProv != "single_web" && existingProv != "self_echo")
+            if isSingleWeb && existingIsGrounded {
+                // Never overwrite or downgrade a grounded user-taught fact from tainted web context.
+                return "Preserved existing grounded fact (did not overwrite from single_web context): \(factText)."
+            }
             existing["recall_count"] = (existing["recall_count"] as? Int ?? 0) + 1
             existing["last_recalled_ts"] = now
-            existing["stale"] = false
-            existing["stability_h"] = min(8760.0, max(existing["stability_h"] as? Double ?? 48.0, 96.0))
+            if !isSingleWeb {
+                if existingSrc == "single_web" || existingProv == "single_web" || existingProv == "self_echo" {
+                    existing["source"] = "user_teach"
+                    existing.removeValue(forKey: "prov_tier")
+                    existing["act_prior"] = max(existing["act_prior"] as? Double ?? 0.35, 0.70)
+                }
+                existing["stale"] = false
+                existing["stability_h"] = min(8760.0, max(existing["stability_h"] as? Double ?? 48.0, 96.0))
+            } else {
+                let mergedProv = existingProv.isEmpty ? normProv : minProvenanceTier([existingProv, normProv])
+                existing["prov_tier"] = mergedProv
+                existing["stability_h"] = min(existing["stability_h"] as? Double ?? 24.0, 24.0)
+            }
             nodes[idx] = existing
         } else {
             let newID = "kn_\(UUID().uuidString.prefix(12).lowercased())"
@@ -1327,15 +1561,18 @@ public enum MemoryStore {
                 "id": newID,
                 "text": factText,
                 "kind": "fact",
-                "source": "user_teach",
+                "source": isSingleWeb ? "single_web" : "user_teach",
                 "tags": [String](),
-                "stability_h": 72.0,
-                "act_prior": 0.70,
+                "stability_h": isSingleWeb ? 24.0 : 72.0,
+                "act_prior": isSingleWeb ? 0.35 : 0.70,
                 "recall_count": 1,
                 "ts": now,
                 "created_ts": now,
                 "last_recalled_ts": now,
             ]
+            if !normProv.isEmpty {
+                node["prov_tier"] = normProv
+            }
             if !s.isEmpty && !r.isEmpty && !o.isEmpty {
                 node["triple"] = [s, r, o]
             }
@@ -1344,6 +1581,9 @@ public enum MemoryStore {
         if nodes.count > 5000 { nodes = Array(nodes.suffix(5000)) }
         payload["knowledge_nodes"] = nodes
         clearTombstone(kind: "fact", hash: stableHash(kind: "fact", text: factText), from: &payload)
+        if isSingleWeb {
+            return "Learned tentative fact tagged prov_tier=single_web: \(factText)."
+        }
         return "Learned fact in encrypted knowledge graph: \(factText)."
     }
 
@@ -2076,11 +2316,13 @@ public enum MemoryStore {
         tags: String = "",
         synapticTag: Double? = nil,
         affectVec: Any? = nil,
+        provTier: String = "",
         into payload: inout [String: Any]
     ) {
         let cleanText = String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(16_384))
         guard !cleanText.isEmpty else { return }
         let normSrc = normalizeStreamSource(source)
+        let normProv = normalizeProvTier(provTier)
         let cleanThought = String(thought.trimmingCharacters(in: .whitespacesAndNewlines).prefix(600))
         let cleanSpeaker = String((speaker.isEmpty ? normSrc : speaker).trimmingCharacters(in: .whitespacesAndNewlines).prefix(48))
         let cleanConv = String(convID.trimmingCharacters(in: .whitespacesAndNewlines).prefix(96))
@@ -2124,6 +2366,9 @@ public enum MemoryStore {
             "tags": cleanTags,
             "synaptic_tag": stag,
         ]
+        if !normProv.isEmpty {
+            row["prov_tier"] = normProv
+        }
         if !affectVecJSON.isEmpty {
             row["affect_vec_json"] = affectVecJSON
         }

@@ -15,15 +15,18 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <sys/time.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -1223,6 +1226,850 @@ static void test_q4_ep2_gpu_and_wire_smoke(const std::string & fix_dir) {
     std::fprintf(stderr, "test7 ep2_gpu_parity_ok=1 ep2_wire_smoke_ok=1 ep2_frag_dedup_ok=1 ep2_codecs_ok=1 ep2_heat_sha_ok=1\n");
 }
 
+static uint32_t e2e_xorshift32(uint32_t & state) {
+    uint32_t x = state;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    state = x;
+    return x;
+}
+
+static void e2e_pack_q8_0_ref(const float * src, uint32_t h, uint8_t * dst) {
+    const uint32_t n_blk = h / 32u;
+    for (uint32_t b = 0u; b < n_blk; ++b) {
+        const float * xb = src + static_cast<size_t>(b) * 32u;
+        uint8_t * ob = dst + static_cast<size_t>(b) * 34u;
+        float amax = 0.0f;
+        for (uint32_t j = 0u; j < 32u; ++j) {
+            amax = std::max(amax, std::fabs(xb[j]));
+        }
+        const uint16_t dh = e2e_f32_to_f16(amax / 127.0f);
+        const float d_ex = e2e_f16_to_f32(dh);
+        const float id = (d_ex > 0.0f) ? (1.0f / d_ex) : 0.0f;
+        std::memcpy(ob, &dh, 2u);
+        int8_t * qb = reinterpret_cast<int8_t *>(ob + 2u);
+        for (uint32_t j = 0u; j < 32u; ++j) {
+            const float s = std::max(-127.0f, std::min(127.0f, xb[j] * id));
+            const int32_t q = std::max(-127, std::min(127, static_cast<int32_t>(std::nearbyint(s))));
+            qb[j] = static_cast<int8_t>(q);
+        }
+    }
+}
+
+static void e2e_unpack_q8_256_ref(const uint8_t * src, uint32_t h, float * dst) {
+    const uint32_t n_blk = h / 256u;
+    const int8_t * qs = reinterpret_cast<const int8_t *>(src);
+    const uint8_t * ds = src + h;
+    for (uint32_t b = 0u; b < n_blk; ++b) {
+        float d = 0.0f;
+        std::memcpy(&d, ds + static_cast<size_t>(b) * 4u, 4u);
+        for (uint32_t j = 0u; j < 256u; ++j) {
+            dst[static_cast<size_t>(b) * 256u + j] = d * static_cast<float>(qs[static_cast<size_t>(b) * 256u + j]);
+        }
+    }
+}
+
+static std::string e2e_hw_machine() {
+    char buf[128]{};
+    size_t sz = sizeof(buf) - 1u;
+    if (sysctlbyname("hw.machine", buf, &sz, nullptr, 0) == 0 && buf[0] != '\0') {
+        return std::string(buf);
+    }
+    return "unknown";
+}
+
+struct TestEP2GuArgs {
+    MochiQ4WSKargs ws;
+    uint32_t gate_off;
+    uint32_t up_off;
+    float    clamp_f32;
+    uint32_t pad0;
+};
+struct TestEP2DecodeArgs {
+    uint32_t n_tok;
+    uint32_t d_model;
+    uint32_t act_fmt;
+    uint32_t pad0;
+};
+struct TestEP2PackArgs {
+    uint32_t n_tok;
+    uint32_t d_model;
+    uint32_t pad0;
+    uint32_t pad1;
+};
+static_assert(sizeof(TestEP2GuArgs) == 104, "TestEP2GuArgs size mismatch");
+static_assert(sizeof(TestEP2DecodeArgs) == 16, "TestEP2DecodeArgs size mismatch");
+static_assert(sizeof(TestEP2PackArgs) == 16, "TestEP2PackArgs size mismatch");
+
+// 7e: Real-scale D=2048, F=512, E=256 stress & Wave 6 fused/IEEE-guard kernel parity.
+static void test_q4_ep2_real_scale_7e() {
+    static const float kIQ4NL[16] = {
+        -127.f, -104.f, -83.f, -65.f, -49.f, -35.f, -22.f, -10.f,
+           1.f,   13.f,  25.f,  38.f,  53.f,  69.f,  89.f, 113.f
+    };
+    const uint32_t D = 2048u;
+    const uint32_t F = 512u;
+    const uint32_t E = 256u;
+    const uint32_t K = 8u;
+    const uint32_t E_POOL = 32u;
+    const uint32_t n_ib_iq = D / 256u; // 8
+    const uint32_t n_ib_q4 = F / 256u; // 2
+    const uint32_t gateBytes = F * n_ib_iq * sizeof(TestBlockIQ4XS); // 557,056 B
+    const uint32_t upBytes = gateBytes;
+    const uint32_t downBytes = D * n_ib_q4 * sizeof(TestBlockQ4K);   // 589,824 B
+    const uint32_t gateOff = 0u;
+    const uint32_t upOff = gateOff + gateBytes;
+    const uint32_t downOff = upOff + upBytes;
+    const uint32_t dataBytes = downOff + downBytes;                  // 1,703,936 B
+    const uint32_t slabStride = dataBytes + 4096u;                   // 1,708,032 B
+
+    // Heavy-tailed deterministic weight pool (32 unique experts mapped across E=256 and 3 slabs).
+    uint32_t rng = 0x9E3779B9u;
+    auto rand_u = [&]() -> uint32_t { return e2e_xorshift32(rng); };
+    auto rand_signed = [&]() -> float {
+        return (static_cast<float>(rand_u() & 0xFFFFu) / 32767.5f) - 1.0f;
+    };
+    auto fill_ht_expert = [&](uint8_t * dst, uint32_t p_idx) {
+        auto * gp = reinterpret_cast<TestBlockIQ4XS *>(dst + gateOff);
+        auto * up = reinterpret_cast<TestBlockIQ4XS *>(dst + upOff);
+        auto * dp = reinterpret_cast<TestBlockQ4K *>(dst + downOff);
+        for (uint32_t r = 0u; r < F; ++r) {
+            for (uint32_t ib = 0u; ib < n_ib_iq; ++ib) {
+                auto fill_iq = [&](TestBlockIQ4XS & b) {
+                    const uint32_t tail = rand_u() % 20u;
+                    const float d = (tail == 0u) ? (0.040f + 0.040f * std::fabs(rand_signed()))
+                                  : (tail <= 3u) ? (0.010f + 0.012f * std::fabs(rand_signed()))
+                                  : (0.001f + 0.004f * std::fabs(rand_signed()));
+                    b.d = static_cast<__fp16>(d);
+                    b.scales_h = static_cast<uint16_t>(rand_u() & 0xFFFFu);
+                    for (int i = 0; i < 4; ++i) b.scales_l[i] = static_cast<uint8_t>(rand_u() & 0xFFu);
+                    for (int i = 0; i < 128; ++i) b.qs[i] = static_cast<uint8_t>((rand_u() + p_idx * 17u) & 0xFFu);
+                };
+                fill_iq(gp[r * n_ib_iq + ib]);
+                fill_iq(up[r * n_ib_iq + ib]);
+            }
+        }
+        for (uint32_t r = 0u; r < D; ++r) {
+            for (uint32_t ib = 0u; ib < n_ib_q4; ++ib) {
+                TestBlockQ4K & b = dp[r * n_ib_q4 + ib];
+                const uint32_t tail = rand_u() % 20u;
+                const float d = (tail == 0u) ? (0.006f + 0.006f * std::fabs(rand_signed()))
+                              : (tail <= 3u) ? (0.002f + 0.002f * std::fabs(rand_signed()))
+                              : (0.0004f + 0.0010f * std::fabs(rand_signed()));
+                const float dm = d * (0.25f + 0.50f * std::fabs(rand_signed()));
+                b.d = static_cast<__fp16>(d);
+                b.dmin = static_cast<__fp16>(dm);
+                for (int i = 0; i < 12; ++i) b.scales[i] = static_cast<uint8_t>(rand_u() & 0x3Fu);
+                for (int i = 0; i < 128; ++i) b.qs[i] = static_cast<uint8_t>(rand_u() & 0xFFu);
+            }
+        }
+    };
+
+    auto ref_dot_iq = [&](const uint8_t * exp_buf, uint32_t off, uint32_t r, const float * x) -> float {
+        const auto * row = reinterpret_cast<const TestBlockIQ4XS *>(exp_buf + off) + static_cast<size_t>(r) * n_ib_iq;
+        float sum = 0.0f;
+        for (uint32_t ib = 0u; ib < n_ib_iq; ++ib) {
+            const TestBlockIQ4XS & b = row[ib];
+            for (int ib32 = 0; ib32 < 8; ++ib32) {
+                const uint32_t sl = b.scales_l[ib32 >> 1];
+                const uint32_t sh = b.scales_h;
+                const int32_t ls = static_cast<int32_t>(((sl >> (4u * (ib32 & 1))) & 0xFu) |
+                                                        (((sh >> (2u * ib32)) & 0x3u) << 4));
+                const float d0 = static_cast<float>(b.d) * static_cast<float>(ls - 32);
+                const uint8_t * qp = b.qs + 16 * ib32;
+                const float * xs = x + static_cast<size_t>(ib) * 256u + static_cast<size_t>(ib32) * 32u;
+                float sub = 0.0f;
+                for (int j = 0; j < 16; ++j) {
+                    sub += kIQ4NL[qp[j] & 0xFu] * xs[j];
+                    sub += kIQ4NL[(qp[j] >> 4) & 0xFu] * xs[16 + j];
+                }
+                sum += d0 * sub;
+            }
+        }
+        return sum;
+    };
+
+    auto ref_dot_q4 = [&](const uint8_t * exp_buf, uint32_t off, uint32_t r, const float * x) -> float {
+        const auto * row = reinterpret_cast<const TestBlockQ4K *>(exp_buf + off) + static_cast<size_t>(r) * n_ib_q4;
+        float sum = 0.0f;
+        for (uint32_t ib = 0u; ib < n_ib_q4; ++ib) {
+            const TestBlockQ4K & b = row[ib];
+            for (int hsb = 0; hsb < 16; ++hsb) {
+                const int il = hsb & 15, is = (il >> 2) * 2, il2 = il & 3, k = il2 >> 1;
+                const uint32_t shift = (il2 < 2) ? 0u : 4u;
+                const int qs_off = (il >> 2) * 32 + 16 * (il & 1);
+                const uint8_t sc0 = (is < 4) ? (b.scales[is + k] & 63u)
+                                             : ((b.scales[is + 4 + k] & 0xFu) | ((b.scales[is - 4 + k] & 0xC0u) >> 2));
+                const uint8_t sc1 = (is < 4) ? (b.scales[is + 4 + k] & 63u)
+                                             : ((b.scales[is + 4 + k] >> 4) | ((b.scales[is + k] & 0xC0u) >> 2));
+                const float dl = static_cast<float>(b.d) * static_cast<float>(sc0);
+                const float ml = static_cast<float>(b.dmin) * static_cast<float>(sc1);
+                const float * xs = x + static_cast<size_t>(ib) * 256u + static_cast<size_t>(hsb) * 16u;
+                for (int t = 0; t < 16; ++t) {
+                    const float q = static_cast<float>((b.qs[qs_off + t] >> shift) & 0xFu);
+                    sum += dl * q * xs[t] - ml * xs[t];
+                }
+            }
+        }
+        return sum;
+    };
+
+    const char * post_lib_path = std::getenv("MOCHI_EP2_POST_METALLIB_PATH");
+    require_or_fail(post_lib_path != nullptr && post_lib_path[0] != '\0',
+                    "test7e requires MOCHI_EP2_POST_METALLIB_PATH");
+
+    uint32_t bench_gpu_us = 0u;
+    double bench_fused_gpu_us = 0.0;
+    double bench_wall_us = 0.0;
+    float worst_abs_err = 0.0f;
+    float worst_fused_err = 0.0f;
+    const uint32_t wrap_calls = 48u; // 48 * 3 = 144 > 128 kBucketRingSlots dispatches
+
+    @autoreleasepool {
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        require_or_fail(dev != nil, "test7e MTLDevice nil");
+        id<MTLCommandQueue> q = [dev newCommandQueue];
+        require_or_fail(q != nil, "test7e newCommandQueue nil");
+        NSError * err = nil;
+        NSString * nsPath = [NSString stringWithUTF8String:post_lib_path];
+        id<MTLLibrary> postLib = [dev newLibraryWithURL:[NSURL fileURLWithPath:nsPath] error:&err];
+        require_or_fail(postLib != nil, "test7e failed to load ep2_q4_post.metallib");
+
+        auto make_pso = [&](const char * name) -> id<MTLComputePipelineState> {
+            NSString * fnName = [NSString stringWithUTF8String:name];
+            id<MTLFunction> fn = [postLib newFunctionWithName:fnName];
+            require_or_fail(fn != nil, name);
+            NSError * perr = nil;
+            id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&perr];
+            require_or_fail(pso != nil, name);
+            return pso;
+        };
+
+        id<MTLComputePipelineState> psoSwBase = make_pso("kernel_q4_swiglu_clamp_f32");
+        id<MTLComputePipelineState> psoSwInplace = make_pso("kernel_q4_swiglu_clamp_inplace_f32");
+        id<MTLComputePipelineState> psoRedBase = make_pso("kernel_q4_weighted_reduce_f32");
+        id<MTLComputePipelineState> psoRedVec4 = make_pso("kernel_q4_weighted_reduce_vec4_f32");
+        id<MTLComputePipelineState> psoDecode = make_pso("kernel_q4_ep2_decode_act");
+        id<MTLComputePipelineState> psoRedQ8 = make_pso("kernel_q4_ep2_reduce_q8_0");
+        id<MTLComputePipelineState> psoRedF16 = make_pso("kernel_q4_ep2_reduce_f16");
+        id<MTLComputePipelineState> psoPackQ8 = make_pso("kernel_q4_ep2_pack_q8_0_f32");
+        id<MTLComputePipelineState> psoPackF16 = make_pso("kernel_q4_ep2_pack_f16_f32");
+        id<MTLComputePipelineState> psoGuSw = make_pso("kernel_q4_ep2_gu_swiglu_f32");
+
+        // Allocate 3 slabs (buf_id 0, 1, 2): 11 + 11 + 10 = 32 unique experts (~54.7 MiB).
+        const uint32_t slabCounts[3] = { 11u, 11u, 10u };
+        id<MTLBuffer> slabBufs[3];
+        void * slabPtrs[3]{};
+        std::vector<MochiQ4ExpLoc> poolLocs(E_POOL);
+        uint32_t pcur = 0u;
+        for (uint32_t si = 0u; si < 3u; ++si) {
+            const size_t len = static_cast<size_t>(slabCounts[si]) * slabStride;
+            slabBufs[si] = [dev newBufferWithLength:len options:MTLResourceStorageModeShared];
+            require_or_fail(slabBufs[si] != nil, "test7e slab alloc failed");
+            slabPtrs[si] = (__bridge void *)slabBufs[si];
+            uint8_t * base = static_cast<uint8_t *>(slabBufs[si].contents);
+            for (uint32_t j = 0u; j < slabCounts[si]; ++j) {
+                const uint32_t off = j * slabStride;
+                fill_ht_expert(base + off, pcur);
+                std::memset(base + off + dataBytes, 0, slabStride - dataBytes);
+                poolLocs[pcur] = { off, si };
+                ++pcur;
+            }
+        }
+        std::vector<MochiQ4ExpLoc> elocs(E);
+        for (uint32_t e = 0u; e < E; ++e) {
+            elocs[e] = poolLocs[(e == E - 1u) ? (E_POOL - 1u) : (e % E_POOL)];
+        }
+        auto get_exp_ptr = [&](uint32_t e) -> const uint8_t * {
+            const MochiQ4ExpLoc & loc = elocs[e];
+            return static_cast<const uint8_t *>(slabBufs[loc.buf_id].contents) + loc.byte_off;
+        };
+
+        // Scratch buffers sized for max n_tok=16, ne20=8.
+        const uint32_t maxTok = 16u;
+        const size_t xMaxBytes = static_cast<size_t>(maxTok) * D * sizeof(float);
+        const size_t midMaxBytes = static_cast<size_t>(maxTok) * K * F * sizeof(float);
+        const size_t downMaxBytes = static_cast<size_t>(maxTok) * K * D * sizeof(float);
+        const size_t q8RowBytes = (D / 32u) * 34u;
+        const size_t f16RowBytes = D * 2u;
+        const size_t q8ActRowBytes = D + (D / 256u) * 4u;
+
+        id<MTLBuffer> bX = [dev newBufferWithLength:xMaxBytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bXRawF16 = [dev newBufferWithLength:static_cast<size_t>(maxTok) * f16RowBytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bXRawQ8 = [dev newBufferWithLength:static_cast<size_t>(maxTok) * q8ActRowBytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bXDecF16 = [dev newBufferWithLength:xMaxBytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bXDecQ8 = [dev newBufferWithLength:xMaxBytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bMid = [dev newBufferWithLength:midMaxBytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bMidAlt = [dev newBufferWithLength:midMaxBytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bUpTmp = [dev newBufferWithLength:midMaxBytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bDown = [dev newBufferWithLength:downMaxBytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bYBase = [dev newBufferWithLength:xMaxBytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bYVec4 = [dev newBufferWithLength:xMaxBytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bYQ8 = [dev newBufferWithLength:static_cast<size_t>(maxTok) * q8RowBytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bYF16 = [dev newBufferWithLength:static_cast<size_t>(maxTok) * f16RowBytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bYQ8Pack = [dev newBufferWithLength:static_cast<size_t>(maxTok) * q8RowBytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bYF16Pack = [dev newBufferWithLength:static_cast<size_t>(maxTok) * f16RowBytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bTbl = [dev newBufferWithLength:sizeof(MochiQ4WSBucketTable) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bStatus = [dev newBufferWithLength:4u options:MTLResourceStorageModeShared];
+        require_or_fail(bX && bXRawF16 && bXRawQ8 && bXDecF16 && bXDecQ8 && bMid && bMidAlt &&
+                        bUpTmp && bDown && bYBase && bYVec4 && bYQ8 && bYF16 && bYQ8Pack &&
+                        bYF16Pack && bTbl && bStatus, "test7e scratch alloc failed");
+
+        const uint32_t tokSet[5] = { 1u, 4u, 8u, 9u, 16u };
+        const float clampVals[2] = { 0.0f, 7.0f };
+        for (size_t ti = 0u; ti < 5u; ++ti) {
+            const uint32_t nTok = tokSet[ti];
+            const float clampF = clampVals[ti & 1u];
+            std::vector<float> x_in(static_cast<size_t>(nTok) * D, 0.0f);
+            for (uint32_t t = 0u; t < nTok; ++t) {
+                for (uint32_t i = 0u; i < D; ++i) {
+                    const uint32_t o = rand_u() % 100u;
+                    const float v = (o == 0u) ? (rand_signed() * 2.5f) : (rand_signed() * 0.06f);
+                    x_in[static_cast<size_t>(t) * D + i] = v;
+                }
+            }
+            // Build raw FP16 and Q8_ACT payloads and decoded CPU reference.
+            std::vector<float> x_f16_cpu(static_cast<size_t>(nTok) * D, 0.0f);
+            std::vector<float> x_q8_cpu(static_cast<size_t>(nTok) * D, 0.0f);
+            uint8_t * xf16p = static_cast<uint8_t *>(bXRawF16.contents);
+            uint8_t * xq8p = static_cast<uint8_t *>(bXRawQ8.contents);
+            for (uint32_t t = 0u; t < nTok; ++t) {
+                const float * row = x_in.data() + static_cast<size_t>(t) * D;
+                for (uint32_t i = 0u; i < D; ++i) {
+                    const uint16_t h = e2e_f32_to_f16(row[i]);
+                    std::memcpy(xf16p + static_cast<size_t>(t) * f16RowBytes + static_cast<size_t>(i) * 2u, &h, 2u);
+                    x_f16_cpu[static_cast<size_t>(t) * D + i] = e2e_f16_to_f32(h);
+                }
+                e2e_pack_q8_256(row, D, xq8p + static_cast<size_t>(t) * q8ActRowBytes);
+                e2e_unpack_q8_256_ref(xq8p + static_cast<size_t>(t) * q8ActRowBytes, D,
+                                      x_q8_cpu.data() + static_cast<size_t>(t) * D);
+            }
+            std::memcpy(bX.contents, x_in.data(), static_cast<size_t>(nTok) * D * sizeof(float));
+
+            // Ragged routing: skip tok 1 when nTok >= 4; always include expert 255 cross-slab.
+            std::vector<MochiQ4EP2Pair> pairs;
+            MochiQ4WSBucketTable tbl{};
+            MochiQ4EP2TokReduce tok_meta[MOCHI_Q4_WS_MAX_TOK]{};
+            int32_t open_bkt[256];
+            for (int32_t e = 0; e < 256; ++e) open_bkt[e] = -1;
+            uint32_t ne20 = 0u;
+            for (uint32_t t = 0u; t < nTok; ++t) {
+                if (nTok >= 4u && t == 1u) continue;
+                float wsum = 0.0f;
+                for (uint32_t k = 0u; k < K; ++k) {
+                    const int32_t eid = (t == 0u && k == K - 1u)
+                        ? static_cast<int32_t>(E - 1u)
+                        : static_cast<int32_t>((t * 11u + k * 7u + ti * 3u) % E_POOL);
+                    const float w = 0.1f + 0.05f * static_cast<float>(k + 1u);
+                    wsum += w;
+                    pairs.push_back({ static_cast<uint16_t>(t), static_cast<int16_t>(eid), w });
+                    const uint32_t lk = tok_meta[t].count++;
+                    tok_meta[t].weights[lk] = w;
+                    if (lk + 1u > ne20) ne20 = lk + 1u;
+                    int32_t bi = open_bkt[eid];
+                    if (bi < 0 || tbl.buckets[bi].count >= MOCHI_Q4_WS_MAX_PAIRS) {
+                        require_or_fail(tbl.n_unique < MOCHI_Q4_WS_MAX_BUCKETS, "test7e bucket overflow");
+                        bi = static_cast<int32_t>(tbl.n_unique++);
+                        tbl.buckets[bi].expert_id = eid;
+                        tbl.buckets[bi].count = 0u;
+                        open_bkt[eid] = bi;
+                    }
+                    tbl.buckets[bi].pairs[tbl.buckets[bi].count++] = (t << 4) | lk;
+                }
+                for (uint32_t k = 0u; k < tok_meta[t].count; ++k) {
+                    const float nw = tok_meta[t].weights[k] / wsum;
+                    tok_meta[t].weights[k] = nw;
+                    pairs[pairs.size() - K + k].weight = nw;
+                }
+            }
+            std::memcpy(bTbl.contents, &tbl, sizeof(tbl));
+
+            // 1) Baseline mochi_q4_ep2_exec_layer_gpu.
+            MochiQ4EP2LayerDesc gld = { D, F, E, gateOff, upOff, downOff, gateBytes, upBytes, downBytes, clampF };
+            std::vector<float> y_unfused(static_cast<size_t>(nTok) * D, 123.0f);
+            uint32_t g_us = 0u;
+            const auto wt0 = std::chrono::steady_clock::now();
+            require_or_fail(mochi_q4_ep2_exec_layer_gpu(&gld, slabPtrs, 3u, elocs.data(),
+                                                        nTok, static_cast<uint32_t>(pairs.size()), pairs.data(),
+                                                        x_in.data(), y_unfused.data(), &g_us) == 0,
+                            "test7e exec_layer_gpu failed");
+            const auto wt1 = std::chrono::steady_clock::now();
+
+            // 2) Concurrent Wave 6 pipeline: decode_act + gu_swiglu_f32 + Q4_K down + reduce_vec4/q8_0/f16 + pack.
+            std::memset(bMid.contents, 0, midMaxBytes);
+            std::memset(bDown.contents, 0, downMaxBytes);
+            std::memset(bYBase.contents, 0, xMaxBytes);
+            std::memset(bYVec4.contents, 0, xMaxBytes);
+            std::memset(bYQ8.contents, 0, static_cast<size_t>(nTok) * q8RowBytes);
+            std::memset(bYF16.contents, 0, static_cast<size_t>(nTok) * f16RowBytes);
+            *static_cast<uint32_t *>(bStatus.contents) = 0u;
+
+            TestEP2GuArgs gu_args{};
+            gu_args.ws.ne00 = static_cast<int32_t>(D);
+            gu_args.ws.ne01 = static_cast<int32_t>(F);
+            gu_args.ws.ne02 = static_cast<int32_t>(E);
+            gu_args.ws.nb01 = static_cast<uint64_t>(n_ib_iq) * sizeof(TestBlockIQ4XS);
+            gu_args.ws.nb02 = gateBytes;
+            gu_args.ws.ne11 = 1;
+            gu_args.ws.nb11 = static_cast<uint64_t>(D) * sizeof(float);
+            gu_args.ws.nb12 = static_cast<uint64_t>(D) * sizeof(float);
+            gu_args.ws.ne20 = static_cast<int32_t>(ne20);
+            gu_args.ws.ne21 = static_cast<int32_t>(nTok);
+            gu_args.ws.nb21 = static_cast<uint64_t>(ne20) * sizeof(int32_t);
+            gu_args.ws.dst_nb1 = static_cast<uint64_t>(F) * sizeof(float);
+            gu_args.ws.dst_nb2 = static_cast<uint64_t>(ne20) * gu_args.ws.dst_nb1;
+            gu_args.gate_off = gateOff;
+            gu_args.up_off = upOff;
+            gu_args.clamp_f32 = clampF;
+
+            MochiQ4WSKargs dn_args{};
+            dn_args.ne00 = static_cast<int32_t>(F);
+            dn_args.ne01 = static_cast<int32_t>(D);
+            dn_args.ne02 = static_cast<int32_t>(E);
+            dn_args.nb01 = static_cast<uint64_t>(n_ib_q4) * sizeof(TestBlockQ4K);
+            dn_args.nb02 = downBytes;
+            dn_args.ne11 = static_cast<int32_t>(ne20);
+            dn_args.nb11 = static_cast<uint64_t>(F) * sizeof(float);
+            dn_args.nb12 = static_cast<uint64_t>(ne20) * dn_args.nb11;
+            dn_args.ne20 = static_cast<int32_t>(ne20);
+            dn_args.ne21 = static_cast<int32_t>(nTok);
+            dn_args.nb21 = static_cast<uint64_t>(ne20) * sizeof(int32_t);
+            dn_args.dst_nb1 = static_cast<uint64_t>(D) * sizeof(float);
+            dn_args.dst_nb2 = static_cast<uint64_t>(ne20) * dn_args.dst_nb1;
+
+            std::vector<MochiQ4ExpLoc> locs_down(E);
+            for (uint32_t e = 0u; e < E; ++e) {
+                locs_down[e] = { elocs[e].byte_off + downOff, elocs[e].buf_id };
+            }
+
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+
+            // Decode FP16 and Q8_ACT raw buffers.
+            TestEP2DecodeArgs decF16 = { nTok, D, 0u, 0u };
+            TestEP2DecodeArgs decQ8 = { nTok, D, 1u, 0u };
+            [enc setComputePipelineState:psoDecode];
+            [enc setBytes:&decF16 length:sizeof(decF16) atIndex:0];
+            [enc setBuffer:bXRawF16 offset:0 atIndex:1];
+            [enc setBuffer:bXDecF16 offset:0 atIndex:2];
+            [enc setBuffer:bStatus offset:0 atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake((D + 255u) / 256u, nTok, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            [enc setBytes:&decQ8 length:sizeof(decQ8) atIndex:0];
+            [enc setBuffer:bXRawQ8 offset:0 atIndex:1];
+            [enc setBuffer:bXDecQ8 offset:0 atIndex:2];
+            [enc setBuffer:bStatus offset:0 atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake((D + 255u) / 256u, nTok, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+            // Fused IQ4_XS gate + up + SwiGLU (24 slots).
+            [enc setComputePipelineState:psoGuSw];
+            [enc setBytes:&gu_args length:sizeof(gu_args) atIndex:0];
+            [enc setBuffer:slabBufs[0] offset:0 atIndex:1];
+            [enc setBuffer:bX offset:0 atIndex:2];
+            [enc setBuffer:bTbl offset:0 atIndex:3];
+            [enc setBuffer:bMid offset:0 atIndex:4];
+            [enc setBytes:elocs.data() length:sizeof(MochiQ4ExpLoc) * E atIndex:5];
+            [enc setBuffer:slabBufs[1] offset:0 atIndex:6];
+            for (int si = 0; si < MOCHI_Q4_WS_T1_BUFS; ++si) {
+                [enc setBuffer:slabBufs[0] offset:0 atIndex:static_cast<NSUInteger>(7 + si)];
+            }
+            [enc setBuffer:slabBufs[2] offset:0 atIndex:23];
+            [enc dispatchThreadgroups:MTLSizeMake((F + 7u) / 8u, tbl.n_unique, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+
+            id<MTLResource> rMid[1] = { bMid };
+            [enc memoryBarrierWithResources:rMid count:1];
+
+            // Down Q4_K GEMM via ws_q4_gemm.metal.
+            void * t1_null[MOCHI_Q4_WS_T1_BUFS]{};
+            require_or_fail(mochi_q4_ws_encode_table(
+                (__bridge void *)enc, 12, &dn_args,
+                slabPtrs[0], 0, (__bridge void *)bMid, 0, &tbl,
+                (__bridge void *)bDown, 0, locs_down.data(), slabPtrs[1], slabPtrs[2], t1_null, 0) == 1,
+                "test7e down ws_encode_table failed");
+
+            id<MTLResource> rDown[1] = { bDown };
+            [enc memoryBarrierWithResources:rDown count:1];
+
+            MochiQ4EP2ReduceArgs rargs = { nTok, ne20, D, 0u };
+            [enc setComputePipelineState:psoRedBase];
+            [enc setBytes:&rargs length:sizeof(rargs) atIndex:0];
+            [enc setBuffer:bDown offset:0 atIndex:1];
+            [enc setBytes:tok_meta length:sizeof(MochiQ4EP2TokReduce) * nTok atIndex:2];
+            [enc setBuffer:bYBase offset:0 atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake((D + 63u) / 64u, nTok, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+
+            [enc setComputePipelineState:psoRedVec4];
+            [enc setBytes:&rargs length:sizeof(rargs) atIndex:0];
+            [enc setBuffer:bDown offset:0 atIndex:1];
+            [enc setBytes:tok_meta length:sizeof(MochiQ4EP2TokReduce) * nTok atIndex:2];
+            [enc setBuffer:bYVec4 offset:0 atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(((D / 4u) + 63u) / 64u, nTok, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+
+            [enc setComputePipelineState:psoRedQ8];
+            [enc setBytes:&rargs length:sizeof(rargs) atIndex:0];
+            [enc setBuffer:bDown offset:0 atIndex:1];
+            [enc setBytes:tok_meta length:sizeof(MochiQ4EP2TokReduce) * nTok atIndex:2];
+            [enc setBuffer:bYQ8 offset:0 atIndex:3];
+            [enc setBuffer:bStatus offset:0 atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake((D + 63u) / 64u, nTok, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+
+            [enc setComputePipelineState:psoRedF16];
+            [enc setBytes:&rargs length:sizeof(rargs) atIndex:0];
+            [enc setBuffer:bDown offset:0 atIndex:1];
+            [enc setBytes:tok_meta length:sizeof(MochiQ4EP2TokReduce) * nTok atIndex:2];
+            [enc setBuffer:bYF16 offset:0 atIndex:3];
+            [enc setBuffer:bStatus offset:0 atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake((D + 63u) / 64u, nTok, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+
+            id<MTLResource> rY[1] = { bYVec4 };
+            [enc memoryBarrierWithResources:rY count:1];
+
+            TestEP2PackArgs pargs = { nTok, D, 0u, 0u };
+            [enc setComputePipelineState:psoPackQ8];
+            [enc setBytes:&pargs length:sizeof(pargs) atIndex:0];
+            [enc setBuffer:bYVec4 offset:0 atIndex:1];
+            [enc setBuffer:bYQ8Pack offset:0 atIndex:2];
+            [enc setBuffer:bStatus offset:0 atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake((D + 63u) / 64u, nTok, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+
+            [enc setComputePipelineState:psoPackF16];
+            [enc setBytes:&pargs length:sizeof(pargs) atIndex:0];
+            [enc setBuffer:bYVec4 offset:0 atIndex:1];
+            [enc setBuffer:bYF16Pack offset:0 atIndex:2];
+            [enc setBuffer:bStatus offset:0 atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake((D + 63u) / 64u, nTok, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            require_or_fail(cb.status == MTLCommandBufferStatusCompleted, "test7e fused CB failed");
+            require_or_fail(*static_cast<const uint32_t *>(bStatus.contents) == 0u,
+                            "test7e status_flag unexpected non-zero on finite inputs");
+
+            if (nTok == 9u) {
+                bench_gpu_us = g_us;
+                bench_fused_gpu_us = (cb.GPUEndTime > cb.GPUStartTime)
+                    ? (cb.GPUEndTime - cb.GPUStartTime) * 1.0e6 : 0.0;
+                bench_wall_us = std::chrono::duration<double, std::micro>(wt1 - wt0).count();
+            }
+
+            // Verify decode_act parity.
+            const float * decF16Ptr = static_cast<const float *>(bXDecF16.contents);
+            const float * decQ8Ptr = static_cast<const float *>(bXDecQ8.contents);
+            for (size_t i = 0u; i < static_cast<size_t>(nTok) * D; ++i) {
+                require_or_fail(std::fabs(decF16Ptr[i] - x_f16_cpu[i]) <= 1e-6f, "test7e decode_act FP16 mismatch");
+                require_or_fail(std::fabs(decQ8Ptr[i] - x_q8_cpu[i]) <= 1e-6f, "test7e decode_act Q8_256 mismatch");
+            }
+
+            // Verify fused vs unfused, vec4 vs scalar, zero-pair exact 0.0f, and CPU refs.
+            const float * yb = static_cast<const float *>(bYBase.contents);
+            const float * yv4 = static_cast<const float *>(bYVec4.contents);
+            float max_ref = 1.0f;
+            float max_fu = 0.0f;
+            for (size_t i = 0u; i < static_cast<size_t>(nTok) * D; ++i) {
+                require_or_fail(std::isfinite(y_unfused[i]) && std::isfinite(yb[i]) && std::isfinite(yv4[i]),
+                                "test7e non-finite output");
+                require_or_fail(yb[i] == yv4[i], "test7e reduce_vec4 != reduce_base");
+                max_ref = std::max(max_ref, std::fabs(y_unfused[i]));
+                max_fu = std::max(max_fu, std::fabs(yb[i] - y_unfused[i]));
+            }
+            if (nTok >= 4u) {
+                for (uint32_t i = 0u; i < D; ++i) {
+                    require_or_fail(y_unfused[D + i] == 0.0f && yb[D + i] == 0.0f,
+                                    "test7e zero-pair tok 1 not exact 0.0f");
+                }
+            }
+            worst_fused_err = std::max(worst_fused_err, max_fu);
+            require_or_fail(max_fu <= 1e-4f * max_ref + 1e-2f, "test7e fused gu_swiglu diverged from unfused");
+
+            // Verify Q8_0 and FP16 packed wire bytes vs CPU reference (both reduce_* and pack_*_f32).
+            std::vector<uint8_t> ref_q8(static_cast<size_t>(nTok) * q8RowBytes, 0u);
+            const uint8_t * gq8 = static_cast<const uint8_t *>(bYQ8.contents);
+            const uint8_t * gq8p = static_cast<const uint8_t *>(bYQ8Pack.contents);
+            const uint8_t * gf16 = static_cast<const uint8_t *>(bYF16.contents);
+            const uint8_t * gf16p = static_cast<const uint8_t *>(bYF16Pack.contents);
+            require_or_fail(std::memcmp(gq8, gq8p, ref_q8.size()) == 0, "test7e reduce_q8_0 != pack_q8_0_f32");
+            require_or_fail(std::memcmp(gf16, gf16p, static_cast<size_t>(nTok) * f16RowBytes) == 0,
+                            "test7e reduce_f16 != pack_f16_f32");
+            for (uint32_t t = 0u; t < nTok; ++t) {
+                e2e_pack_q8_0_ref(yb + static_cast<size_t>(t) * D, D, ref_q8.data() + static_cast<size_t>(t) * q8RowBytes);
+                for (uint32_t b = 0u; b < D / 32u; ++b) {
+                    const size_t off = static_cast<size_t>(t) * q8RowBytes + static_cast<size_t>(b) * 34u;
+                    uint16_t dh_g = 0u, dh_r = 0u;
+                    std::memcpy(&dh_g, gq8 + off, 2u);
+                    std::memcpy(&dh_r, ref_q8.data() + off, 2u);
+                    require_or_fail(dh_g == dh_r, "test7e Q8_0 dh scale mismatch");
+                    for (uint32_t j = 0u; j < 32u; ++j) {
+                        const int qg = static_cast<int>(static_cast<int8_t>(gq8[off + 2u + j]));
+                        const int qr = static_cast<int>(static_cast<int8_t>(ref_q8[off + 2u + j]));
+                        require_or_fail(std::abs(qg - qr) <= 1, "test7e Q8_0 quant mismatch");
+                    }
+                }
+                for (uint32_t i = 0u; i < D; ++i) {
+                    uint16_t hg = 0u;
+                    std::memcpy(&hg, gf16 + static_cast<size_t>(t) * f16RowBytes + static_cast<size_t>(i) * 2u, 2u);
+                    const uint16_t hr = e2e_f32_to_f16(yb[static_cast<size_t>(t) * D + i]);
+                    require_or_fail(hg == hr, "test7e reduce_f16 wire mismatch");
+                }
+            }
+            if (nTok >= 4u) {
+                for (size_t i = 0u; i < q8RowBytes; ++i) {
+                    require_or_fail(gq8[q8RowBytes + i] == 0u, "test7e Q8_0 zero-pair row non-zero");
+                }
+                for (size_t i = 0u; i < f16RowBytes; ++i) {
+                    require_or_fail(gf16[f16RowBytes + i] == 0u, "test7e FP16 zero-pair row non-zero");
+                }
+            }
+
+            // CPU scalar reference check (full for nTok <= 9, boundary tokens {0, 1, nTok-1} for 16).
+            std::vector<float> mid_cpu(F, 0.0f);
+            float max_cpu_ref = 1.0f;
+            float max_cpu_err = 0.0f;
+            for (uint32_t t = 0u; t < nTok; ++t) {
+                if (nTok > 9u && t != 0u && t != 1u && t != nTok - 1u) continue;
+                std::vector<float> yref_t(D, 0.0f);
+                for (const auto & pr : pairs) {
+                    if (pr.tok_idx != t) continue;
+                    const uint8_t * eraw = get_exp_ptr(static_cast<uint32_t>(pr.expert_id));
+                    const float * xt = x_in.data() + static_cast<size_t>(t) * D;
+                    for (uint32_t r = 0u; r < F; ++r) {
+                        float g = ref_dot_iq(eraw, gateOff, r, xt);
+                        float u = ref_dot_iq(eraw, upOff, r, xt);
+                        if (clampF > 0.0f) {
+                            if (g > clampF) g = clampF;
+                            if (u > clampF) u = clampF;
+                            else if (u < -clampF) u = -clampF;
+                        }
+                        const float ng = std::max(-80.0f, std::min(80.0f, -g));
+                        mid_cpu[r] = (g / (1.0f + std::exp(ng))) * u;
+                    }
+                    for (uint32_t r = 0u; r < D; ++r) {
+                        yref_t[r] += pr.weight * ref_dot_q4(eraw, downOff, r, mid_cpu.data());
+                    }
+                }
+                for (uint32_t r = 0u; r < D; ++r) {
+                    max_cpu_ref = std::max(max_cpu_ref, std::fabs(yref_t[r]));
+                    max_cpu_err = std::max(max_cpu_err, std::fabs(yb[static_cast<size_t>(t) * D + r] - yref_t[r]));
+                }
+            }
+            worst_abs_err = std::max(worst_abs_err, max_cpu_err);
+            require_or_fail(max_cpu_err <= 1e-4f * max_cpu_ref + 1e-2f, "test7e CPU scalar parity diverged");
+
+            // In-place SwiGLU parity check on nTok == 4.
+            if (nTok == 4u) {
+                const uint32_t n_el = nTok * K * F;
+                std::memcpy(bMidAlt.contents, bMid.contents, static_cast<size_t>(n_el) * sizeof(float));
+                float * up_p = static_cast<float *>(bUpTmp.contents);
+                for (uint32_t i = 0u; i < n_el; ++i) up_p[i] = rand_signed() * 3.0f;
+                MochiQ4EP2SwiGLUArgs swa = { n_el, 7.0f, 0u, 0u };
+                id<MTLCommandBuffer> cb2 = [q commandBuffer];
+                id<MTLComputeCommandEncoder> e2 = [cb2 computeCommandEncoder];
+                [e2 setComputePipelineState:psoSwBase];
+                [e2 setBytes:&swa length:sizeof(swa) atIndex:0];
+                [e2 setBuffer:bMid offset:0 atIndex:1];
+                [e2 setBuffer:bUpTmp offset:0 atIndex:2];
+                [e2 setBuffer:bDown offset:0 atIndex:3];
+                [e2 dispatchThreadgroups:MTLSizeMake((n_el + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [e2 setComputePipelineState:psoSwInplace];
+                [e2 setBytes:&swa length:sizeof(swa) atIndex:0];
+                [e2 setBuffer:bMidAlt offset:0 atIndex:1];
+                [e2 setBuffer:bUpTmp offset:0 atIndex:2];
+                [e2 dispatchThreadgroups:MTLSizeMake(((n_el / 4u) + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [e2 endEncoding];
+                [cb2 commit];
+                [cb2 waitUntilCompleted];
+                require_or_fail(cb2.status == MTLCommandBufferStatusCompleted, "test7e swiglu_inplace CB failed");
+                const float * s_base = static_cast<const float *>(bDown.contents);
+                const float * s_inp = static_cast<const float *>(bMidAlt.contents);
+                for (uint32_t i = 0u; i < n_el; ++i) {
+                    require_or_fail(s_base[i] == s_inp[i], "test7e swiglu_inplace != swiglu_base");
+                }
+            }
+
+            // >= 42-wave bucketRing wraparound check on nTok == 9.
+            if (nTok == 9u) {
+                std::vector<float> y_wrap(static_cast<size_t>(nTok) * D, 0.0f);
+                for (uint32_t w = 0u; w < wrap_calls; ++w) {
+                    uint32_t wus = 0u;
+                    require_or_fail(mochi_q4_ep2_exec_layer_gpu(&gld, slabPtrs, 3u, elocs.data(),
+                                                                nTok, static_cast<uint32_t>(pairs.size()), pairs.data(),
+                                                                x_in.data(), y_wrap.data(), &wus) == 0,
+                                    "test7e wraparound exec_layer_gpu failed");
+                    require_or_fail(std::memcmp(y_wrap.data(), y_unfused.data(), y_wrap.size() * sizeof(float)) == 0,
+                                    "test7e bucketRing wraparound mismatch");
+                }
+            }
+        }
+
+        // Fail-closed IEEE NaN/Inf/overflow/invalid-arg checks (immune to fast math).
+        auto run_flag_check = [&](void (^encode_fn)(id<MTLComputeCommandEncoder> enc), const char * msg) {
+            *static_cast<uint32_t *>(bStatus.contents) = 0u;
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            encode_fn(enc);
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            require_or_fail(cb.status == MTLCommandBufferStatusCompleted &&
+                            *static_cast<const uint32_t *>(bStatus.contents) == 1u, msg);
+        };
+
+        // 1) decode_act FP16 +Inf / NaN.
+        const uint16_t bad_f16[2] = { 0x7C00u, 0x7E00u };
+        for (int bi = 0; bi < 2; ++bi) {
+            std::memset(bXRawF16.contents, 0, f16RowBytes);
+            std::memcpy(static_cast<uint8_t *>(bXRawF16.contents) + 14u, &bad_f16[bi], 2u);
+            TestEP2DecodeArgs da = { 1u, D, 0u, 0u };
+            run_flag_check(^(id<MTLComputeCommandEncoder> enc) {
+                [enc setComputePipelineState:psoDecode];
+                [enc setBytes:&da length:sizeof(da) atIndex:0];
+                [enc setBuffer:bXRawF16 offset:0 atIndex:1];
+                [enc setBuffer:bXDecF16 offset:0 atIndex:2];
+                [enc setBuffer:bStatus offset:0 atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(D / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }, "test7e decode_act FP16 NaN/Inf did not set status_flag");
+        }
+        // 2) decode_act Q8_ACT NaN scale.
+        {
+            std::memset(bXRawQ8.contents, 0, q8ActRowBytes);
+            const uint32_t qnan = 0x7FC00000u;
+            std::memcpy(static_cast<uint8_t *>(bXRawQ8.contents) + D, &qnan, 4u);
+            TestEP2DecodeArgs da = { 1u, D, 1u, 0u };
+            run_flag_check(^(id<MTLComputeCommandEncoder> enc) {
+                [enc setComputePipelineState:psoDecode];
+                [enc setBytes:&da length:sizeof(da) atIndex:0];
+                [enc setBuffer:bXRawQ8 offset:0 atIndex:1];
+                [enc setBuffer:bXDecQ8 offset:0 atIndex:2];
+                [enc setBuffer:bStatus offset:0 atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(D / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }, "test7e decode_act Q8 NaN scale did not set status_flag");
+        }
+        // 3) reduce_q8_0 / reduce_f16 / pack_q8_0_f32 / pack_f16_f32 NaN + FP16 overflow + accum=1.
+        std::memset(bDown.contents, 0, static_cast<size_t>(D) * sizeof(float));
+        static_cast<float *>(bDown.contents)[7] = std::numeric_limits<float>::quiet_NaN();
+        MochiQ4EP2TokReduce tm1{};
+        tm1.count = 1u;
+        tm1.weights[0] = 1.0f;
+        MochiQ4EP2ReduceArgs ra_bad = { 1u, 1u, D, 0u };
+        run_flag_check(^(id<MTLComputeCommandEncoder> enc) {
+            [enc setComputePipelineState:psoRedQ8];
+            [enc setBytes:&ra_bad length:sizeof(ra_bad) atIndex:0];
+            [enc setBuffer:bDown offset:0 atIndex:1];
+            [enc setBytes:&tm1 length:sizeof(tm1) atIndex:2];
+            [enc setBuffer:bYQ8 offset:0 atIndex:3];
+            [enc setBuffer:bStatus offset:0 atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(D / 64u, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        }, "test7e reduce_q8_0 NaN did not set status_flag");
+        run_flag_check(^(id<MTLComputeCommandEncoder> enc) {
+            [enc setComputePipelineState:psoRedF16];
+            [enc setBytes:&ra_bad length:sizeof(ra_bad) atIndex:0];
+            [enc setBuffer:bDown offset:0 atIndex:1];
+            [enc setBytes:&tm1 length:sizeof(tm1) atIndex:2];
+            [enc setBuffer:bYF16 offset:0 atIndex:3];
+            [enc setBuffer:bStatus offset:0 atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(D / 64u, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        }, "test7e reduce_f16 NaN did not set status_flag");
+        static_cast<float *>(bDown.contents)[7] = 70000.0f;
+        run_flag_check(^(id<MTLComputeCommandEncoder> enc) {
+            [enc setComputePipelineState:psoRedF16];
+            [enc setBytes:&ra_bad length:sizeof(ra_bad) atIndex:0];
+            [enc setBuffer:bDown offset:0 atIndex:1];
+            [enc setBytes:&tm1 length:sizeof(tm1) atIndex:2];
+            [enc setBuffer:bYF16 offset:0 atIndex:3];
+            [enc setBuffer:bStatus offset:0 atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(D / 64u, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        }, "test7e reduce_f16 overflow did not set status_flag");
+        MochiQ4EP2ReduceArgs ra_acc1 = { 1u, 1u, D, 1u };
+        run_flag_check(^(id<MTLComputeCommandEncoder> enc) {
+            [enc setComputePipelineState:psoRedQ8];
+            [enc setBytes:&ra_acc1 length:sizeof(ra_acc1) atIndex:0];
+            [enc setBuffer:bDown offset:0 atIndex:1];
+            [enc setBytes:&tm1 length:sizeof(tm1) atIndex:2];
+            [enc setBuffer:bYQ8 offset:0 atIndex:3];
+            [enc setBuffer:bStatus offset:0 atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(D / 64u, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        }, "test7e reduce_q8_0 accum=1 did not fail closed");
+        static_cast<float *>(bDown.contents)[7] = std::numeric_limits<float>::quiet_NaN();
+        TestEP2PackArgs pa1 = { 1u, D, 0u, 0u };
+        run_flag_check(^(id<MTLComputeCommandEncoder> enc) {
+            [enc setComputePipelineState:psoPackQ8];
+            [enc setBytes:&pa1 length:sizeof(pa1) atIndex:0];
+            [enc setBuffer:bDown offset:0 atIndex:1];
+            [enc setBuffer:bYQ8Pack offset:0 atIndex:2];
+            [enc setBuffer:bStatus offset:0 atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(D / 64u, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        }, "test7e pack_q8_0_f32 NaN did not set status_flag");
+        static_cast<float *>(bDown.contents)[7] = 70000.0f;
+        run_flag_check(^(id<MTLComputeCommandEncoder> enc) {
+            [enc setComputePipelineState:psoPackF16];
+            [enc setBytes:&pa1 length:sizeof(pa1) atIndex:0];
+            [enc setBuffer:bDown offset:0 atIndex:1];
+            [enc setBuffer:bYF16Pack offset:0 atIndex:2];
+            [enc setBuffer:bStatus offset:0 atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(D / 64u, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        }, "test7e pack_f16_f32 overflow did not set status_flag");
+
+        // 4) gu_swiglu_f32 invalid buf_id=99 must leave sentinel untouched (no default: fallback).
+        {
+            float * mp = static_cast<float *>(bMid.contents);
+            for (uint32_t i = 0u; i < F; ++i) mp[i] = 12345.0f;
+            MochiQ4WSBucketTable badTbl{};
+            badTbl.n_unique = 1u;
+            badTbl.buckets[0].expert_id = 0;
+            badTbl.buckets[0].count = 1u;
+            badTbl.buckets[0].pairs[0] = 0u;
+            std::memcpy(bTbl.contents, &badTbl, sizeof(badTbl));
+            MochiQ4ExpLoc badLoc = { 0u, 99u };
+            TestEP2GuArgs ga{};
+            ga.ws.ne00 = static_cast<int32_t>(D);
+            ga.ws.ne01 = static_cast<int32_t>(F);
+            ga.ws.ne02 = 1;
+            ga.ws.nb01 = static_cast<uint64_t>(n_ib_iq) * sizeof(TestBlockIQ4XS);
+            ga.ws.nb02 = gateBytes;
+            ga.ws.ne11 = 1;
+            ga.ws.nb11 = static_cast<uint64_t>(D) * sizeof(float);
+            ga.ws.nb12 = static_cast<uint64_t>(D) * sizeof(float);
+            ga.ws.ne20 = 1;
+            ga.ws.ne21 = 1;
+            ga.ws.nb21 = 4u;
+            ga.ws.dst_nb1 = static_cast<uint64_t>(F) * sizeof(float);
+            ga.ws.dst_nb2 = ga.ws.dst_nb1;
+            ga.gate_off = gateOff;
+            ga.up_off = upOff;
+            ga.clamp_f32 = 0.0f;
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:psoGuSw];
+            [enc setBytes:&ga length:sizeof(ga) atIndex:0];
+            [enc setBuffer:slabBufs[0] offset:0 atIndex:1];
+            [enc setBuffer:bX offset:0 atIndex:2];
+            [enc setBuffer:bTbl offset:0 atIndex:3];
+            [enc setBuffer:bMid offset:0 atIndex:4];
+            [enc setBytes:&badLoc length:sizeof(badLoc) atIndex:5];
+            [enc setBuffer:slabBufs[1] offset:0 atIndex:6];
+            for (int si = 0; si < MOCHI_Q4_WS_T1_BUFS; ++si) {
+                [enc setBuffer:slabBufs[0] offset:0 atIndex:static_cast<NSUInteger>(7 + si)];
+            }
+            [enc setBuffer:slabBufs[2] offset:0 atIndex:23];
+            [enc dispatchThreadgroups:MTLSizeMake((F + 7u) / 8u, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            require_or_fail(cb.status == MTLCommandBufferStatusCompleted, "test7e bad buf_id CB failed");
+            for (uint32_t i = 0u; i < F; ++i) {
+                require_or_fail(mp[i] == 12345.0f, "test7e gu_swiglu invalid buf_id wrote dst");
+            }
+        }
+    }
+
+    const std::string hw = e2e_hw_machine();
+    std::fprintf(stderr,
+                 "TEST7E_BENCH_JSON={\"d_model\":2048,\"d_ff\":512,\"n_tok\":9,\"gpu_us\":%u,\"fused_gpu_us\":%.1f,\"wall_us\":%.1f,\"wrap_calls\":%u,\"max_cpu_err\":%.6f,\"max_fused_err\":%.6f,\"hw_machine\":\"%s\"}\n",
+                 bench_gpu_us, bench_fused_gpu_us, bench_wall_us, wrap_calls, worst_abs_err, worst_fused_err, hw.c_str());
+    std::fprintf(stderr,
+                 "test7e ep2_7e_scale_ok=1 ep2_7e_fused_ok=1 ep2_7e_nan_guard_ok=1 ep2_7e_wrap_ok=1\n");
+}
+
 int main(int argc, char ** argv) {
     if (argc < 2) {
         std::fprintf(stderr, "usage: %s <qwen4exp-fixture.gguf> [ws_q4_gemm.metallib]\n", argv[0]);
@@ -1741,6 +2588,9 @@ int main(int argc, char ** argv) {
         setenv("MOCHI_WS_METALLIB_PATH", ws_metallib_path, 1);
     }
     test_q4_ep2_gpu_and_wire_smoke(fix_dir);
+
+    std::fprintf(stderr, "\n=== TEST 7e: Real-scale D=2048 F=512 E=256 EP=2 parity + Wave 6 kernels ===\n");
+    test_q4_ep2_real_scale_7e();
 
     mochi_mtlio_shutdown();
     std::fprintf(stderr, "\nMETAL_E2E_ALL_PASS=1\n");

@@ -21,6 +21,7 @@ constexpr int32_t kGGMLTypeIQ4XS = 23;
 constexpr size_t kBucketSlotStride = (sizeof(MochiQ4WSBucketTable) + 255ULL) & ~255ULL;
 constexpr size_t kBucketRingSlots = 128;
 constexpr size_t kBucketRingBytes = kBucketSlotStride * kBucketRingSlots;
+constexpr uint32_t kMaxWavesPerCB = static_cast<uint32_t>(kBucketRingSlots / 3); // 42 waves/CB guard matching 3 dispatches/wave.
 
 struct WSGemmState {
     std::mutex mu;
@@ -43,6 +44,12 @@ struct WSGemmState {
 struct EP2ExecCtx {
     std::mutex mu;
     id<MTLCommandQueue> cmdQ = nil;
+    id resSet = nil; // id<MTLResidencySet> on iOS 18+ / macOS 15+
+    std::vector<id<MTLBuffer>> resSlabs;
+    bool resSetDirty = false;
+    bool resSetAttached = false;
+    id<MTLBuffer> ep2BucketRing = nil; // Private untracked ring isolating EP=2 from ggml-metal/s.bucketRing.
+    uint32_t ep2RingCursor = 0U;
     id<MTLBuffer> xBuf = nil;
     id<MTLBuffer> gateBuf = nil;
     id<MTLBuffer> upBuf = nil;
@@ -67,15 +74,87 @@ EP2ExecCtx & ep2_exec_ctx() {
     return c;
 }
 
-bool ensure_shared_buf(id<MTLDevice> dev, id<MTLBuffer> __strong & buf, size_t & cap, size_t need) {
+// Used exclusively for EP2ExecCtx private scratch buffers synchronized via explicit memory barriers.
+bool ensure_shared_buf(
+    id<MTLDevice> dev,
+    id<MTLBuffer> __strong & buf,
+    size_t & cap,
+    size_t need,
+    bool * out_reallocated = nullptr
+) {
     if (need == 0) need = 16;
     if (buf && cap >= need) return true;
     const size_t allocBytes = (need + 4095ULL) & ~4095ULL;
-    id<MTLBuffer> next = [dev newBufferWithLength:allocBytes options:MTLResourceStorageModeShared];
+    const MTLResourceOptions opts = MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked;
+    id<MTLBuffer> next = [dev newBufferWithLength:allocBytes options:opts];
     if (!next) return false;
     buf = next;
     cap = allocBytes;
+    if (out_reallocated) *out_reallocated = true;
     return true;
+}
+
+void detach_and_clear_residency_locked(EP2ExecCtx & c) {
+    c.resSetDirty = false;
+    if (c.resSet) {
+        if (@available(iOS 18.0, macOS 15.0, *)) {
+            id<MTLResidencySet> rs = static_cast<id<MTLResidencySet>>(c.resSet);
+            if (c.cmdQ && c.resSetAttached) {
+                [c.cmdQ removeResidencySet:rs];
+            }
+            [rs endResidency];
+            [rs removeAllAllocations];
+            [rs commit];
+        }
+        c.resSet = nil;
+    }
+    c.resSetAttached = false;
+    c.resSlabs.clear();
+}
+
+void sync_residency_locked(id<MTLDevice> dev, EP2ExecCtx & c) {
+    if (!dev || !c.cmdQ) return;
+    if (@available(iOS 18.0, macOS 15.0, *)) {
+        const bool hasAny = !c.resSlabs.empty() || c.xBuf || c.gateBuf || c.upBuf ||
+                            c.midBuf || c.downBuf || c.yBuf || c.ep2BucketRing;
+        if (!hasAny) {
+            detach_and_clear_residency_locked(c);
+            return;
+        }
+        if (!c.resSetDirty && c.resSet) return;
+        if (!c.resSet) {
+            MTLResidencySetDescriptor * desc = [[MTLResidencySetDescriptor alloc] init];
+            desc.label = @"mochi.ep2.residency";
+            desc.initialCapacity = static_cast<NSUInteger>(MOCHI_Q4_WS_MAX_SLABS + 8U);
+            NSError * err = nil;
+            id<MTLResidencySet> rs = [dev newResidencySetWithDescriptor:desc error:&err];
+            if (!rs || err != nil) {
+                c.resSetDirty = false;
+                return;
+            }
+            c.resSet = rs;
+        }
+        id<MTLResidencySet> rs = static_cast<id<MTLResidencySet>>(c.resSet);
+        [rs removeAllAllocations];
+        for (id<MTLBuffer> sb : c.resSlabs) {
+            if (sb) [rs addAllocation:sb];
+        }
+        id<MTLBuffer> scratch[7] = {
+            c.xBuf, c.gateBuf, c.upBuf, c.midBuf, c.downBuf, c.yBuf, c.ep2BucketRing
+        };
+        for (id<MTLBuffer> b : scratch) {
+            if (b) [rs addAllocation:b];
+        }
+        [rs commit];
+        [rs requestResidency];
+        if (!c.resSetAttached) {
+            [c.cmdQ addResidencySet:rs];
+            c.resSetAttached = true;
+        }
+        c.resSetDirty = false;
+    } else {
+        c.resSetDirty = false;
+    }
 }
 
 bool mul_add_u64_ok(uint64_t a, uint64_t b, uint64_t add, uint64_t * out) {
@@ -191,6 +270,9 @@ void mochi_q4_ws_shutdown(void) {
     {
         EP2ExecCtx & c = ep2_exec_ctx();
         std::lock_guard<std::mutex> lk(c.mu);
+        detach_and_clear_residency_locked(c);
+        c.ep2BucketRing = nil;
+        c.ep2RingCursor = 0U;
         c.cmdQ = nil;
         c.xBuf = nil;
         c.gateBuf = nil;
@@ -540,7 +622,51 @@ int32_t mochi_q4_ep2_post_is_ready(void) {
     return s.ep2PostReady ? 1 : 0;
 }
 
-int32_t mochi_q4_ws_encode_table(
+// Wave 6 additive ABI (add matching prototype to MochiWSGemm.h on integration).
+int32_t mochi_q4_ep2_set_residency_slabs(void * const * slab_bufs, uint32_t n_slabs);
+
+int32_t mochi_q4_ep2_set_residency_slabs(void * const * slab_bufs, uint32_t n_slabs) {
+    if (n_slabs > MOCHI_Q4_WS_MAX_SLABS) return -1;
+    if (n_slabs > 0U && !slab_bufs) return -1;
+    for (uint32_t i = 0U; i < n_slabs; ++i) {
+        if (!slab_bufs[i]) return -1;
+    }
+
+    // Lock order strictly matches mochi_q4_ep2_exec_layer_gpu (ws_state().mu -> release -> ctx.mu).
+    id<MTLDevice> dev = nil;
+    if (n_slabs > 0U) {
+        WSGemmState & s = ws_state();
+        std::lock_guard<std::mutex> lk(s.mu);
+        dev = s.dev;
+    }
+    if (n_slabs > 0U && !dev) {
+        dev = MTLCreateSystemDefaultDevice();
+    }
+
+    EP2ExecCtx & ctx = ep2_exec_ctx();
+    std::lock_guard<std::mutex> lk(ctx.mu);
+    @autoreleasepool {
+        if (n_slabs == 0U) {
+            detach_and_clear_residency_locked(ctx);
+            return 0;
+        }
+        if (!dev) return -2;
+        if (!ctx.cmdQ) {
+            ctx.cmdQ = [dev newCommandQueue];
+            if (!ctx.cmdQ) return -2;
+        }
+        ctx.resSlabs.clear();
+        ctx.resSlabs.reserve(n_slabs);
+        for (uint32_t i = 0U; i < n_slabs; ++i) {
+            ctx.resSlabs.push_back((__bridge id<MTLBuffer>)slab_bufs[i]);
+        }
+        ctx.resSetDirty = true;
+        sync_residency_locked(dev, ctx);
+    }
+    return 0;
+}
+
+static int32_t validate_and_encode_ws_table(
     void * mtl_encoder_ptr,
     int32_t src0_type,
     const MochiQ4WSKargs * args,
@@ -552,7 +678,10 @@ int32_t mochi_q4_ws_encode_table(
     void * stg_buf,
     void * t2_buf,
     void * const * t1_bufs,
-    int32_t has_src3
+    int32_t has_src3,
+    id<MTLBuffer> ring_override,
+    size_t tbl_off_override,
+    bool copy_tbl
 ) {
     if (has_src3 != 0) return 0;
     if (!mtl_encoder_ptr || !args || !prebuilt_tbl || !src0_fb_buf || !src1_buf || !dst_buf || !locs) {
@@ -628,18 +757,25 @@ int32_t mochi_q4_ws_encode_table(
     }
 
     id<MTLComputePipelineState> pso = nil;
-    id<MTLBuffer> ring = nil;
+    id<MTLBuffer> ring = ring_override;
+    size_t tbl_off = tbl_off_override;
     {
         WSGemmState & s = ws_state();
         std::lock_guard<std::mutex> lk(s.mu);
-        if (!s.ready || !s.bucketRing) return 0;
+        if (!s.ready || (!ring && !s.bucketRing)) return 0;
         pso = (src0_type == kGGMLTypeIQ4XS) ? s.psoIQ4XS : s.psoQ4K;
-        ring = s.bucketRing;
+        if (!ring) ring = s.bucketRing;
     }
 
-    const uint32_t slot = ws_state().ringCursor.fetch_add(1U, std::memory_order_relaxed) % kBucketRingSlots;
-    const size_t tbl_off = static_cast<size_t>(slot) * kBucketSlotStride;
-    std::memcpy(static_cast<uint8_t *>(ring.contents) + tbl_off, prebuilt_tbl, sizeof(MochiQ4WSBucketTable));
+    if (ring_override) {
+        if (tbl_off > ring.length || sizeof(MochiQ4WSBucketTable) > ring.length - tbl_off) return 0;
+    } else {
+        const uint32_t slot = ws_state().ringCursor.fetch_add(1U, std::memory_order_relaxed) % kBucketRingSlots;
+        tbl_off = static_cast<size_t>(slot) * kBucketSlotStride;
+    }
+    if (copy_tbl) {
+        std::memcpy(static_cast<uint8_t *>(ring.contents) + tbl_off, prebuilt_tbl, sizeof(MochiQ4WSBucketTable));
+    }
 
     id<MTLBuffer> dummy = bSrc0FB;
     [enc setComputePipelineState:pso];
@@ -661,6 +797,28 @@ int32_t mochi_q4_ws_encode_table(
     [enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
     ws_state().dispatchCount.fetch_add(1ULL, std::memory_order_relaxed);
     return 1;
+}
+
+int32_t mochi_q4_ws_encode_table(
+    void * mtl_encoder_ptr,
+    int32_t src0_type,
+    const MochiQ4WSKargs * args,
+    void * src0_fb_buf, size_t src0_fb_off,
+    void * src1_buf, size_t src1_off,
+    const MochiQ4WSBucketTable * prebuilt_tbl,
+    void * dst_buf, size_t dst_off,
+    const MochiQ4ExpLoc * locs,
+    void * stg_buf,
+    void * t2_buf,
+    void * const * t1_bufs,
+    int32_t has_src3
+) {
+    return validate_and_encode_ws_table(
+        mtl_encoder_ptr, src0_type, args,
+        src0_fb_buf, src0_fb_off, src1_buf, src1_off,
+        prebuilt_tbl, dst_buf, dst_off, locs, stg_buf, t2_buf, t1_bufs, has_src3,
+        nil, 0U, true
+    );
 }
 
 int32_t mochi_q4_ep2_exec_layer_gpu(
@@ -726,18 +884,25 @@ int32_t mochi_q4_ep2_exec_layer_gpu(
     }
 
     id<MTLDevice> dev = nil;
+    // Retain all 4 PSOs strongly locally for commandBufferWithUnretainedReferences lifetime safety.
+    id<MTLComputePipelineState> psoIQ4XS = nil;
+    id<MTLComputePipelineState> psoQ4K = nil;
     id<MTLComputePipelineState> psoSwiGLU = nil;
     id<MTLComputePipelineState> psoReduce = nil;
     {
         WSGemmState & s = ws_state();
         std::lock_guard<std::mutex> lk(s.mu);
-        if (!s.ready || !s.ep2PostReady || !s.dev || !s.psoSwiGLU || !s.psoReduce) {
+        if (!s.ready || !s.ep2PostReady || !s.dev || !s.psoIQ4XS || !s.psoQ4K || !s.psoSwiGLU || !s.psoReduce) {
             return -1;
         }
         dev = s.dev;
+        psoIQ4XS = s.psoIQ4XS;
+        psoQ4K = s.psoQ4K;
         psoSwiGLU = s.psoSwiGLU;
         psoReduce = s.psoReduce;
     }
+    (void)psoIQ4XS;
+    (void)psoQ4K;
 
     void * bSrc0FB = slab_bufs[0];
     void * bStg = (n_slabs > 1U) ? slab_bufs[1] : nullptr;
@@ -781,17 +946,50 @@ int32_t mochi_q4_ep2_exec_layer_gpu(
                 continue;
             }
 
+            // Pre-size all EP=2 scratch buffers and commit MTLResidencySet OUTSIDE any open command buffer.
+            uint32_t per_tok_cnt[MOCHI_Q4_WS_MAX_TOK]{};
+            uint32_t tile_max_ne20 = 0U;
+            for (uint32_t ti : tile_pairs) {
+                const uint32_t lt = static_cast<uint32_t>(pairs[ti].tok_idx) - t0;
+                if (lt < tc && ++per_tok_cnt[lt] > tile_max_ne20) {
+                    tile_max_ne20 = per_tok_cnt[lt];
+                }
+            }
+            if (tile_max_ne20 > MOCHI_Q4_WS_MAX_PAIRS) tile_max_ne20 = MOCHI_Q4_WS_MAX_PAIRS;
+            if (tile_max_ne20 == 0U) return -3;
+
             const size_t xBytes = static_cast<size_t>(tc) * d_model * sizeof(float);
             const size_t yBytes = xBytes;
-            if (!ensure_shared_buf(dev, ctx.xBuf, ctx.xCap, xBytes) ||
-                !ensure_shared_buf(dev, ctx.yBuf, ctx.yCap, yBytes)) {
+            const size_t maxMidBytes = static_cast<size_t>(tc) * tile_max_ne20 * d_ff * sizeof(float);
+            const size_t maxDownBytes = static_cast<size_t>(tc) * tile_max_ne20 * d_model * sizeof(float);
+            bool any_realloc = false;
+            if (!ctx.ep2BucketRing) {
+                const MTLResourceOptions rOpts = MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked;
+                ctx.ep2BucketRing = [dev newBufferWithLength:kBucketRingBytes options:rOpts];
+                if (!ctx.ep2BucketRing) return -2;
+                ctx.ep2RingCursor = 0U;
+                any_realloc = true;
+            }
+            if (!ensure_shared_buf(dev, ctx.xBuf, ctx.xCap, xBytes, &any_realloc) ||
+                !ensure_shared_buf(dev, ctx.yBuf, ctx.yCap, yBytes, &any_realloc) ||
+                !ensure_shared_buf(dev, ctx.gateBuf, ctx.gateCap, maxMidBytes, &any_realloc) ||
+                !ensure_shared_buf(dev, ctx.upBuf, ctx.upCap, maxMidBytes, &any_realloc) ||
+                !ensure_shared_buf(dev, ctx.midBuf, ctx.midCap, maxMidBytes, &any_realloc) ||
+                !ensure_shared_buf(dev, ctx.downBuf, ctx.downCap, maxDownBytes, &any_realloc)) {
                 return -2;
             }
+            if (any_realloc) ctx.resSetDirty = true;
+            sync_residency_locked(dev, ctx);
+
             std::memcpy(ctx.xBuf.contents, x_in + static_cast<size_t>(t0) * d_model, xBytes);
 
             done.assign(tile_pairs.size(), 0U);
             size_t remaining = tile_pairs.size();
             uint32_t wave_idx = 0U;
+            uint32_t waves_in_cb = 0U;
+            ctx.ep2RingCursor = 0U;
+            id<MTLCommandBuffer> cb = nil;
+            id<MTLComputeCommandEncoder> enc = nil;
 
             while (remaining > 0U) {
                 MochiQ4WSBucketTable tbl{};
@@ -832,6 +1030,8 @@ int32_t mochi_q4_ep2_exec_layer_gpu(
                     ++placed;
                 }
                 if (placed == 0U || ne20 == 0U || tbl.n_unique == 0U) {
+                    if (enc) { [enc endEncoding]; enc = nil; }
+                    cb = nil;
                     return -3;
                 }
                 remaining -= placed;
@@ -839,10 +1039,17 @@ int32_t mochi_q4_ep2_exec_layer_gpu(
                 const size_t midElems = static_cast<size_t>(tc) * ne20 * d_ff;
                 const size_t midBytes = midElems * sizeof(float);
                 const size_t downBytes = static_cast<size_t>(tc) * ne20 * d_model * sizeof(float);
-                if (!ensure_shared_buf(dev, ctx.gateBuf, ctx.gateCap, midBytes) ||
-                    !ensure_shared_buf(dev, ctx.upBuf, ctx.upCap, midBytes) ||
-                    !ensure_shared_buf(dev, ctx.midBuf, ctx.midCap, midBytes) ||
-                    !ensure_shared_buf(dev, ctx.downBuf, ctx.downCap, downBytes)) {
+                // Read-only capacity check: never reallocate buffers or mutate resSet inside an open CB.
+                if (!ctx.xBuf || ctx.xCap < xBytes ||
+                    !ctx.yBuf || ctx.yCap < yBytes ||
+                    !ctx.gateBuf || ctx.gateCap < midBytes ||
+                    !ctx.upBuf || ctx.upCap < midBytes ||
+                    !ctx.midBuf || ctx.midCap < midBytes ||
+                    !ctx.downBuf || ctx.downCap < downBytes ||
+                    !ctx.ep2BucketRing || ctx.ep2BucketRing.length < kBucketRingBytes ||
+                    ctx.ep2RingCursor >= kBucketRingSlots) {
+                    if (enc) { [enc endEncoding]; enc = nil; }
+                    cb = nil;
                     return -2;
                 }
 
@@ -876,24 +1083,48 @@ int32_t mochi_q4_ep2_exec_layer_gpu(
                 dn_args.dst_nb1 = static_cast<uint64_t>(d_model) * sizeof(float);
                 dn_args.dst_nb2 = static_cast<uint64_t>(ne20) * dn_args.dst_nb1;
 
-                id<MTLCommandBuffer> cb = [ctx.cmdQ commandBuffer];
-                id<MTLComputeCommandEncoder> enc = cb ? [cb computeCommandEncoder] : nil;
-                if (!cb || !enc) return -2;
+                if (!cb) {
+                    cb = [ctx.cmdQ commandBufferWithUnretainedReferences];
+                    enc = cb ? [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent] : nil;
+                    if (!cb || !enc) {
+                        enc = nil;
+                        cb = nil;
+                        return -2;
+                    }
+                    waves_in_cb = 0U;
+                    ctx.ep2RingCursor = 0U;
+                }
 
-                const int32_t ok_g = mochi_q4_ws_encode_table(
+                // Barrier 4: serialize wave w+1 scratch reuse and yBuf accum=1 read after wave w.
+                if (waves_in_cb > 0U) {
+                    id<MTLResource> r4[5] = { ctx.gateBuf, ctx.upBuf, ctx.midBuf, ctx.downBuf, ctx.yBuf };
+                    [enc memoryBarrierWithResources:r4 count:5];
+                }
+
+                const size_t tbl_off = static_cast<size_t>(ctx.ep2RingCursor++) * kBucketSlotStride;
+                const int32_t ok_g = validate_and_encode_ws_table(
                     (__bridge void *)enc, kGGMLTypeIQ4XS, &gu_args,
                     bSrc0FB, 0, (__bridge void *)ctx.xBuf, 0, &tbl,
-                    (__bridge void *)ctx.gateBuf, 0, locs_gate, bStg, bT2, t1_ptrs, 0
+                    (__bridge void *)ctx.gateBuf, 0, locs_gate, bStg, bT2, t1_ptrs, 0,
+                    ctx.ep2BucketRing, tbl_off, true
                 );
-                const int32_t ok_u = ok_g ? mochi_q4_ws_encode_table(
+                // gate and up share read-only xBuf/tbl_off and write disjoint outputs: no barrier between them.
+                const int32_t ok_u = ok_g ? validate_and_encode_ws_table(
                     (__bridge void *)enc, kGGMLTypeIQ4XS, &gu_args,
                     bSrc0FB, 0, (__bridge void *)ctx.xBuf, 0, &tbl,
-                    (__bridge void *)ctx.upBuf, 0, locs_up, bStg, bT2, t1_ptrs, 0
+                    (__bridge void *)ctx.upBuf, 0, locs_up, bStg, bT2, t1_ptrs, 0,
+                    ctx.ep2BucketRing, tbl_off, false
                 ) : 0;
                 if (!ok_g || !ok_u) {
                     [enc endEncoding];
+                    enc = nil;
+                    cb = nil;
                     return -2;
                 }
+
+                // Barrier 1: make gateBuf and upBuf visible to psoSwiGLU.
+                id<MTLResource> r1[2] = { ctx.gateBuf, ctx.upBuf };
+                [enc memoryBarrierWithResources:r1 count:2];
 
                 MochiQ4EP2SwiGLUArgs sw_args{};
                 sw_args.n_elems = static_cast<uint32_t>(midElems);
@@ -906,15 +1137,26 @@ int32_t mochi_q4_ep2_exec_layer_gpu(
                 const NSUInteger sw_groups = static_cast<NSUInteger>((midElems + 255ULL) / 256ULL);
                 [enc dispatchThreadgroups:MTLSizeMake(sw_groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-                const int32_t ok_d = mochi_q4_ws_encode_table(
+                // Barrier 2: make midBuf visible to down Q4_K dispatch.
+                id<MTLResource> r2[1] = { ctx.midBuf };
+                [enc memoryBarrierWithResources:r2 count:1];
+
+                const int32_t ok_d = validate_and_encode_ws_table(
                     (__bridge void *)enc, kGGMLTypeQ4K, &dn_args,
                     bSrc0FB, 0, (__bridge void *)ctx.midBuf, 0, &tbl,
-                    (__bridge void *)ctx.downBuf, 0, locs_down, bStg, bT2, t1_ptrs, 0
+                    (__bridge void *)ctx.downBuf, 0, locs_down, bStg, bT2, t1_ptrs, 0,
+                    ctx.ep2BucketRing, tbl_off, false
                 );
                 if (!ok_d) {
                     [enc endEncoding];
+                    enc = nil;
+                    cb = nil;
                     return -2;
                 }
+
+                // Barrier 3: make downBuf visible to weighted reduce dispatch.
+                id<MTLResource> r3[1] = { ctx.downBuf };
+                [enc memoryBarrierWithResources:r3 count:1];
 
                 MochiQ4EP2ReduceArgs red_args{};
                 red_args.n_tok = tc;
@@ -929,22 +1171,31 @@ int32_t mochi_q4_ep2_exec_layer_gpu(
                 const NSUInteger rgx = static_cast<NSUInteger>((d_model + 63U) / 64U);
                 [enc dispatchThreadgroups:MTLSizeMake(rgx, tc, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 
-                [enc endEncoding];
-                const auto wt0 = std::chrono::steady_clock::now();
-                [cb commit];
-                [cb waitUntilCompleted];
-                const auto wt1 = std::chrono::steady_clock::now();
-                if (cb.status != MTLCommandBufferStatusCompleted) {
-                    return -2;
-                }
-                const double g0 = cb.GPUStartTime;
-                const double g1 = cb.GPUEndTime;
-                if (g1 > g0) {
-                    total_gpu_us += (g1 - g0) * 1.0e6;
-                } else {
-                    total_gpu_us += std::chrono::duration<double, std::micro>(wt1 - wt0).count();
-                }
                 ++wave_idx;
+                ++waves_in_cb;
+
+                if (remaining == 0U || waves_in_cb >= kMaxWavesPerCB) {
+                    [enc endEncoding];
+                    enc = nil;
+                    const auto wt0 = std::chrono::steady_clock::now();
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                    const auto wt1 = std::chrono::steady_clock::now();
+                    const MTLCommandBufferStatus st = cb.status;
+                    const double g0 = cb.GPUStartTime;
+                    const double g1 = cb.GPUEndTime;
+                    cb = nil;
+                    if (st != MTLCommandBufferStatusCompleted) {
+                        return -2;
+                    }
+                    if (g1 > g0) {
+                        total_gpu_us += (g1 - g0) * 1.0e6;
+                    } else {
+                        total_gpu_us += std::chrono::duration<double, std::micro>(wt1 - wt0).count();
+                    }
+                    waves_in_cb = 0U;
+                    ctx.ep2RingCursor = 0U;
+                }
             }
 
             std::memcpy(y_out + static_cast<size_t>(t0) * d_model, ctx.yBuf.contents, yBytes);

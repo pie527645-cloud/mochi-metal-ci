@@ -1157,7 +1157,8 @@ public final class MochiEngine: @unchecked Sendable {
                         return
                     }
                     _ = modelDir.path.withCString { dirPtr in mochi_ep2_set_model_dir(dirPtr) }
-                    _ = mochi_mtlio_init()
+                    // ds4_open() configures the bounded staging ring before calling mochi_mtlio_init(),
+                    // avoiding the redundant 8 x 4 MiB = 32 MiB cold-start allocation spike.
                     let effKVMode: MiniCPM5KVMode = .tail2Q8Q4
                     let snapPre = Self.memorySnapshot()
                     let clamped: Int

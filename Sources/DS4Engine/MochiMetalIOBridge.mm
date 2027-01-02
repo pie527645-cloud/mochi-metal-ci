@@ -136,7 +136,9 @@ struct MTLIOState {
     uint64_t prefetchClock = 0;
     AsyncTicket tickets[kMaxAsyncTickets];
     std::condition_variable slotCV;
+    std::condition_variable waitPfCV;
     std::condition_variable callsCV;
+    uint32_t inflightPrefetchWaiters = 0;
     uint32_t activeCalls = 0;
     bool shuttingDown = false;
     std::atomic<uint32_t> inflightCBs{0};
@@ -176,8 +178,58 @@ size_t clamp_ring_depth(size_t depth) {
 
 size_t clamp_reserve_slots(size_t ringDepth, size_t reqReserve) {
     const size_t maxReserve = std::max<size_t>(1, ringDepth / 2);
-    const size_t raw = (reqReserve == 0) ? std::min<size_t>(kDefaultMinSyncReserveSlots, maxReserve) : reqReserve;
+    // Auto reserve scales so large prefetch rings keep foreground double-buffering fed (e.g. rd=26/32 -> 12 sync slots, rd=4 -> 2, rd=8 -> 4).
+    const size_t autoReserve = (ringDepth >= 24)
+        ? std::min<size_t>(12, maxReserve)
+        : std::min<size_t>(std::max<size_t>(kDefaultMinSyncReserveSlots, ringDepth / 2), maxReserve);
+    const size_t raw = (reqReserve == 0) ? autoReserve : reqReserve;
     return std::clamp<size_t>(raw, 1, maxReserve);
+}
+
+// Caller holds s.mu. Pops cb/fence into out vectors so ARC release and fence teardown always run outside s.mu.
+bool evict_one_completed_prefetch_locked(
+    MTLIOState & s,
+    std::vector<id> & deadCbs,
+    std::vector<std::shared_ptr<CompletionFence>> & deadFences
+) {
+    size_t evictIdx = SIZE_MAX;
+    uint64_t oldStamp = UINT64_MAX;
+    for (size_t pi = 0; pi < s.prefetchRing.size(); ++pi) {
+        const auto & pf = s.prefetchRing[pi];
+        if (pf.inUse && pf.fence &&
+            pf.fence->done.load(std::memory_order_acquire) &&
+            pf.stamp < oldStamp) {
+            oldStamp = pf.stamp;
+            evictIdx = pi;
+        }
+    }
+    if (evictIdx == SIZE_MAX) return false;
+    auto & ev = s.prefetchRing[evictIdx];
+    if (ev.slotIdx < s.slotBusy.size()) s.slotBusy[ev.slotIdx] = false;
+    if (ev.cb) deadCbs.push_back(std::move(ev.cb));
+    if (ev.fence) deadFences.push_back(std::move(ev.fence));
+    ev.cb = nil;
+    ev.fence.reset();
+    ev.slotIdx = SIZE_MAX;
+    ev.inUse = false;
+    return true;
+}
+
+bool pop_oldest_inflight_prefetch_locked(MTLIOState & s, PrefetchEntry & out) {
+    size_t oldIdx = SIZE_MAX;
+    uint64_t oldStamp = UINT64_MAX;
+    for (size_t pi = 0; pi < s.prefetchRing.size(); ++pi) {
+        const auto & pf = s.prefetchRing[pi];
+        if (pf.inUse && pf.fence && pf.slotIdx < s.slotBusy.size() && pf.stamp < oldStamp) {
+            oldStamp = pf.stamp;
+            oldIdx = pi;
+        }
+    }
+    if (oldIdx == SIZE_MAX) return false;
+    out = std::move(s.prefetchRing[oldIdx]);
+    s.prefetchRing[oldIdx] = PrefetchEntry{};
+    s.inflightPrefetchWaiters++;
+    return true;
 }
 
 bool parse_env_size(const char * name, size_t * outVal) {
@@ -739,22 +791,58 @@ int32_t mochi_mtlio_read_chunk(const char * path, uint64_t file_offset, void * d
             if (alignedLen <= slotCap) {
                 size_t slotIdx = SIZE_MAX;
                 id<MTLBuffer> stageBuf = nil;
-                {
-                    std::unique_lock<std::mutex> lk(s.mu);
-                    s.slotCV.wait(lk, [&]() {
-                        for (size_t i = 0; i < s.slotBusy.size(); ++i) {
-                            if (!s.slotBusy[i]) return true;
+                for (;;) {
+                    std::vector<id> deadCbs;
+                    std::vector<std::shared_ptr<CompletionFence>> deadFences;
+                    PrefetchEntry waitPf;
+                    bool needWaitPf = false;
+                    {
+                        std::unique_lock<std::mutex> lk(s.mu);
+                        size_t freeCnt = 0;
+                        for (bool busy : s.slotBusy) if (!busy) ++freeCnt;
+                        if (freeCnt == 0) {
+                            (void)evict_one_completed_prefetch_locked(s, deadCbs, deadFences);
+                            freeCnt = 0;
+                            for (bool busy : s.slotBusy) if (!busy) ++freeCnt;
                         }
-                        return s.stagingPool.empty();
-                    });
-                    for (size_t i = 0; i < s.slotBusy.size(); ++i) {
-                        if (!s.slotBusy[i]) {
-                            s.slotBusy[i] = true;
-                            slotIdx = i;
-                            stageBuf = s.stagingPool[i];
-                            break;
+                        if (freeCnt == 0 && !s.stagingPool.empty()) {
+                            needWaitPf = pop_oldest_inflight_prefetch_locked(s, waitPf);
+                        }
+                        if (!needWaitPf) {
+                            s.slotCV.wait(lk, [&]() {
+                                for (size_t i = 0; i < s.slotBusy.size(); ++i) {
+                                    if (!s.slotBusy[i]) return true;
+                                }
+                                return s.stagingPool.empty();
+                            });
+                            for (size_t i = 0; i < s.slotBusy.size(); ++i) {
+                                if (!s.slotBusy[i]) {
+                                    s.slotBusy[i] = true;
+                                    slotIdx = i;
+                                    stageBuf = s.stagingPool[i];
+                                    break;
+                                }
+                            }
                         }
                     }
+                    deadCbs.clear();
+                    deadFences.clear();
+                    if (needWaitPf) {
+                        if (waitPf.fence) (void)waitPf.fence->wait_ok();
+                        waitPf.cb = nil;
+                        waitPf.fence.reset();
+                        bool notifyDrain = false;
+                        {
+                            std::lock_guard<std::mutex> lk(s.mu);
+                            if (waitPf.slotIdx < s.slotBusy.size()) s.slotBusy[waitPf.slotIdx] = false;
+                            if (s.inflightPrefetchWaiters > 0) s.inflightPrefetchWaiters--;
+                            notifyDrain = (s.inflightPrefetchWaiters == 0);
+                        }
+                        if (notifyDrain) s.waitPfCV.notify_all();
+                        s.slotCV.notify_all();
+                        continue;
+                    }
+                    break;
                 }
                 if (stageBuf) {
                     bool ok = false;
@@ -1118,33 +1206,70 @@ int32_t mochi_mtlio_read_batch(
                         }
                         continue;
                     }
+                    size_t wantSlots = 0;
+                    for (size_t oi = nextOp; oi < ops.size() && wantSlots < maxPerBank; ++oi) {
+                        if (ops[oi].alignedLen > slotCap) break;
+                        ++wantSlots;
+                    }
                     for (;;) {
-                        std::unique_lock<std::mutex> lk(s.mu);
-                        bool anyFree = false;
-                        for (bool busy : s.slotBusy) {
-                            if (!busy) {
-                                anyFree = true;
-                                break;
+                        std::vector<id> deadCbs;
+                        std::vector<std::shared_ptr<CompletionFence>> deadFences;
+                        PrefetchEntry waitPf;
+                        bool needWaitPf = false;
+                        bool needFinishOther = false;
+                        {
+                            std::unique_lock<std::mutex> lk(s.mu);
+                            size_t freeCnt = 0;
+                            for (bool busy : s.slotBusy) if (!busy) ++freeCnt;
+                            // Reclaim completed prefetch slots before falling back to finish_bank (prevents QD=2 starvation).
+                            while (freeCnt < wantSlots &&
+                                   evict_one_completed_prefetch_locked(s, deadCbs, deadFences)) {
+                                ++freeCnt;
+                            }
+                            if (freeCnt == 0 && !s.stagingPool.empty()) {
+                                if (!banks[active ^ 1].opIdx.empty()) {
+                                    needFinishOther = true;
+                                } else {
+                                    needWaitPf = pop_oldest_inflight_prefetch_locked(s, waitPf);
+                                }
+                            }
+                            if (!needFinishOther && !needWaitPf) {
+                                s.slotCV.wait(lk, [&]() {
+                                    for (bool busy : s.slotBusy) if (!busy) return true;
+                                    return s.stagingPool.empty();
+                                });
+                                for (size_t sl = 0; sl < s.slotBusy.size() && nextOp < ops.size() && cur.opIdx.size() < maxPerBank; ++sl) {
+                                    if (ops[nextOp].alignedLen > slotCap) break;
+                                    if (!s.slotBusy[sl]) {
+                                        s.slotBusy[sl] = true;
+                                        cur.slots.push_back(sl);
+                                        cur.bufs.push_back(s.stagingPool[sl]);
+                                        cur.opIdx.push_back(nextOp++);
+                                    }
+                                }
                             }
                         }
-                        if (!anyFree && !s.stagingPool.empty() && !banks[active ^ 1].opIdx.empty()) {
-                            lk.unlock();
+                        deadCbs.clear();
+                        deadFences.clear();
+                        if (needFinishOther) {
                             int32_t rc = finish_bank(banks[active ^ 1]);
                             if (rc != 0) return rc;
                             continue;
                         }
-                        s.slotCV.wait(lk, [&]() {
-                            for (bool busy : s.slotBusy) if (!busy) return true;
-                            return s.stagingPool.empty();
-                        });
-                        for (size_t sl = 0; sl < s.slotBusy.size() && nextOp < ops.size() && cur.opIdx.size() < maxPerBank; ++sl) {
-                            if (ops[nextOp].alignedLen > slotCap) break;
-                            if (!s.slotBusy[sl]) {
-                                s.slotBusy[sl] = true;
-                                cur.slots.push_back(sl);
-                                cur.bufs.push_back(s.stagingPool[sl]);
-                                cur.opIdx.push_back(nextOp++);
+                        if (needWaitPf) {
+                            if (waitPf.fence) (void)waitPf.fence->wait_ok();
+                            waitPf.cb = nil;
+                            waitPf.fence.reset();
+                            bool notifyDrain = false;
+                            {
+                                std::lock_guard<std::mutex> lk(s.mu);
+                                if (waitPf.slotIdx < s.slotBusy.size()) s.slotBusy[waitPf.slotIdx] = false;
+                                if (s.inflightPrefetchWaiters > 0) s.inflightPrefetchWaiters--;
+                                notifyDrain = (s.inflightPrefetchWaiters == 0);
                             }
+                            if (notifyDrain) s.waitPfCV.notify_all();
+                            s.slotCV.notify_all();
+                            continue;
                         }
                         break;
                     }
@@ -1237,6 +1362,8 @@ static int32_t mtlio_prefetch_async_impl(const char * path, const uint64_t * off
             id<MTLIOCommandQueue> queue = nil;
             id<MTLIOFileHandle> handle = nil;
             std::vector<StagedPrefetch> batch;
+            std::vector<id> deadCbs;
+            std::vector<std::shared_ptr<CompletionFence>> deadFences;
             batch.reserve(static_cast<size_t>(count));
             {
                 std::lock_guard<std::mutex> lk(s.mu);
@@ -1285,21 +1412,7 @@ static int32_t mtlio_prefetch_async_impl(const char * path, const uint64_t * off
                     size_t freeCnt = 0;
                     for (bool b : s.slotBusy) if (!b) freeCnt++;
                     if (freeCnt <= reserveSlots) {
-                        size_t evictIdx = SIZE_MAX;
-                        uint64_t oldStamp = UINT64_MAX;
-                        for (size_t pi = 0; pi < s.prefetchRing.size(); ++pi) {
-                            const auto & pf = s.prefetchRing[pi];
-                            if (pf.inUse && pf.fence && pf.fence->done.load(std::memory_order_acquire) && pf.stamp < oldStamp) {
-                                oldStamp = pf.stamp;
-                                evictIdx = pi;
-                            }
-                        }
-                        if (evictIdx == SIZE_MAX) break;
-                        auto & ev = s.prefetchRing[evictIdx];
-                        if (ev.slotIdx < s.slotBusy.size()) s.slotBusy[ev.slotIdx] = false;
-                        ev.inUse = false;
-                        ev.cb = nil;
-                        ev.fence.reset();
+                        if (!evict_one_completed_prefetch_locked(s, deadCbs, deadFences)) break;
                     }
                     size_t slotIdx = SIZE_MAX;
                     id<MTLBuffer> stageBuf = nil;
@@ -1315,6 +1428,9 @@ static int32_t mtlio_prefetch_async_impl(const char * path, const uint64_t * off
                     batch.push_back({offsets[i], lengths[i], aoff, headPad, alen, slotIdx, stageBuf, ++s.prefetchClock});
                 }
             }
+            // Release evicted command buffers and completion fences strictly outside s.mu.
+            deadCbs.clear();
+            deadFences.clear();
             if (batch.empty()) return issued;
 
             id<MTLIOCommandBuffer> cb = [queue commandBuffer];
@@ -1502,11 +1618,20 @@ int32_t mochi_mtlio_submit_batch_async(
         @autoreleasepool {
             std::vector<size_t> acquired;
             std::vector<id<MTLBuffer>> acquiredBufs;
+            std::vector<id> deadCbs;
+            std::vector<std::shared_ptr<CompletionFence>> deadFences;
             {
                 std::lock_guard<std::mutex> lk(s.mu);
                 size_t freeCnt = 0;
                 for (bool busy : s.slotBusy) if (!busy) freeCnt++;
-                if (freeCnt < ops.size()) return -3;
+                while (freeCnt < ops.size() && evict_one_completed_prefetch_locked(s, deadCbs, deadFences)) {
+                    ++freeCnt;
+                }
+                if (freeCnt < ops.size()) {
+                    deadCbs.clear();
+                    deadFences.clear();
+                    return -3;
+                }
                 for (size_t sl = 0; sl < s.slotBusy.size() && acquired.size() < ops.size(); ++sl) {
                     if (!s.slotBusy[sl]) {
                         s.slotBusy[sl] = true;
@@ -1515,6 +1640,8 @@ int32_t mochi_mtlio_submit_batch_async(
                     }
                 }
             }
+            deadCbs.clear();
+            deadFences.clear();
             id<MTLIOCommandBuffer> cb = [queue commandBuffer];
             bool ok = (cb != nil);
             for (size_t j = 0; j < ops.size() && ok; ++j) {
@@ -1635,10 +1762,11 @@ void mochi_mtlio_drain_prefetch(void) {
 #endif
     }
     {
-        std::lock_guard<std::mutex> lk(s.mu);
+        std::unique_lock<std::mutex> lk(s.mu);
         for (const auto & pf : active) {
             if (pf.slotIdx < s.slotBusy.size()) s.slotBusy[pf.slotIdx] = false;
         }
+        s.waitPfCV.wait(lk, [&]() { return s.inflightPrefetchWaiters == 0; });
     }
     s.slotCV.notify_all();
 }
@@ -1861,6 +1989,11 @@ int32_t mochi_mtlio_bench_qwen4_io(
                 return rng;
             };
 
+            size_t envAlign = 0;
+            const uint64_t offAlign = (parse_env_size("MOCHI_MTLIO_BENCH_OFF_ALIGN", &envAlign) && envAlign == 16384)
+                ? 16384ULL
+                : static_cast<uint64_t>(kPageAlign);
+
             const auto tSplit0 = std::chrono::steady_clock::now();
             uint32_t splitDone = 0;
             while (splitDone < effExperts) {
@@ -1872,8 +2005,8 @@ int32_t mochi_mtlio_bench_qwen4_io(
                     for (int p = 0; p < 3; ++p) {
                         const ShardInfo & sh = shards[next_u64() % shards.size()];
                         const size_t partBytes = kQwen4Parts[p];
-                        const uint64_t maxOff = (sh.size - partBytes) & ~(static_cast<uint64_t>(kPageAlign) - 1);
-                        const uint64_t off = (next_u64() % std::max<uint64_t>(1, maxOff / kPageAlign)) * kPageAlign;
+                        const uint64_t maxOff = (sh.size - partBytes) & ~(offAlign - 1);
+                        const uint64_t off = (next_u64() % std::max<uint64_t>(1, maxOff / offAlign)) * offAlign;
                         [cb loadBuffer:ring[j] offset:dstOff size:partBytes sourceHandle:sh.handle sourceHandleOffset:off];
                         dstOff += partBytes;
                     }
@@ -1897,8 +2030,8 @@ int32_t mochi_mtlio_bench_qwen4_io(
                 if (!cb) break;
                 for (uint32_t j = 0; j < batch; ++j) {
                     const ShardInfo & sh = shards[next_u64() % shards.size()];
-                    const uint64_t maxOff = (sh.size - kQwen4ContigBytes) & ~(static_cast<uint64_t>(kPageAlign) - 1);
-                    const uint64_t off = (next_u64() % std::max<uint64_t>(1, maxOff / kPageAlign)) * kPageAlign;
+                    const uint64_t maxOff = (sh.size - kQwen4ContigBytes) & ~(offAlign - 1);
+                    const uint64_t off = (next_u64() % std::max<uint64_t>(1, maxOff / offAlign)) * offAlign;
                     [cb loadBuffer:ring[j] offset:0 size:kQwen4ContigBytes sourceHandle:sh.handle sourceHandleOffset:off];
                 }
                 std::shared_ptr<CompletionFence> fence = attach_fence(cb);

@@ -13,6 +13,7 @@
 #import <netinet/in.h>
 #import <netinet/tcp.h>
 #import <poll.h>
+#import <pthread/qos.h>
 #import <sys/socket.h>
 #import <sys/stat.h>
 #import <unistd.h>
@@ -121,6 +122,34 @@ bool pread_full(int fd, void * dst, size_t n, uint64_t off) {
 void set_sock_bufs(int fd, int buf_sz) {
     (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &buf_sz, sizeof(buf_sz));
     (void)setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &buf_sz, sizeof(buf_sz));
+}
+
+void apply_net_service_type(int fd) {
+#ifdef SO_NET_SERVICE_TYPE
+    const char * env = std::getenv("MOCHI_EP2_NET_SERVICE_TYPE");
+    if (!env || env[0] == '\0') return;
+    char * end = nullptr;
+    const long val = std::strtol(env, &end, 10);
+    if (end == env || *end != '\0') return;
+    int nst = -1;
+#ifdef NET_SERVICE_TYPE_BE
+    if (val == 0) nst = NET_SERVICE_TYPE_BE;
+#endif
+#ifdef NET_SERVICE_TYPE_VO
+    if (val == 4) nst = NET_SERVICE_TYPE_VO;
+#endif
+#ifdef NET_SERVICE_TYPE_RV
+    if (val == 5) nst = NET_SERVICE_TYPE_RV;
+#endif
+#ifdef NET_SERVICE_TYPE_RD
+    if (val == 8) nst = NET_SERVICE_TYPE_RD;
+#endif
+    if (nst >= 0) {
+        (void)setsockopt(fd, SOL_SOCKET, SO_NET_SERVICE_TYPE, &nst, sizeof(nst));
+    }
+#else
+    (void)fd;
+#endif
 }
 
 void set_fd_nonblock_cloexec(int fd) {
@@ -958,6 +987,9 @@ struct EP2ServerState {
     size_t seenNonceCount = 0u;
 
     std::atomic<bool> packLoading{false};
+    std::atomic<uint8_t> cachedTherm{0u};
+    std::atomic<uint64_t> cachedThermUs{0ULL};
+    id<NSObject> thermObserver = nil;
     std::mutex packMu;
     Q4PackState pack;
 };
@@ -965,6 +997,21 @@ struct EP2ServerState {
 EP2ServerState & g_ep2() {
     static EP2ServerState s;
     return s;
+}
+
+uint8_t cached_thermal_state(EP2ServerState & srv) {
+    const uint64_t cur = now_us();
+    const uint64_t prev = srv.cachedThermUs.load(std::memory_order_relaxed);
+    if (prev == 0ULL || cur < prev || (cur - prev) >= 250000ULL) {
+        uint8_t st = 0u;
+        @autoreleasepool {
+            st = static_cast<uint8_t>([NSProcessInfo processInfo].thermalState);
+        }
+        srv.cachedTherm.store(st, std::memory_order_relaxed);
+        srv.cachedThermUs.store(cur, std::memory_order_relaxed);
+        return st;
+    }
+    return srv.cachedTherm.load(std::memory_order_relaxed);
 }
 
 // ---------------------------------------------------------------------------
@@ -1164,10 +1211,7 @@ size_t exec_dispatch_qwen4(
     std::vector<float> & y_tile
 ) {
     const uint64_t tw0 = now_us();
-    uint32_t availMiB = 0u;
-    uint32_t footMiB = 0u;
-    uint8_t therm = 0u;
-    mochi_mtlio_snapshot_telemetry(&availMiB, &footMiB, &therm);
+    const uint8_t therm = cached_thermal_state(srv);
     if (therm >= 3u) {
         return format_exec_error(tx, op_rsp, seq, lid, n_tok, 2u, flags, therm);
     }
@@ -1217,7 +1261,8 @@ size_t exec_dispatch_qwen4(
     }
 
     x_tile.resize(static_cast<size_t>(n_tok) * d_model);
-    y_tile.assign(static_cast<size_t>(n_tok) * d_model, 0.0f);
+    // GPU zeroes any 0-pair rows cleanly; skip dead CPU zero-fill.
+    y_tile.resize(static_cast<size_t>(n_tok) * d_model);
     for (uint32_t t = 0; t < n_tok; ++t) {
         if (q4_decode_act(x_raw + static_cast<size_t>(t) * xs, d_model, use_q4a, use_q8a,
                           x_tile.data() + static_cast<size_t>(t) * d_model) != 0) {
@@ -1335,6 +1380,7 @@ bool accept_and_auth_hello(EP2ServerState & srv, int lfd, int wake_r, ClientSess
     (void)setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     (void)setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     set_sock_bufs(cfd, 4 * 1024 * 1024);
+    apply_net_service_type(cfd);
 
     MochiEP2Header hdr{};
     MochiEP2HelloReq req{};
@@ -1509,9 +1555,7 @@ void handle_exec_req_common(
                 *out_fsz = format_exec_error(tx, EP2_OP_EXPERT_EXEC_RSP, seq, ereq.layer_id, nTok, 1u, ereq.flags, 0u);
                 return;
             }
-            uint32_t availMiB = 0u, footMiB = 0u;
-            uint8_t therm = 0u;
-            mochi_mtlio_snapshot_telemetry(&availMiB, &footMiB, &therm);
+            const uint8_t therm = cached_thermal_state(srv);
             const uint32_t plen = static_cast<uint32_t>(sizeof(MochiEP2ExpertRsp) + hiddenBytes);
             tx.assign(sizeof(MochiEP2Header) + plen, 0u);
             MochiEP2Header rh = { MOCHI_EP2_MAGIC, MOCHI_EP2_VERSION, EP2_OP_EXPERT_EXEC_RSP, seq, plen };
@@ -1569,6 +1613,7 @@ void handle_exec_req_common(
 }
 
 void server_loop() {
+    (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     auto & srv = g_ep2();
     int lfd = -1;
     int ufd = -1;
@@ -1635,7 +1680,7 @@ void server_loop() {
 
         // UDP 48733 receive loop (bound strictly to the currently authenticated peer IPv4).
         if ((pfds[1].revents & POLLIN) != 0) {
-            for (uint32_t ui = 0; ui < 32u && srv.running.load(); ++ui) {
+            for (uint32_t ui = 0; ui < MOCHI_EP2_FRAG_MAX_N && srv.running.load(); ++ui) {
                 sockaddr_in peer{};
                 socklen_t plen = sizeof(peer);
                 const ssize_t rn = recvfrom(ufd, udpRx.data(), udpRx.size(), MSG_DONTWAIT,
@@ -1770,6 +1815,8 @@ void server_loop() {
 
                 switch (hdr.opcode) {
                     case EP2_OP_PING_BENCH: {
+                        // Note: mtlio_reads > 0 executes synchronously on server_loop;
+                        // callers must not send storage bench probes mid-decode.
                         if (payLen < sizeof(MochiEP2BenchReq)) {
                             if (!send_frame(sess.fd, EP2_OP_ERROR, hdr.seq, nullptr, 0, wakeR, &srv.running)) dead = true;
                             break;
@@ -1884,6 +1931,9 @@ void server_loop() {
 }
 
 } // namespace
+
+// Defined in MochiWSGemm.mm (Wave 6); matches MochiWSGemm.h ABI verbatim.
+extern "C" int32_t mochi_q4_ep2_set_residency_slabs(void * const * slab_bufs, uint32_t n_slabs);
 
 extern "C" {
 
@@ -2060,6 +2110,12 @@ int32_t mochi_ep2_load_q4_pack(const char * pack_dir, int32_t verify_sha) {
                 next.clear();
                 return -ENOENT;
             }
+#ifdef F_NOCACHE
+            (void)fcntl(pfd, F_NOCACHE, 1);
+#endif
+#ifdef F_RDAHEAD
+            (void)fcntl(pfd, F_RDAHEAD, 1);
+#endif
             struct stat psb{};
             if (fstat(pfd, &psb) != 0 || static_cast<uint64_t>(psb.st_size) != next.packs[p].file_size) {
                 close(pfd);
@@ -2141,10 +2197,16 @@ int32_t mochi_ep2_load_q4_pack(const char * pack_dir, int32_t verify_sha) {
             busy = true;
         } else {
             g_ep2().pack = std::move(next);
+            (void)mochi_q4_ep2_set_residency_slabs(
+                g_ep2().pack.slabPtrs.data(),
+                static_cast<uint32_t>(g_ep2().pack.slabPtrs.size())
+            );
         }
     }
     if (busy) {
-        next.clear();
+        @autoreleasepool {
+            next.clear();
+        }
         return -EBUSY;
     }
     return 0;
@@ -2153,11 +2215,16 @@ int32_t mochi_ep2_load_q4_pack(const char * pack_dir, int32_t verify_sha) {
 void mochi_ep2_unload_q4_pack(void) {
     Q4PackState dropped;
     {
+        // Hold packMu across set_residency_slabs(nullptr, 0) to keep packMu -> ctx.mu
+        // lock order and prevent a delayed unload from wiping a concurrent reload.
         std::lock_guard<std::mutex> plk(g_ep2().packMu);
         dropped = std::move(g_ep2().pack);
         g_ep2().pack.clear();
+        (void)mochi_q4_ep2_set_residency_slabs(nullptr, 0u);
     }
-    dropped.clear();
+    @autoreleasepool {
+        dropped.clear();
+    }
 }
 
 int32_t mochi_ep2_has_loaded_pack(void) {
@@ -2214,6 +2281,7 @@ int32_t mochi_ep2_server_start_ex(uint16_t tcp_port, uint16_t udp_port) {
 #endif
     set_sock_bufs(lfd, 4 * 1024 * 1024);
     set_sock_bufs(ufd, 4 * 1024 * 1024);
+    apply_net_service_type(ufd);
 
     sockaddr_in sa{};
     sa.sin_family = AF_INET;
@@ -2238,6 +2306,23 @@ int32_t mochi_ep2_server_start_ex(uint16_t tcp_port, uint16_t udp_port) {
         return -1;
     }
 
+    id<NSObject> thermObs = nil;
+    @autoreleasepool {
+        const uint8_t initTherm = static_cast<uint8_t>([NSProcessInfo processInfo].thermalState);
+        srv.cachedTherm.store(initTherm, std::memory_order_relaxed);
+        srv.cachedThermUs.store(now_us(), std::memory_order_relaxed);
+        thermObs = [[NSNotificationCenter defaultCenter]
+            addObserverForName:NSProcessInfoThermalStateDidChangeNotification
+                        object:nil
+                         queue:nil
+                    usingBlock:^(NSNotification * note) {
+                        (void)note;
+                        const uint8_t st = static_cast<uint8_t>([NSProcessInfo processInfo].thermalState);
+                        g_ep2().cachedTherm.store(st, std::memory_order_relaxed);
+                        g_ep2().cachedThermUs.store(now_us(), std::memory_order_relaxed);
+                    }];
+    }
+
     {
         std::lock_guard<std::mutex> lk(srv.mu);
         srv.tcpPort = effTcp;
@@ -2246,6 +2331,7 @@ int32_t mochi_ep2_server_start_ex(uint16_t tcp_port, uint16_t udp_port) {
         srv.udpFd = ufd;
         srv.wakeupPipe[0] = pfd[0];
         srv.wakeupPipe[1] = pfd[1];
+        srv.thermObserver = thermObs;
     }
 
     mochi_mtlio_init();
@@ -2284,6 +2370,7 @@ void mochi_ep2_server_stop(void) {
         if (srv.worker.joinable()) {
             srv.worker.join();
         }
+        id<NSObject> thermObs = nil;
         {
             std::lock_guard<std::mutex> lk(srv.mu);
             if (srv.listenFd >= 0) { close(srv.listenFd); srv.listenFd = -1; }
@@ -2291,6 +2378,13 @@ void mochi_ep2_server_stop(void) {
             if (srv.clientFd >= 0) { close(srv.clientFd); srv.clientFd = -1; }
             if (srv.wakeupPipe[0] >= 0) { close(srv.wakeupPipe[0]); srv.wakeupPipe[0] = -1; }
             if (srv.wakeupPipe[1] >= 0) { close(srv.wakeupPipe[1]); srv.wakeupPipe[1] = -1; }
+            thermObs = srv.thermObserver;
+            srv.thermObserver = nil;
+        }
+        if (thermObs) {
+            @autoreleasepool {
+                [[NSNotificationCenter defaultCenter] removeObserver:thermObs];
+            }
         }
         srv.connected.store(false);
     }
