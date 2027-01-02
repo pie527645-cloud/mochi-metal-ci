@@ -2588,6 +2588,8 @@ public enum LivingMind {
         }
         if isSingleWeb {
             stag = min(stag, 0.30)
+        } else if isSelfEcho {
+            stag = 0.0
         }
 
         let normUser = userText.split(whereSeparator: \.isWhitespace).joined(separator: " ")
@@ -2707,8 +2709,8 @@ public enum LivingMind {
         )
 
         if !probeText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !cleanReply.isEmpty {
-            // Never let unverified single_web wander content overwrite grounded TitansSTCEngram facts.
-            if !isSingleWeb && reconGuard.allowEngramWrite {
+            // Never let unverified single_web or self_echo content overwrite grounded TitansSTCEngram facts.
+            if !isSingleWeb && !isSelfEcho && reconGuard.allowEngramWrite {
                 let engram = TitansSTCEngram.load(from: payload)
                 let bpNES = clamp01(0.50 * neDiss + 0.50 * next.effectiveNE)
                 let bpDAS = clamp01(0.50 * daRPE + 0.50 * next.effectiveDA)
@@ -8866,6 +8868,339 @@ public struct ReconsolidationMemory: Sendable {
     }
 }
 
+extension LivingMind {
+    public static let unsentThoughtsCap: Int = 8
+    public static let unsentDefaultTTLS: Double = 3600.0
+    public static let unsentDefaultPostponeS: Double = 120.0
+    public static let unsentStaleJaccard: Double = 0.50
+    public static let unsentDedupJaccard: Double = 0.65
+    public static let postBootIdleMinDelayS: Double = 90.0
+    public static let efeActions: [String] = ["wander", "say", "study", "rest", "sleep_compress", "silent_observe"]
+
+    private static func unsentThoughtID(topic: String, tsZ: String) -> String {
+        let raw = "\(topic)|\(tsZ)"
+        var h: UInt64 = 14695981039346656037
+        for b in raw.utf8 {
+            h ^= UInt64(b)
+            h &*= 1099511628211
+        }
+        return String(format: "%012llx", h & 0x0000_FFFF_FFFF_FFFF)
+    }
+
+    private static func normalizeUnsentEntry(_ raw: [String: Any]) -> [String: Any]? {
+        let topic = String(((raw["topic"] as? String) ?? "").split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(160))
+        guard !topic.isEmpty else { return nil }
+        let rawState = ((raw["state"] as? String) ?? "pending").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let allowedStates: Set<String> = ["pending", "postponed", "spoken", "canceled", "expired"]
+        let state = allowedStates.contains(rawState) ? rawState : "pending"
+        let created = ((raw["created_ts"] as? String).flatMap { $0.isEmpty ? nil : $0 }) ?? formatUTCISO8601(Date())
+        let scheduled = ((raw["scheduled_ts"] as? String).flatMap { $0.isEmpty ? nil : $0 }) ?? created
+        let ttlRaw = asDouble(raw["ttl_s"]) ?? unsentDefaultTTLS
+        let ttl = max(60.0, min(86400.0, ttlRaw.isFinite ? ttlRaw : unsentDefaultTTLS))
+        let tier = MemoryStore.normalizeProvTier((raw["prov_tier"] as? String) ?? "single_web")
+        var out: [String: Any] = [
+            "thought_id": String(((raw["thought_id"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? unsentThoughtID(topic: topic, tsZ: created)).prefix(16)),
+            "created_ts": created,
+            "topic": topic,
+            "summary": String(((raw["summary"] as? String) ?? "").split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(360)),
+            "lp_delta": clamp01(asDouble(raw["lp_delta"]) ?? 0.0),
+            "novelty_vs_chat": clamp01(asDouble(raw["novelty_vs_chat"]) ?? 0.5),
+            "zeigarnik": clamp01(asDouble(raw["zeigarnik"]) ?? 0.0),
+            "scheduled_ts": scheduled,
+            "ttl_s": (ttl * 10.0).rounded() / 10.0,
+            "state": state,
+            "prov_tier": tier.isEmpty ? "single_web" : tier,
+            "source_origin": String(((raw["source_origin"] as? String) ?? "wander").prefix(32)),
+        ]
+        if let spokenTs = raw["spoken_ts"] as? String, !spokenTs.isEmpty {
+            out["spoken_ts"] = spokenTs
+        }
+        return out
+    }
+
+    private static func pruneUnsentQueue(_ queue: [[String: Any]], now: Date, cap: Int = unsentThoughtsCap) -> ([[String: Any]], Int) {
+        var kept: [[String: Any]] = []
+        var expiredN = 0
+        for raw in queue {
+            guard var item = normalizeUnsentEntry(raw) else { continue }
+            let st = (item["state"] as? String) ?? "pending"
+            if (st == "pending" || st == "postponed"),
+               let cDt = MemoryStore.parseTimestamp(item["created_ts"] as? String),
+               now.timeIntervalSince(cDt) > ((item["ttl_s"] as? Double) ?? unsentDefaultTTLS) {
+                item["state"] = "expired"
+                expiredN += 1
+            }
+            kept.append(item)
+        }
+        let maxCap = max(1, cap)
+        while kept.count > maxCap {
+            if let termIdx = kept.firstIndex(where: {
+                let st = ($0["state"] as? String) ?? ""
+                return st == "expired" || st == "canceled" || st == "spoken"
+            }) {
+                kept.remove(at: termIdx)
+                continue
+            }
+            if let minIdx = kept.indices.min(by: { a, b in
+                let la = asDouble(kept[a]["lp_delta"]) ?? 0.0
+                let lb = asDouble(kept[b]["lp_delta"]) ?? 0.0
+                if abs(la - lb) > 1e-12 { return la < lb }
+                return ((kept[a]["created_ts"] as? String) ?? "") < ((kept[b]["created_ts"] as? String) ?? "")
+            }) {
+                kept.remove(at: minIdx)
+            } else {
+                break
+            }
+        }
+        return (kept, expiredN)
+    }
+
+    public static func loadUnsentThoughts(from payload: [String: Any]) -> [[String: Any]] {
+        guard let lm = payload["living_mind_state"] as? [String: Any],
+              let raw = lm["unsent_thoughts"] as? [[String: Any]] else {
+            return []
+        }
+        return raw
+    }
+
+    public static func saveUnsentThoughts(_ queue: [[String: Any]], into payload: inout [String: Any], act247: ACT247Controller? = nil) {
+        var lm = (payload["living_mind_state"] as? [String: Any]) ?? [:]
+        lm["unsent_thoughts"] = Array(queue.suffix(unsentThoughtsCap))
+        if let ctrl = act247 {
+            lm[act247VaultKey] = ctrl.toDict()
+        }
+        payload["living_mind_state"] = lm
+    }
+
+    public static func enqueueUnsentThought(
+        _ queue: [[String: Any]],
+        topic: String,
+        summary: String = "",
+        lpDelta: Double = 0.0,
+        noveltyVsChat: Double = 0.5,
+        zeigarnik: Double = 0.0,
+        provTier: String = "single_web",
+        sourceOrigin: String = "wander",
+        state: String = "pending",
+        ttlS: Double = unsentDefaultTTLS,
+        minDelayS: Double = 30.0,
+        now: Date = Date(),
+        cap: Int = unsentThoughtsCap
+    ) -> [[String: Any]] {
+        let cleanTopic = String(topic.split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(160))
+        guard !cleanTopic.isEmpty else {
+            return pruneUnsentQueue(queue, now: now, cap: cap).0
+        }
+        let tier = MemoryStore.normalizeProvTier(provTier)
+        let effTier = tier.isEmpty ? "single_web" : tier
+        let cappedLP = min(MemoryStore.provenanceCap(effTier), clamp01(lpDelta))
+        let topicToks = contentTokens(cleanTopic, limit: 16)
+        var (items, _) = pruneUnsentQueue(queue, now: now, cap: cap)
+        for i in items.indices {
+            let st = (items[i]["state"] as? String) ?? ""
+            guard st == "pending" || st == "postponed" else { continue }
+            let exTopic = (items[i]["topic"] as? String) ?? ""
+            let exToks = contentTokens(exTopic, limit: 16)
+            if jaccard(exToks, topicToks) >= unsentDedupJaccard && !MemoryStore.hasOppositePolarity(exTopic, cleanTopic) {
+                let prevLP = asDouble(items[i]["lp_delta"]) ?? 0.0
+                if cappedLP > prevLP {
+                    items[i]["lp_delta"] = cappedLP
+                    if !summary.isEmpty {
+                        items[i]["summary"] = String(summary.split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(360))
+                    }
+                    items[i]["prov_tier"] = effTier
+                }
+                if state == "spoken" {
+                    items[i]["state"] = "spoken"
+                    items[i]["spoken_ts"] = formatUTCISO8601(now)
+                }
+                items[i]["novelty_vs_chat"] = max(asDouble(items[i]["novelty_vs_chat"]) ?? 0.5, clamp01(noveltyVsChat))
+                return items
+            }
+        }
+        let createdZ = formatUTCISO8601(now)
+        let schedZ = formatUTCISO8601(now.addingTimeInterval(max(0.0, minDelayS)))
+        var entryDict: [String: Any] = [
+            "thought_id": unsentThoughtID(topic: cleanTopic, tsZ: createdZ),
+            "created_ts": createdZ,
+            "topic": cleanTopic,
+            "summary": summary,
+            "lp_delta": cappedLP,
+            "novelty_vs_chat": clamp01(noveltyVsChat),
+            "zeigarnik": clamp01(zeigarnik),
+            "scheduled_ts": schedZ,
+            "ttl_s": ttlS,
+            "state": state,
+            "prov_tier": effTier,
+            "source_origin": sourceOrigin,
+        ]
+        if state == "spoken" {
+            entryDict["spoken_ts"] = createdZ
+        }
+        if let normEntry = normalizeUnsentEntry(entryDict) {
+            items.append(normEntry)
+        }
+        return pruneUnsentQueue(items, now: now, cap: cap).0
+    }
+
+    public static func replanUnsentThoughtsOnUserTurn(
+        _ queue: [[String: Any]],
+        userText: String,
+        isGenerating: Bool = false,
+        postponeS: Double = unsentDefaultPostponeS,
+        staleJaccard: Double = unsentStaleJaccard,
+        now: Date = Date(),
+        cap: Int = unsentThoughtsCap
+    ) -> (queue: [[String: Any]], canceled: Int, postponed: Int, expired: Int) {
+        var (items, expiredN) = pruneUnsentQueue(queue, now: now, cap: cap)
+        var canceledN = 0
+        var postponedN = 0
+        let userToks = contentTokens(userText, limit: 24)
+        let floorDt = now.addingTimeInterval(max(30.0, postponeS))
+        let floorZ = formatUTCISO8601(floorDt)
+        for i in items.indices {
+            let st = (items[i]["state"] as? String) ?? ""
+            guard st == "pending" || st == "postponed" else { continue }
+            let exTopic = (items[i]["topic"] as? String) ?? ""
+            let ov = jaccard(contentTokens(exTopic, limit: 16), userToks)
+            if ov >= staleJaccard {
+                items[i]["state"] = "canceled"
+                canceledN += 1
+                continue
+            }
+            let schedDt = MemoryStore.parseTimestamp(items[i]["scheduled_ts"] as? String)
+            if isGenerating || schedDt == nil || (schedDt ?? floorDt) < floorDt {
+                items[i]["scheduled_ts"] = floorZ
+                items[i]["state"] = "postponed"
+                postponedN += 1
+            }
+        }
+        return (items, canceledN, postponedN, expiredN)
+    }
+
+    public static func computeSpeakHazard(
+        _ thought: [String: Any],
+        unansweredStreak: Int = 0,
+        userRecencyS: Double = 300.0,
+        localHour: Double = 11.0,
+        cooldownOK: Bool = true,
+        quietHours: Bool = false,
+        isGenerating: Bool = false,
+        postBootElapsedS: Double = 999.0,
+        postBootMinS: Double = postBootIdleMinDelayS,
+        tauSpeak: Double = 0.55,
+        now: Date = Date()
+    ) -> (speak: Bool, pSpeak: Double, reason: String) {
+        let state = ((thought["state"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard state == "pending" || state == "postponed" else {
+            return (false, 0.0, "state_\(state.isEmpty ? "invalid" : state)")
+        }
+        if quietHours { return (false, 0.0, "quiet_hours") }
+        if !cooldownOK { return (false, 0.0, "cooldown") }
+        if isGenerating { return (false, 0.0, "user_generating") }
+        if postBootElapsedS < postBootMinS { return (false, 0.0, "post_boot_delay") }
+        if let schedDt = MemoryStore.parseTimestamp(thought["scheduled_ts"] as? String), schedDt > now {
+            return (false, 0.0, "not_scheduled_yet")
+        }
+        let lpD = clamp01(asDouble(thought["lp_delta"]) ?? 0.0)
+        let nov = clamp01(asDouble(thought["novelty_vs_chat"]) ?? 0.5)
+        let zeig = clamp01(asDouble(thought["zeigarnik"]) ?? 0.0)
+        let circ = 0.5 * (1.0 + cos((localHour - 11.0) * Double.pi / 12.0))
+        let userBusy = exp(-max(0.0, userRecencyS) / 90.0)
+        let unans = Double(max(0, unansweredStreak))
+        let logitS = 5.0 * lpD + 1.8 * nov + 1.0 * zeig + 0.6 * circ - 2.6 * userBusy - 1.9 * log1p(unans) - 1.35
+        let pSpeak = 1.0 / (1.0 + exp(-max(-30.0, min(30.0, logitS))))
+        let ok = pSpeak >= tauSpeak
+        return (ok, round4(pSpeak), ok ? "hazard_pass" : "hazard_below_tau")
+    }
+
+    public static func selectNextUnsentThoughtToSpeak(
+        _ queue: inout [[String: Any]],
+        unansweredStreak: Int = 0,
+        userRecencyS: Double = 300.0,
+        localHour: Double = 11.0,
+        cooldownOK: Bool = true,
+        quietHours: Bool = false,
+        isGenerating: Bool = false,
+        postBootElapsedS: Double = 999.0,
+        now: Date = Date()
+    ) -> (index: Int?, pSpeak: Double, reason: String) {
+        var bestIdx: Int? = nil
+        var bestP = 0.0
+        var bestReason = "empty_queue"
+        for i in queue.indices {
+            let info = computeSpeakHazard(
+                queue[i],
+                unansweredStreak: unansweredStreak,
+                userRecencyS: userRecencyS,
+                localHour: localHour,
+                cooldownOK: cooldownOK,
+                quietHours: quietHours,
+                isGenerating: isGenerating,
+                postBootElapsedS: postBootElapsedS,
+                now: now
+            )
+            if info.speak && info.pSpeak > bestP {
+                bestIdx = i
+                bestP = info.pSpeak
+                bestReason = info.reason
+            } else if bestIdx == nil {
+                bestReason = info.reason
+            }
+        }
+        if let idx = bestIdx {
+            queue[idx]["state"] = "spoken"
+            queue[idx]["spoken_ts"] = formatUTCISO8601(now)
+        }
+        return (bestIdx, bestP, bestReason)
+    }
+
+    /// Unified Active-Inference utility scorer matching Desktop autonomy_phase2.py (zero 55-82 C thermal caps).
+    public static func computeUnifiedEFEScores(
+        allowedActions: [String] = efeActions,
+        lpMap: [String: Double] = [:],
+        wantingMap: [String: Double] = [:],
+        zeigarnikMap: [String: Double] = [:],
+        ado: Double = baseADO,
+        repMap: [String: Double] = [:],
+        silenceCostMap: [String: Double] = [:],
+        gpuTempC: Double? = nil,
+        cpuTempC: Double? = nil,
+        quietHours: Bool = false,
+        wEpi: Double = 0.55,
+        wPrag: Double = 0.35,
+        wCost: Double = 0.30
+    ) -> (action: String, reason: String, scores: [String: Double]) {
+        let gpuDistress = gpuTempC.map { $0.isFinite && $0 > defaultTempLimitC } ?? false
+        let cpuDistress = cpuTempC.map { $0.isFinite && $0 >= 98.0 } ?? false
+        if gpuDistress || cpuDistress {
+            return ("rest", "hardware_thermal_distress", ["rest": 1.0])
+        }
+        let adoC = clamp01(ado)
+        var scores: [String: Double] = [:]
+        var bestAction = "rest"
+        var bestScore = -Double.infinity
+        for act in allowedActions {
+            if quietHours && act == "say" { continue }
+            let lpHat = clamp01(lpMap[act] ?? 0.0)
+            let prag = clamp01(wantingMap[act] ?? 0.0) + clamp01(zeigarnikMap[act] ?? 0.0)
+            let fatigue = (act == "wander" || act == "study" || act == "say") ? adoC : ((act == "rest" || act == "sleep_compress") ? 0.0 : 0.15 * adoC)
+            let repCost = clamp01(repMap[act] ?? 0.0)
+            let silCost = clamp01(silenceCostMap[act] ?? 0.0)
+            let score = wEpi * lpHat + wPrag * prag - wCost * (fatigue + repCost + silCost)
+            scores[act] = (score * 1_000_000.0).rounded() / 1_000_000.0
+            if score > bestScore + 1e-12 || (abs(score - bestScore) <= 1e-12 && act < bestAction) {
+                bestScore = score
+                bestAction = act
+            }
+        }
+        if scores.isEmpty {
+            return ("rest", "no_actions", ["rest": 0.0])
+        }
+        return (bestAction, "min_efe", scores)
+    }
+}
+
 public struct ACT247Decision: Equatable, Sendable {
     public let action: String
     public let kTok: Int
@@ -8895,6 +9230,28 @@ public struct ACT247Controller: Sendable {
     public private(set) var dmnDriftEvents: Int = 0
     public private(set) var speakInitEvents: Int = 0
     public private(set) var stcTagsSaved: Int = 0
+    public private(set) var lastAction: String = "silent_observe"
+    public private(set) var lastLP: Double = 0.0
+    public private(set) var activeUnsentCount: Int = 0
+    public private(set) var updatedEpochS: Double = 0.0
+
+    public mutating func updateSnapshotMetadata(
+        lastAction: String? = nil,
+        lastLP: Double? = nil,
+        activeUnsentCount: Int? = nil,
+        now: Date = Date()
+    ) {
+        if let la = lastAction, !la.isEmpty {
+            self.lastAction = String(la.prefix(32))
+        }
+        if let lp = lastLP, lp.isFinite {
+            self.lastLP = Self.clamp01(lp)
+        }
+        if let cnt = activeUnsentCount {
+            self.activeUnsentCount = max(0, cnt)
+        }
+        self.updatedEpochS = max(0.0, now.timeIntervalSince1970)
+    }
 
     public init(
         maxInitiationsPer24H: Int = LivingMind.defaultMaxInitiationsPer24H,
@@ -8963,54 +9320,71 @@ public struct ACT247Controller: Sendable {
         if (adoVal >= LivingMind.defaultSleepThreshold && sleepCooldownOK && headroomOK && quietHours) || catchupSleep {
             lastSleepH = tVal
             sleepEvents += 1
-            return ACT247Decision(action: "SLEEP_CONSOLIDATE", kTok: 0, loopSteps: 0, efeScore: 0.0, nextADO: sleepADOReset)
+            lastAction = "sleep_consolidate"; updatedEpochS = max(0.0, tVal * 3600.0); return ACT247Decision(action: "SLEEP_CONSOLIDATE", kTok: 0, loopSteps: 0, efeScore: 0.0, nextADO: sleepADOReset)
         }
 
         if userActiveChat {
             if Self.clamp01(aversion) >= 0.72 && Self.clamp01(surprise) < 0.25 && Self.clamp01(tension) < 0.40 {
                 silenceEvents += 1
-                return ACT247Decision(action: "DELIBERATE_SILENCE", kTok: 0, loopSteps: 0, efeScore: -0.2, nextADO: adoVal)
+                lastAction = "deliberate_silence"; updatedEpochS = max(0.0, tVal * 3600.0); return ACT247Decision(action: "DELIBERATE_SILENCE", kTok: 0, loopSteps: 0, efeScore: -0.2, nextADO: adoVal)
             }
             if Self.clamp01(surprise) >= 0.55 {
                 stcTagsSaved += 1
             }
             let loopSteps = ((Self.clamp01(surprise) >= 0.60 || Self.clamp01(tension) >= 0.65) && adoVal < LivingMind.defaultSleepThreshold) ? 2 : 1
             let kTok = loopSteps == 2 ? 20 : 14
-            return ACT247Decision(action: "SPEAK_ENGAGED", kTok: kTok, loopSteps: loopSteps, efeScore: LivingMind.round3(Self.clamp01(surprise) + Self.clamp01(wanting)), nextADO: adoVal)
+            lastAction = "speak_engaged"; updatedEpochS = max(0.0, tVal * 3600.0); return ACT247Decision(action: "SPEAK_ENGAGED", kTok: kTok, loopSteps: loopSteps, efeScore: LivingMind.round3(Self.clamp01(surprise) + Self.clamp01(wanting)), nextADO: adoVal)
         }
 
         if quietHours || !headroomOK {
             silenceEvents += 1
-            return ACT247Decision(action: "SILENT_OBSERVE", kTok: 0, loopSteps: 0, efeScore: -1.0, nextADO: adoVal)
+            lastAction = "silent_observe"; updatedEpochS = max(0.0, tVal * 3600.0); return ACT247Decision(action: "SILENT_OBSERVE", kTok: 0, loopSteps: 0, efeScore: -1.0, nextADO: adoVal)
         }
 
         let recentN = recentInitCount(tH: tVal)
         let cooldownOK = (tVal - lastInitH) >= minCooldownH * (1.0 + 0.8 * Double(unansweredStreak))
         let backoffCost = 0.55 * Double(unansweredStreak)
+        let effLP = max(0.0, lpEMA.isFinite ? lpEMA : 0.0)
+        let unifiedEFE = LivingMind.computeUnifiedEFEScores(
+            allowedActions: ["say", "wander", "silent_observe"],
+            lpMap: ["say": effLP, "wander": max(effLP, 0.25)],
+            wantingMap: ["say": Self.clamp01(wanting), "wander": Self.clamp01(wanting)],
+            zeigarnikMap: ["say": Self.clamp01(tension), "wander": 0.0],
+            ado: adoVal,
+            repMap: ["say": backoffCost],
+            silenceCostMap: ["say": Self.clamp01(aversion)],
+            gpuTempC: tempC,
+            quietHours: quietHours
+        )
+        if unifiedEFE.reason == "hardware_thermal_distress" {
+            silenceEvents += 1
+            lastAction = "silent_observe"; updatedEpochS = max(0.0, tVal * 3600.0); return ACT247Decision(action: "SILENT_OBSERVE", kTok: 0, loopSteps: 0, efeScore: -1.0, nextADO: adoVal)
+        }
         let efeSpeak = 0.50 * Self.clamp01(wanting)
             + 0.35 * Self.clamp01(tension)
-            + 0.45 * max(0.0, lpEMA.isFinite ? lpEMA : 0.0)
+            + 0.45 * effLP
             + 0.20 * Self.clamp01(surprise)
             - 0.45 * max(0.0, adoVal - 0.50)
             - backoffCost
             - 0.30 * Self.clamp01(aversion)
+        let sayPassesUnified = (unifiedEFE.scores["say"] ?? -1.0) >= (unifiedEFE.scores["silent_observe"] ?? 0.0)
 
-        if efeSpeak >= 0.74 && recentN < maxInitiationsPer24H && cooldownOK {
+        if efeSpeak >= 0.74 && sayPassesUnified && recentN < maxInitiationsPer24H && cooldownOK {
             initTimesH.append(tVal)
             lastInitH = tVal
             unansweredStreak += 1
             speakInitEvents += 1
             stcTagsSaved += 1
-            return ACT247Decision(action: "INITIATE_SPEAK", kTok: 16, loopSteps: 1, efeScore: LivingMind.round3(efeSpeak), nextADO: adoVal)
+            lastAction = "initiate_speak"; updatedEpochS = max(0.0, tVal * 3600.0); return ACT247Decision(action: "INITIATE_SPEAK", kTok: 16, loopSteps: 1, efeScore: LivingMind.round3(efeSpeak), nextADO: adoVal)
         }
         let recentDMN = recentDMNCount(tH: tVal)
         if Self.clamp01(wanting) >= 0.42 && adoVal < 0.65 && recentDMN < maxDMNPer24H {
             dmnTimesH.append(tVal)
             dmnDriftEvents += 1
-            return ACT247Decision(action: "DMN_INNER_DRIFT", kTok: 12, loopSteps: 1, efeScore: LivingMind.round3(efeSpeak), nextADO: adoVal)
+            lastAction = "dmn_inner_drift"; updatedEpochS = max(0.0, tVal * 3600.0); return ACT247Decision(action: "DMN_INNER_DRIFT", kTok: 12, loopSteps: 1, efeScore: LivingMind.round3(efeSpeak), nextADO: adoVal)
         }
         silenceEvents += 1
-        return ACT247Decision(action: "SILENT_OBSERVE", kTok: 0, loopSteps: 0, efeScore: LivingMind.round3(efeSpeak), nextADO: adoVal)
+        lastAction = "silent_observe"; updatedEpochS = max(0.0, tVal * 3600.0); return ACT247Decision(action: "SILENT_OBSERVE", kTok: 0, loopSteps: 0, efeScore: LivingMind.round3(efeSpeak), nextADO: adoVal)
     }
 
     private static func parseFiniteDouble(_ raw: Any?) -> Double? {
@@ -9036,9 +9410,16 @@ public struct ACT247Controller: Sendable {
     public func toDict() -> [String: Any] {
         let initEpochs = initTimesH.suffix(64).filter { $0.isFinite && $0 > 0.0 }.map { $0 * 3600.0 }
         let dmnEpochs = dmnTimesH.suffix(64).filter { $0.isFinite && $0 > 0.0 }.map { $0 * 3600.0 }
+        let effUpdatedS = updatedEpochS > 0.0 ? updatedEpochS : Date().timeIntervalSince1970
+        let updatedZ = LivingMind.formatUTCISO8601(Date(timeIntervalSince1970: effUpdatedS))
         var out: [String: Any] = [
             "schema_version": 1,
             "time_base": "utc_epoch_s",
+            "last_action": lastAction,
+            "active_unsent_count": max(0, activeUnsentCount),
+            "last_lp": (Self.clamp01(lastLP) * 1_000_000.0).rounded() / 1_000_000.0,
+            "updated_ts": updatedZ,
+            "updated_epoch_s": (effUpdatedS * 1000.0).rounded() / 1000.0,
             "init_times_epoch_s": initEpochs,
             "dmn_times_epoch_s": dmnEpochs,
             "last_init_epoch_s": (lastInitH.isFinite && lastInitH > -1e8 && lastInitH > 0.0) ? (lastInitH * 3600.0) : 0.0,
@@ -9097,6 +9478,18 @@ public struct ACT247Controller: Sendable {
         ctrl.dmnDriftEvents = parseNonNegInt(d["dmn_drift_events"])
         ctrl.speakInitEvents = parseNonNegInt(d["speak_init_events"])
         ctrl.stcTagsSaved = parseNonNegInt(d["stc_tags_saved"])
+        if let la = d["last_action"] as? String, !la.isEmpty {
+            ctrl.lastAction = String(la.prefix(32))
+        }
+        if let lp = parseFiniteDouble(d["last_lp"]) {
+            ctrl.lastLP = clamp01(lp)
+        }
+        ctrl.activeUnsentCount = parseNonNegInt(d["active_unsent_count"])
+        if let ue = parseFiniteDouble(d["updated_epoch_s"]), ue > 0.0 {
+            ctrl.updatedEpochS = ue
+        } else if let uts = d["updated_ts"] as? String, let parsed = MemoryStore.parseTimestamp(uts) {
+            ctrl.updatedEpochS = parsed.timeIntervalSince1970
+        }
         return ctrl
     }
 

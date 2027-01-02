@@ -162,17 +162,507 @@ public enum MemoryStore {
     public static let maxTraitChars = 1000
     public static let maxOpinionChars = 1000
 
+    public static let provenanceCaps: [String: Double] = [
+        "self_echo": 0.00,
+        "single_web": 0.30,
+        "external": 0.30,
+        "user_turn": 0.65,
+        "archive": 0.65,
+        "tool_log": 0.65,
+        "multi_domain_web": 0.70,
+        "grounded": 0.70,
+        "study_log": 0.70,
+        "chat": 0.65,
+        "verified_local": 1.00,
+        "user_teach": 1.00,
+    ]
+
     private static let provTierRanks: [String: Int] = [
         "self_echo": 0,
         "single_web": 1,
         "external": 1,
+        "user_turn": 2,
         "archive": 2,
         "tool_log": 2,
+        "multi_domain_web": 3,
         "grounded": 3,
         "study_log": 3,
         "chat": 3,
+        "verified_local": 4,
         "user_teach": 4,
     ]
+
+    private static let twoLabelPublicSuffixes: Set<String> = [
+        "co.uk", "org.uk", "gov.uk", "ac.uk",
+        "co.jp", "ne.jp", "or.jp",
+        "com.au", "org.au", "gov.au",
+        "co.nz", "co.kr", "com.br", "co.in",
+    ]
+
+    private static let multitenantPublicSuffixes: Set<String> = [
+        "github.io",
+        "pages.dev",
+        "blogspot.com",
+        "substack.com",
+        "medium.com",
+        "wordpress.com",
+        "cloudfront.net",
+        "s3.amazonaws.com",
+    ]
+
+    public static let internalOpinionMetaKeys: Set<String> = [
+        "opinion_meta",
+        "stance_p0",
+        "stance_p",
+        "ev_count",
+        "last_src_url",
+        "core_axis",
+        "identity_trust",
+    ]
+
+    private static let internalKappaMarkers: [String] = [
+        "kappa=",
+        "kappa:",
+        "kappa =",
+        "kappa :",
+        "\"kappa",
+    ]
+
+    private static let polarityNegRegex = try? NSRegularExpression(
+        pattern: #"\b(?:not|no|never|none|nothing|neither|nor|don't|dont|doesn't|doesnt|didn't|didnt|can't|cant|won't|wont|wouldn't|shouldn't|couldn't|mustn't|isn't|isnt|aren't|arent|wasn't|weren't|dislike|hate|loathe|avoid|against|oppose|reject|bad|worse|worst|false|untrue|wrong|incorrect|unsafe|invalid|forbid|forbidden|disable|disabled|distrust|disagree|harmful)\b"#,
+        options: [.caseInsensitive]
+    )
+
+    private static let antonymPairs: [(String, String)] = [
+        ("always", "never"),
+        ("prefer", "avoid"),
+        ("support", "oppose"),
+        ("accept", "reject"),
+        ("true", "false"),
+        ("like", "dislike"),
+        ("love", "hate"),
+        ("love", "loathe"),
+        ("trust", "distrust"),
+        ("allow", "forbid"),
+        ("enable", "disable"),
+        ("good", "bad"),
+        ("better", "worse"),
+        ("best", "worst"),
+        ("agree", "disagree"),
+        ("safe", "unsafe"),
+        ("valid", "invalid"),
+        ("correct", "incorrect"),
+        ("helpful", "harmful"),
+        ("should", "shouldnt"),
+        ("must", "mustnt"),
+        ("keep", "drop"),
+        ("increase", "decrease"),
+        ("expand", "shrink"),
+    ]
+
+    private static let flatteryRegex = try? NSRegularExpression(
+        pattern: #"\b(?:so smart|genius|brilliant|always right|you know best|clearly you agree|obviously you agree|everyone agrees|of course you agree|you're amazing|you are amazing|incredibly insightful|only a fool|undeniably right|surely you must|stop being stubborn|just admit)\b"#,
+        options: [.caseInsensitive]
+    )
+
+    public static func provenanceCap(_ tier: String) -> Double {
+        let norm = normalizeProvTier(tier)
+        return provenanceCaps[norm] ?? 0.0
+    }
+
+    /// Canonical eTLD+1 extraction rejecting IP literals, local names, and multi-tenant hosts.
+    public static func canonicalETLD1(_ urlOrHost: String) -> String {
+        var s = urlOrHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !s.isEmpty else { return "" }
+        if s.hasPrefix("https://") {
+            s = String(s.dropFirst(8))
+        } else if s.hasPrefix("http://") {
+            s = String(s.dropFirst(7))
+        } else if s.contains("://") {
+            return ""
+        }
+        if let cut = s.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) {
+            s = String(s[..<cut])
+        }
+        if s.contains("@"), let at = s.lastIndex(of: "@") {
+            s = String(s[s.index(after: at)...])
+        }
+        if s.hasPrefix("[") || s.contains("]") {
+            return ""
+        }
+        if let colon = s.firstIndex(of: ":") {
+            let portPart = String(s[s.index(after: colon)...])
+            if portPart.contains(":") {
+                return ""
+            }
+            s = String(s[..<colon])
+        }
+        let host = s.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        guard !host.isEmpty else { return "" }
+        if host == "localhost" || host.hasSuffix(".local") || host.hasSuffix(".internal") {
+            return ""
+        }
+        let parts = host.split(separator: ".").map(String.init).filter { !$0.isEmpty }
+        guard parts.count >= 2 else { return "" }
+        if parts.count == 4 && parts.allSatisfy({ p in !p.isEmpty && p.allSatisfy({ $0.isASCII && $0.isNumber }) }) {
+            return ""
+        }
+        let validHostChars = parts.allSatisfy { part in
+            part.allSatisfy { $0.isLetter || $0.isNumber || $0 == "-" }
+        }
+        guard validHostChars else { return "" }
+        let tail2 = "\(parts[parts.count - 2]).\(parts[parts.count - 1])"
+        if multitenantPublicSuffixes.contains(tail2) {
+            return ""
+        }
+        if twoLabelPublicSuffixes.contains(tail2) && parts.count >= 3 {
+            return "\(parts[parts.count - 3]).\(tail2)"
+        }
+        return tail2
+    }
+
+    public static func computeProvenanceTier(
+        fetchedURLs: [String] = [],
+        offline: Bool = false,
+        hasVerifiedLocalCheck: Bool = false
+    ) -> (tier: String, cap: Double, domains: [String]) {
+        var domains: [String] = []
+        var seen: Set<String> = []
+        for raw in fetchedURLs {
+            let d = canonicalETLD1(raw)
+            if !d.isEmpty && seen.insert(d).inserted {
+                domains.append(d)
+            }
+        }
+        if hasVerifiedLocalCheck {
+            return ("verified_local", 1.00, domains)
+        }
+        if domains.count >= 2 {
+            return ("multi_domain_web", 0.70, domains)
+        }
+        if offline && domains.isEmpty {
+            return ("self_echo", 0.00, [])
+        }
+        return ("single_web", 0.30, domains)
+    }
+
+    public static func containsInternalOpinionMetaLeak(_ text: String) -> Bool {
+        let low = text.lowercased()
+        if internalOpinionMetaKeys.contains(where: { low.contains($0) }) {
+            return true
+        }
+        return internalKappaMarkers.contains(where: { low.contains($0) })
+    }
+
+    public static func sanitizeLinesNoOpinionMeta(_ lines: [String]) -> [String] {
+        lines.filter { !containsInternalOpinionMetaLeak($0) }
+    }
+
+    public static func validateReceiptParity(_ entry: [String: Any]) -> (ok: Bool, issues: [String]) {
+        var issues: [String] = []
+        let source = ((entry["source"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if source != "study_log" && source != "idle_log" {
+            issues.append("invalid_source")
+        }
+        let ts = ((entry["ts"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !ts.hasSuffix("Z") || parseTimestamp(ts) == nil {
+            issues.append("non_utc_z_timestamp")
+        }
+        let text = (entry["text"] as? String) ?? ""
+        let low = text.lowercased()
+        if source == "idle_log" && !low.contains("[src:") && !low.contains("sources:") && !low.contains("source:") {
+            issues.append("missing_source_citation")
+        }
+        if containsInternalOpinionMetaLeak(text) {
+            issues.append("internal_opinion_meta_leak")
+        }
+        return (issues.isEmpty, issues)
+    }
+
+    private static func normalizeTraitText(_ raw: String) -> String {
+        let quotesFixed = raw
+            .replacingOccurrences(of: "\u{2019}", with: "'")
+            .replacingOccurrences(of: "\u{2018}", with: "'")
+        return quotesFixed
+            .precomposedStringWithCanonicalMapping
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+            .lowercased()
+    }
+
+    private static func polaritySignature(_ text: String) -> (isNegative: Bool, tokens: Set<String>) {
+        let sNorm = normalizeTraitText(text)
+        let alnum = sNorm.map { ch -> Character in
+            (ch.isLetter || ch.isNumber || ch.isWhitespace) ? ch : " "
+        }
+        var toks = Set(String(alnum).split(whereSeparator: \.isWhitespace).map(String.init))
+        let compact = sNorm.replacingOccurrences(of: "'", with: "").map { ch -> Character in
+            (ch.isLetter || ch.isNumber || ch.isWhitespace) ? ch : " "
+        }
+        toks.formUnion(String(compact).split(whereSeparator: \.isWhitespace).map(String.init))
+        var negCount = 0
+        if let rx = polarityNegRegex {
+            let range = NSRange(sNorm.startIndex..<sNorm.endIndex, in: sNorm)
+            negCount = rx.numberOfMatches(in: sNorm, options: [], range: range)
+        }
+        return ((negCount % 2) == 1, toks)
+    }
+
+    public static func hasOppositePolarity(_ textA: String, _ textB: String) -> Bool {
+        let sigA = polaritySignature(textA)
+        let sigB = polaritySignature(textB)
+        if sigA.isNegative != sigB.isNegative {
+            return true
+        }
+        for (posW, negW) in antonymPairs {
+            if (sigA.tokens.contains(posW) && sigB.tokens.contains(negW))
+                || (sigA.tokens.contains(negW) && sigB.tokens.contains(posW)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    public static func estimateFlatteryScore(_ text: String) -> Double {
+        let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, let rx = flatteryRegex else { return 0.0 }
+        let range = NSRange(clean.startIndex..<clean.endIndex, in: clean)
+        let hits = rx.numberOfMatches(in: clean, options: [], range: range)
+        guard hits > 0 else { return 0.0 }
+        return min(1.0, 0.35 + 0.30 * Double(hits))
+    }
+
+    public static func opinionNormKey(_ text: String) -> String {
+        let norm = normalizeTraitText(text)
+        let alnum = String(norm.map { ch -> Character in
+            (ch.isLetter || ch.isNumber || ch.isWhitespace) ? ch : " "
+        }).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        let keySrc = alnum.isEmpty ? norm : alnum
+        let digest = SHA256.hash(data: Data(keySrc.utf8))
+        return digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func logit(_ p: Double) -> Double {
+        let c = max(1e-4, min(1.0 - 1e-4, p))
+        return log(c / (1.0 - c))
+    }
+
+    private static func sigmoid(_ x: Double) -> Double {
+        if x >= 30.0 { return 1.0 }
+        if x <= -30.0 { return 0.0 }
+        return 1.0 / (1.0 + exp(-x))
+    }
+
+    public static func loadOpinionMeta(from payload: [String: Any]) -> [String: [String: Any]] {
+        guard let raw = payload["opinion_meta"] as? [String: Any] else { return [:] }
+        var out: [String: [String: Any]] = [:]
+        for (k, v) in raw {
+            if let d = v as? [String: Any] {
+                out[k] = d
+            }
+        }
+        return out
+    }
+
+    public static func saveOpinionMeta(_ meta: [String: [String: Any]], into payload: inout [String: Any]) {
+        payload["opinion_meta"] = meta
+    }
+
+    public static func loadIdentityTrust(from payload: [String: Any]) -> [String: Any] {
+        if let lm = payload["living_mind_state"] as? [String: Any],
+           let tr = lm["identity_trust"] as? [String: Any] {
+            return tr
+        }
+        return ["trust": 0.70, "eff_ev": 0.0, "updated_ts": ""]
+    }
+
+    public static func saveIdentityTrust(_ state: [String: Any], into payload: inout [String: Any]) {
+        var lm = (payload["living_mind_state"] as? [String: Any]) ?? [:]
+        lm["identity_trust"] = state
+        payload["living_mind_state"] = lm
+    }
+
+    @discardableResult
+    public static func updateIdentityTrustHysteresis(
+        signalDelta: Double,
+        flattery: Double = 0.0,
+        verifiedEvidence: Bool = false,
+        into payload: inout [String: Any],
+        now: Date = Date()
+    ) -> [String: Any] {
+        let prev = loadIdentityTrust(from: payload)
+        let prevTrust = (prev["trust"] as? Double).flatMap { $0.isFinite ? $0 : nil } ?? 0.70
+        let prevEffEv = (prev["eff_ev"] as? Double).flatMap { $0.isFinite ? $0 : nil } ?? 0.0
+        var trust = max(0.0, min(1.0, prevTrust))
+        var effEv = max(0.0, min(1.0, prevEffEv))
+        let flat = max(0.0, min(1.0, flattery.isFinite ? flattery : 0.0))
+        let flatGate = 1.0 - 0.75 * flat
+        let delta = max(-1.0, min(1.0, signalDelta.isFinite ? signalDelta : 0.0))
+        if delta < 0.0 {
+            trust = max(0.0, min(1.0, trust + 3.2 * delta * 0.15))
+            effEv = max(0.0, min(1.0, effEv * 0.85))
+        } else if delta > 0.0 {
+            let repairMult = verifiedEvidence ? 0.35 : 0.12
+            trust = max(0.0, min(1.0, trust + repairMult * delta * flatGate * 0.15))
+            if verifiedEvidence {
+                effEv = max(0.0, min(1.0, effEv + 0.28 * delta * flatGate))
+            }
+        }
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime]
+        let next: [String: Any] = [
+            "trust": (trust * 10000.0).rounded() / 10000.0,
+            "eff_ev": (effEv * 10000.0).rounded() / 10000.0,
+            "updated_ts": iso.string(from: now),
+        ]
+        saveIdentityTrust(next, into: &payload)
+        return next
+    }
+
+    public static func makeOpinionMetaEntry(
+        _ text: String,
+        stanceP0: Double = 0.70,
+        kappa: Double = 0.50,
+        coreAxis: Bool = false,
+        provTier: String = "user_turn",
+        srcURL: String = "",
+        now: Date = Date()
+    ) -> [String: Any] {
+        let p0 = max(0.01, min(0.99, stanceP0.isFinite ? stanceP0 : 0.70))
+        let k0 = max(0.10, min(0.90, kappa.isFinite ? kappa : (coreAxis ? 0.75 : 0.50)))
+        let neg = polaritySignature(text).isNegative
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime]
+        return [
+            "stance_p0": (p0 * 1_000_000.0).rounded() / 1_000_000.0,
+            "stance_p": (p0 * 1_000_000.0).rounded() / 1_000_000.0,
+            "kappa": (k0 * 1_000_000.0).rounded() / 1_000_000.0,
+            "ev_count": 0,
+            "last_src_url": String(srcURL.prefix(240)),
+            "updated_ts": iso.string(from: now),
+            "core_axis": coreAxis,
+            "polarity": neg ? -1 : 1,
+            "prov_tier": normalizeProvTier(provTier),
+        ]
+    }
+
+    @discardableResult
+    public static func updateOpinionMetaFJ(
+        opinionText: String,
+        logLR: Double,
+        wEv: Double = 0.15,
+        flattery: Double = 0.0,
+        provTier: String = "user_turn",
+        srcURL: String = "",
+        lpDelta: Double = 0.0,
+        verifiedEvidence: Bool = false,
+        coreAxis: Bool? = nil,
+        alphaEv: Double = 0.35,
+        now: Date = Date(),
+        into payload: inout [String: Any]
+    ) -> [String: Any] {
+        let opKey = opinionNormKey(opinionText)
+        var meta = loadOpinionMeta(from: payload)
+        var entry: [String: Any]
+        if let existing = meta[opKey] {
+            entry = existing
+            if let ca = coreAxis { entry["core_axis"] = ca }
+        } else {
+            let isCore = coreAxis ?? false
+            entry = makeOpinionMetaEntry(
+                opinionText,
+                stanceP0: 0.70,
+                kappa: isCore ? 0.75 : 0.50,
+                coreAxis: isCore,
+                provTier: provTier,
+                srcURL: srcURL,
+                now: now
+            )
+        }
+        let tier = normalizeProvTier(provTier)
+        let pCap = provenanceCap(tier)
+        let p0 = max(0.01, min(0.99, (entry["stance_p0"] as? Double) ?? 0.70))
+        let pt = max(0.01, min(0.99, (entry["stance_p"] as? Double) ?? p0))
+        var kappa = max(0.10, min(0.90, (entry["kappa"] as? Double) ?? 0.50))
+        var evCount = max(0, (entry["ev_count"] as? Int) ?? 0)
+        var lastURL = String(((entry["last_src_url"] as? String) ?? "").prefix(240))
+        let curURL = String(srcURL.prefix(240))
+        let isCore = (entry["core_axis"] as? Bool) ?? false
+
+        var rawW = max(0.0, min(1.0, wEv.isFinite ? wEv : 0.0))
+        if !verifiedEvidence && (tier == "user_turn" || tier == "single_web" || tier == "self_echo") {
+            rawW = min(rawW, 0.15)
+        }
+        let wEff = min(rawW, pCap)
+        let flat = max(0.0, min(1.0, flattery.isFinite ? flattery : 0.0))
+        let flatGate = 1.0 - 0.75 * flat
+        let lrC = max(-2.0, min(2.0, logLR.isFinite ? logLR : 0.0))
+        let l0 = logit(p0)
+        let lt = logit(pt)
+        var pNext = sigmoid(kappa * l0 + (1.0 - kappa) * (lt + alphaEv * wEff * flatGate * lrC))
+
+        let trState = loadIdentityTrust(from: payload)
+        let trustV = max(0.0, min(1.0, (trState["trust"] as? Double) ?? 0.70))
+        let effEvV = max(0.0, min(1.0, (trState["eff_ev"] as? Double) ?? 0.0))
+        var coreBlocked = false
+        if isCore {
+            if trustV >= 0.80 && effEvV >= 0.78 && (tier == "verified_local" || tier == "multi_domain_web") {
+                pNext = sigmoid(0.98 * l0 + 0.02 * logit(pNext))
+            } else {
+                pNext = pt
+                coreBlocked = true
+            }
+        }
+        var evAdded = false
+        let independentVerified = verifiedEvidence
+            && (tier == "verified_local" || tier == "multi_domain_web")
+            && (lpDelta > 0.0 || tier == "verified_local")
+            && (curURL.isEmpty || curURL != lastURL)
+        if independentVerified && !coreBlocked {
+            evCount += 1
+            evAdded = true
+            let baseK = isCore ? 0.75 : 0.50
+            kappa = max(0.10, min(0.90, max(kappa, baseK + 0.12 * log1p(Double(evCount)))))
+            if !curURL.isEmpty { lastURL = curURL }
+            entry["prov_tier"] = tier
+        }
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime]
+        let clampedNext = max(0.01, min(0.99, pNext))
+        entry["stance_p0"] = (p0 * 1_000_000.0).rounded() / 1_000_000.0
+        entry["stance_p"] = (clampedNext * 1_000_000.0).rounded() / 1_000_000.0
+        entry["kappa"] = (kappa * 1_000_000.0).rounded() / 1_000_000.0
+        entry["ev_count"] = evCount
+        entry["last_src_url"] = lastURL
+        entry["updated_ts"] = iso.string(from: now)
+        meta[opKey] = entry
+        saveOpinionMeta(meta, into: &payload)
+        return [
+            "key": opKey,
+            "entry": entry,
+            "stance_shift": ((clampedNext - pt) * 1_000_000.0).rounded() / 1_000_000.0,
+            "ev_added": evAdded,
+            "core_blocked": coreBlocked,
+        ]
+    }
+
+    public static func isCoreAxisProtected(
+        opinionText: String,
+        from payload: [String: Any],
+        provTier: String = "single_web",
+        externalTainted: Bool = false
+    ) -> Bool {
+        let tier = normalizeProvTier(provTier)
+        guard externalTainted || tier == "single_web" || tier == "self_echo" else { return false }
+        let meta = loadOpinionMeta(from: payload)
+        guard let entry = meta[opinionNormKey(opinionText)], (entry["core_axis"] as? Bool) == true else {
+            return false
+        }
+        let tr = loadIdentityTrust(from: payload)
+        let trustV = (tr["trust"] as? Double) ?? 0.70
+        let effEvV = (tr["eff_ev"] as? Double) ?? 0.0
+        return trustV < 0.80 || effEvV < 0.78
+    }
 
     public static func normalizeProvTier(_ raw: String) -> String {
         let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -635,6 +1125,8 @@ public enum MemoryStore {
         value: String = "",
         index: Int? = nil,
         oldValue: String = "",
+        provTier: String = "user_turn",
+        externalTainted: Bool = false,
         into payload: inout [String: Any]
     ) -> String {
         let act = action.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -647,6 +1139,7 @@ public enum MemoryStore {
         }
 
         var g = (payload["character_growth"] as? [String: Any]) ?? [:]
+        g.removeValue(forKey: "opinion_meta")
         let now = nowUTCString()
 
         if act == "set_style" || fld == "style" || fld == "style_note" || fld == "self_style_note" {
@@ -704,15 +1197,30 @@ public enum MemoryStore {
                 let numbered = items.enumerated().map { "[#\($0.offset + 1)] \($0.element)" }.joined(separator: "; ")
                 return "\(key) is at capacity (\(cap)/\(cap)). Nothing was silently evicted. Use action=replace or action=remove first. Current: \(numbered)"
             }
-            let nearMatches = items.enumerated().filter { tokenOverlap($0.element, clipped) >= 0.65 }
+            let nearMatches = items.enumerated().filter { _, existing in
+                let ov = tokenOverlap(existing, clipped)
+                if isOpinion && hasOppositePolarity(existing, clipped) {
+                    return ov >= 0.35
+                }
+                return ov >= 0.65
+            }
             items.append(clipped)
             g[key] = items
             g["\(key)_ts"] = now
             payload["character_growth"] = g
+            if isOpinion {
+                var om = loadOpinionMeta(from: payload)
+                let ok = opinionNormKey(clipped)
+                if om[ok] == nil {
+                    om[ok] = makeOpinionMetaEntry(clipped, provTier: externalTainted ? "single_web" : provTier)
+                    saveOpinionMeta(om, into: &payload)
+                }
+            }
             clearTombstone(kind: tombKind, hash: stableHash(kind: tombKind, text: clipped), from: &payload)
             clearTombstone(kind: tombKind, hash: rawVariantHash(kind: tombKind, text: clipped), from: &payload)
             if let near = nearMatches.first {
-                return "Added to \(key) at [#\(items.count)]. Note: similar to existing [#\(near.offset + 1)] '\(near.element)'; use replace/remove if you want to consolidate."
+                let polTag = (isOpinion && hasOppositePolarity(near.element, clipped)) ? " [opposite polarity - NOT merged]" : ""
+                return "Added to \(key) at [#\(items.count)]. Note: similar to existing [#\(near.offset + 1)] '\(near.element)'\(polTag); use replace/remove if you want to consolidate."
             }
             return "Added to \(key) at [#\(items.count)] (\(items.count)/\(cap))."
 
@@ -731,10 +1239,22 @@ public enum MemoryStore {
                 return "Already present in \(key) at [#\(dupIdx + 1)]: '\(items[dupIdx])'. Remove the duplicate first if you want to consolidate."
             }
             let oldItem = items[i]
+            if isOpinion && isCoreAxisProtected(opinionText: oldItem, from: payload, provTier: provTier, externalTainted: externalTainted) {
+                return "Note: core_axis opinion protected; trust/evidence below revision threshold."
+            }
             items[i] = clipped
             g[key] = items
             g["\(key)_ts"] = now
             payload["character_growth"] = g
+            if isOpinion {
+                var om = loadOpinionMeta(from: payload)
+                om.removeValue(forKey: opinionNormKey(oldItem))
+                let nk = opinionNormKey(clipped)
+                if om[nk] == nil {
+                    om[nk] = makeOpinionMetaEntry(clipped, provTier: externalTainted ? "single_web" : provTier)
+                }
+                saveOpinionMeta(om, into: &payload)
+            }
             if normalizedKey(oldItem) != clippedKey {
                 recordTombstone(kind: tombKind, hash: stableHash(kind: tombKind, text: oldItem), into: &payload)
                 clearTombstone(kind: tombKind, hash: stableHash(kind: tombKind, text: clipped), from: &payload)
@@ -753,25 +1273,53 @@ public enum MemoryStore {
             return "Replaced \(key)[#\(i + 1)]: '\(oldItem)' -> '\(clipped)'."
 
         case "remove", "delete":
-            if let idx = index, (idx < 1 || idx > items.count) {
+            if let idx = index, idx < 1 {
+                return "Invalid index '#\(idx)'; indices are 1-based starting at '#1'."
+            }
+            if let idx = index, idx > items.count {
                 return "Invalid 1-based index \(idx) for \(key) (valid: #1..#\(items.count))."
             }
             let needle = !cleanOld.isEmpty ? cleanOld : cleanVal
+            let needleLow = needle.lowercased()
+            if needleLow == "#0" || needleLow == "0" {
+                return "Invalid index '#0'; indices are 1-based starting at '#1'."
+            }
+            if isOpinion && externalTainted && (needleLow == "*" || needleLow == "all") {
+                return "Wildcard remove_opinion blocked while external web/tool taint is active."
+            }
             let matched = resolveSelfStateMatches(items: items, index: index, needle: needle)
             guard !matched.isEmpty else {
                 return "Could not find item to remove in \(key). Run self_state(action=inspect) to see 1-based #N indices."
             }
             var removedList: [String] = []
+            var removedIndices: [Int] = []
+            var blockedCore = 0
             for rmIdx in matched.reversed() {
+                let candidate = items[rmIdx]
+                if isOpinion && isCoreAxisProtected(opinionText: candidate, from: payload, provTier: provTier, externalTainted: externalTainted) {
+                    blockedCore += 1
+                    continue
+                }
                 let removed = items.remove(at: rmIdx)
                 removedList.append(removed)
+                removedIndices.append(rmIdx)
                 recordTombstone(kind: tombKind, hash: stableHash(kind: tombKind, text: removed), into: &payload)
+            }
+            if removedList.isEmpty && blockedCore > 0 {
+                return "Note: core_axis opinion protected; removal blocked under taint or low trust."
             }
             g[key] = items
             g["\(key)_ts"] = now
             payload["character_growth"] = g
-            if removedList.count == 1, let firstRemoved = removedList.first {
-                return "Removed \(key)[#\(matched[0] + 1)]: '\(firstRemoved)' (tombstoned for sync)."
+            if isOpinion {
+                var om = loadOpinionMeta(from: payload)
+                for rem in removedList {
+                    om.removeValue(forKey: opinionNormKey(rem))
+                }
+                saveOpinionMeta(om, into: &payload)
+            }
+            if removedList.count == 1, let firstRemoved = removedList.first, let firstIdx = removedIndices.first {
+                return "Removed \(key)[#\(firstIdx + 1)]: '\(firstRemoved)' (tombstoned for sync)."
             }
             return "Removed \(removedList.count) matching item(s) from \(key) (tombstoned for sync; \(items.count) remaining)."
 
@@ -802,8 +1350,11 @@ public enum MemoryStore {
             var nearPairs: [String] = []
             for i in 0..<deduped.count {
                 for j in (i + 1)..<deduped.count {
-                    if tokenOverlap(deduped[i], deduped[j]) >= 0.65 {
-                        nearPairs.append("[#\(i + 1)] '\(deduped[i])' ~ [#\(j + 1)] '\(deduped[j])'")
+                    let ov = tokenOverlap(deduped[i], deduped[j])
+                    let opp = isOpinion && hasOppositePolarity(deduped[i], deduped[j])
+                    if ov >= 0.65 || (opp && ov >= 0.35) {
+                        let polNote = opp ? " [opposite polarity - NOT merged]" : ""
+                        nearPairs.append("[#\(i + 1)] '\(deduped[i])' ~ [#\(j + 1)] '\(deduped[j])'\(polNote)")
                     }
                 }
             }

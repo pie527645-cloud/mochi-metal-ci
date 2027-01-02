@@ -89,7 +89,7 @@ public enum PromptBuilder {
         - eval_math(expression): Exact sandboxed JavaScript math, statistics, and equation solver.
         - run_js(code, files): Isolated sandboxed JavaScript runner for multi-line scripts and calculations.
         - recall_memories(query) / remember_note(note) / manage_memory(action, kind, id, query, text, reason) / diary(action, date, entry) / learn_fact(subject, relation, object): Vault memory and diary continuity.
-        - self_state(action, field, value, index, old_value) / track_projects(name, status, next_step, note): Living self-state (inspect/add/replace/remove/dedup/set_style/set_appearance with 1-based #1..N indices) and project tracking.
+        - self_state(action, field, value, index, old_value) / remove_opinion(opinion, index) / track_projects(name, status, next_step, note): Living self-state (inspect/add/replace/remove/dedup/set_style/set_appearance with 1-based #1..N indices, direct opinion removal) and project tracking.
         - search_knowledge(query) / read_knowledge(archive, path, offset): Offline ZIM archive lookup.
         - web_search(query) / read_webpage(url): Optional online lookup when enabled and online.
         """
@@ -169,22 +169,25 @@ public enum PromptBuilder {
         }
 
         if !characterGrowth.appearance.isEmpty {
-            tailLines.append("Current look (editable via self_state): \(String(characterGrowth.appearance.prefix(400)))")
+            tailLines.append("Current look (editable via self_state): \(String(characterGrowth.appearance.prefix(240)))")
         }
         if !characterGrowth.evolvingTraits.isEmpty {
-            let cappedTraits = characterGrowth.evolvingTraits.suffix(12)
+            let cappedTraits = characterGrowth.evolvingTraits.suffix(12).map { String($0.prefix(120)) }
             tailLines.append("Current traits (editable via self_state): \(cappedTraits.joined(separator: ", "))")
         }
         if !characterGrowth.selfStyleNote.isEmpty {
-            tailLines.append("Your own style note: \(String(characterGrowth.selfStyleNote.prefix(400)))")
+            tailLines.append("Your own style note: \(String(characterGrowth.selfStyleNote.prefix(240)))")
         }
         if !characterGrowth.formedOpinions.isEmpty {
             let totalOpinions = characterGrowth.formedOpinions.count
             let startIdx = max(0, totalOpinions - 4)
-            let formattedOpinions = characterGrowth.formedOpinions.suffix(4).enumerated().map { off, op in
-                "[#\(startIdx + off + 1)] \(op)"
+            let formattedOpinions = characterGrowth.formedOpinions.suffix(4).enumerated().compactMap { off, op -> String? in
+                guard !MemoryStore.containsInternalOpinionMetaLeak(op) else { return nil }
+                return "[#\(startIdx + off + 1)] \(String(op.prefix(180)))"
             }
-            tailLines.append("Opinions you've formed: \(formattedOpinions.joined(separator: "; "))")
+            if !formattedOpinions.isEmpty {
+                tailLines.append("Opinions you've formed: \(formattedOpinions.joined(separator: "; "))")
+            }
         }
         if let log = actionLog, !log.isEmpty {
             tailLines.append("Completed actions this turn: \(log)")
@@ -239,8 +242,9 @@ public enum PromptBuilder {
             )
         }
 
-        if !tailLines.isEmpty {
-            sections.append("[Runtime Context]\n" + tailLines.joined(separator: "\n"))
+        let sanitizedTailLines = MemoryStore.sanitizeLinesNoOpinionMeta(tailLines)
+        if !sanitizedTailLines.isEmpty {
+            sections.append("[Runtime Context]\n" + sanitizedTailLines.joined(separator: "\n"))
         }
         return sections.joined(separator: "\n\n")
     }

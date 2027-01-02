@@ -1318,9 +1318,9 @@ public final class AppState: ObservableObject {
         )) ?? false
 
         // Always re-inject self-state growth if engine reset, new thread, or traits changed.
-        let needGrowth = didReset || priorMessages.isEmpty || injectedGrowthConvID != targetConvID || injectedGrowthSnap != growth
+        let needGrowth = !isBanter && (didReset || priorMessages.isEmpty || injectedGrowthConvID != targetConvID || injectedGrowthSnap != growth)
         let turnGrowth = needGrowth ? growth : CharacterGrowth()
-        let digestForTurn = didReset ? folded.summary : nil
+        let digestForTurn = (didReset && !isBanter) ? folded.summary : nil
         var isDeepTurn = MemoryStore.isStructuredDeepPrompt(trimmed)
         var deepGuidanceInjected = isDeepTurn
         var taintedByExternalOrSandbox = false
@@ -1621,7 +1621,8 @@ public final class AppState: ObservableObject {
                     let result = await executeToolCall(
                         call,
                         allowAutonomousPCMutation: canMutatePC,
-                        webTainted: taintedByUntrustedWeb
+                        webTainted: taintedByUntrustedWeb,
+                        externalTainted: taintedByExternalOrSandbox
                     )
 
                     if callName == "pc" {
@@ -1823,6 +1824,22 @@ public final class AppState: ObservableObject {
                 applyImpulse: false,
                 into: &payload
             )
+            var qReplan = LivingMind.loadUnsentThoughts(from: payload)
+            if !qReplan.isEmpty {
+                let rp = LivingMind.replanUnsentThoughtsOnUserTurn(qReplan, userText: trimmed, isGenerating: false)
+                qReplan = rp.queue
+                LivingMind.saveUnsentThoughts(qReplan, into: &payload)
+            }
+            if !isBanter {
+                let flatScore = MemoryStore.estimateFlatteryScore(trimmed)
+                let sigDelta: Double = flatScore >= 0.50 ? -0.05 : 0.05
+                _ = MemoryStore.updateIdentityTrustHysteresis(
+                    signalDelta: sigDelta,
+                    flattery: flatScore,
+                    verifiedEvidence: false,
+                    into: &payload
+                )
+            }
             saveConversationState(saveConv)
             flushVaultSaveNow()
             if modelError == nil && !isCancelRequested() && !usedFinalizationFallback && !turnAborted && !hitThinkBudget {
@@ -1881,6 +1898,7 @@ public final class AppState: ObservableObject {
         switch rawName {
         case "files", "list_files", "read_file", "write_file", "edit_file", "append_file", "move_file", "delete_file", "search_files":
             return "Workspace file action"
+        case "remove_opinion": return "Removed opinion"
         case "self_state", "update_self_traits": return "Updated self state"
         case "manage_memory": return "Managed vault memory"
         case "diary": return "Updated diary"
@@ -2000,7 +2018,7 @@ public final class AppState: ObservableObject {
             } else {
                 return
             }
-            let bootDelay = min(90.0, initialInterval)
+            let bootDelay = max(90.0, initialInterval)
             try? await Task.sleep(for: .seconds(bootDelay))
             while !Task.isCancelled {
                 let nextInterval: Double
@@ -2096,9 +2114,10 @@ public final class AppState: ObservableObject {
             let driftTag = LivingMind.computeSynapticTag(affectMag: abs(field.valenceEMA), novelty: driftNovelty)
             let pendingCount = MemoryStore.listPendingReflections(from: payload, status: "pending", limit: 20).count
             let pendingNote = pendingCount > 0 ? " (\(pendingCount) deferred reflection(s) awaiting taint-free review)" : ""
+            let driftSrc = relatedHits.isEmpty ? "local_thread" : Array(Set(relatedHits.map(\.source))).sorted().joined(separator: ",")
             let driftReflection = (related.isEmpty
                 ? "Open curiosity thread queued for deeper lookup: \(topic)"
-                : "Connected '\(topic)' with \(relatedHits.count) saved memory link(s): \(related)") + pendingNote
+                : "Connected '\(topic)' with \(relatedHits.count) saved memory link(s): \(related)") + pendingNote + " [src: \(driftSrc)]"
             let driftThought = String(format: "dmn_links=%d novelty=%.2f pending_reflections=%d", relatedHits.count, driftNovelty, pendingCount)
             var driftWanderings = (payload["wanderings"] as? [[String: Any]]) ?? []
             driftWanderings.append([
@@ -2122,7 +2141,25 @@ public final class AppState: ObservableObject {
                 provTier: "self_echo",
                 into: &payload
             )
-            ACT247Controller.save(act247, into: &payload)
+            var dmnUnsent = LivingMind.loadUnsentThoughts(from: payload)
+            dmnUnsent = LivingMind.enqueueUnsentThought(
+                dmnUnsent,
+                topic: topic,
+                summary: String(driftReflection.prefix(300)),
+                lpDelta: 0.0,
+                noveltyVsChat: driftNovelty,
+                zeigarnik: bias.topZeigarnik,
+                provTier: "self_echo",
+                sourceOrigin: "dmn_inner_drift",
+                state: "pending",
+                now: now
+            )
+            let dmnActiveCount = dmnUnsent.filter {
+                let st = ($0["state"] as? String) ?? ""
+                return st == "pending" || st == "postponed"
+            }.count
+            act247.updateSnapshotMetadata(lastAction: "dmn_inner_drift", lastLP: 0.0, activeUnsentCount: dmnActiveCount, now: now)
+            LivingMind.saveUnsentThoughts(dmnUnsent, into: &payload, act247: act247)
             scheduleVaultSave()
 
         case "INITIATE_SPEAK":
@@ -2139,6 +2176,7 @@ public final class AppState: ObservableObject {
             }
             let idleStartedAt = Date()
             var gatheredSources: [String] = []
+            var verifiedFetchedURLs: [String] = []
             var gatheredContext = ""
             if webSearchEnabled && WebFetchTool.isOnline {
                 let webPack = await WebFetchTool.searchDuckDuckGoInstantWithProvenance(topic)
@@ -2149,8 +2187,14 @@ public final class AppState: ObservableObject {
                         let followURL = webPack.safeURLs[0]
                         let pageRes = await WebFetchTool.readWebpage(followURL)
                         if pageRes.hasPrefix("<<<UNTRUSTED_DATA_WEBPAGE ") {
+                            verifiedFetchedURLs.append(followURL)
                             let boundedPage = Self.clipUntrustedWebpageEnvelope(pageRes, maxBodyChars: 1800)
                             gatheredContext += "\n\nFollow-up page excerpt:\n\(boundedPage)"
+                        }
+                        if let second = await WebFetchTool.readSecondDomainExcerpt(from: webPack.safeURLs, excluding: followURL) {
+                            verifiedFetchedURLs.append(second.url)
+                            let boundedSecond = Self.clipUntrustedWebpageEnvelope(second.excerpt, maxBodyChars: 1200)
+                            gatheredContext += "\n\nSecond-domain corroboration:\n\(boundedSecond)"
                         }
                     } else {
                         gatheredSources.append("web:ddg")
@@ -2320,10 +2364,17 @@ public final class AppState: ObservableObject {
             saveConv.updatedAt = MemoryStore.nowUTCString()
             saveConversationState(saveConv)
 
+            let provPack = MemoryStore.computeProvenanceTier(
+                fetchedURLs: hasWebSource ? (verifiedFetchedURLs.isEmpty ? Array(gatheredSources.prefix(1)) : verifiedFetchedURLs) : [],
+                offline: !hasWebSource,
+                hasVerifiedLocalCheck: false
+            )
+            let effIdleProvTier = hasWebSource ? provPack.tier : "self_echo"
             let srcTag = String(Array(gatheredSources.prefix(3)).joined(separator: ",").prefix(400))
+            let citeTag = srcTag.isEmpty ? "inner_reflection" : srcTag
             let idleTags = srcTag.isEmpty
                 ? "idle_log,wander"
-                : (hasWebSource ? "idle_log,wander,single_web" : "idle_log,wander,grounded")
+                : (hasWebSource ? "idle_log,wander,\(effIdleProvTier)" : "idle_log,wander,archive")
             let lmRes = LivingMind.afterResponse(
                 userText: "[idle wander] \(topic)",
                 replyText: cleanReply,
@@ -2336,16 +2387,15 @@ public final class AppState: ObservableObject {
                 eventKind: "web_discovery",
                 host: effHost,
                 persistUserEntry: false,
-                provTier: hasWebSource ? "single_web" : "self_echo",
+                provTier: effIdleProvTier,
                 into: &payload
             )
-            if !srcTag.isEmpty,
-               let eid = lmRes.entryIDs.last,
+            if let eid = lmRes.entryIDs.last,
                var stream = payload["autobiographical_stream"] as? [[String: Any]],
                let sIdx = stream.lastIndex(where: { ($0["id"] as? Int) == eid }) {
                 let curText = (stream[sIdx]["text"] as? String) ?? ""
                 if !curText.contains("[src:") {
-                    stream[sIdx]["text"] = String("\(curText) [src: \(srcTag)]".prefix(16_384))
+                    stream[sIdx]["text"] = String("\(curText) [src: \(citeTag)]".prefix(16_384))
                     payload["autobiographical_stream"] = stream
                 }
             }
@@ -2363,7 +2413,7 @@ public final class AppState: ObservableObject {
                 "query": topic,
                 "sources": Array(gatheredSources.prefix(3)),
                 "spoke": true,
-                "prov_tier": hasWebSource ? "single_web" : "self_echo",
+                "prov_tier": effIdleProvTier,
                 "summary": String(cleanReply.prefix(400)),
                 "reflection": String(cleanReply.prefix(400)),
             ])
@@ -2371,7 +2421,25 @@ public final class AppState: ObservableObject {
                 wanderings = Array(wanderings.suffix(2000))
             }
             payload["wanderings"] = wanderings
-            ACT247Controller.save(act247, into: &payload)
+            var initUnsent = LivingMind.loadUnsentThoughts(from: payload)
+            initUnsent = LivingMind.enqueueUnsentThought(
+                initUnsent,
+                topic: topic,
+                summary: String(cleanReply.prefix(300)),
+                lpDelta: min(provPack.cap, lmRes.synapticTag),
+                noveltyVsChat: 0.75,
+                zeigarnik: bias.topZeigarnik,
+                provTier: effIdleProvTier,
+                sourceOrigin: "wander",
+                state: "spoken",
+                now: Date()
+            )
+            let initActiveCount = initUnsent.filter {
+                let st = ($0["state"] as? String) ?? ""
+                return st == "pending" || st == "postponed"
+            }.count
+            act247.updateSnapshotMetadata(lastAction: "initiate_speak", lastLP: min(provPack.cap, lmRes.synapticTag), activeUnsentCount: initActiveCount, now: Date())
+            LivingMind.saveUnsentThoughts(initUnsent, into: &payload, act247: act247)
             if hasUntrustedIdleNotes {
                 // Isolate untrusted web/ZIM prompt wrappers from live KV: reseed from clean saved conversation next turn.
                 engine.invalidateSyncedConversation()
@@ -2498,8 +2566,10 @@ public final class AppState: ObservableObject {
     private func executeToolCall(
         _ call: ParsedToolCall,
         allowAutonomousPCMutation: Bool = false,
-        webTainted: Bool = false
+        webTainted: Bool = false,
+        externalTainted: Bool = false
     ) async -> String {
+        let anyExternalTaint = webTainted || externalTainted
         let name = call.name.lowercased()
         switch name {
         case "files", "list_files", "read_file", "write_file", "edit_file", "append_file", "move_file", "delete_file", "search_files":
@@ -2509,17 +2579,24 @@ public final class AppState: ObservableObject {
             let value = firstArg(call, keys: ["opinion", "value", "text", "match", "query"], allowSingleFallback: true)
             let idxStr = firstArg(call, keys: ["index", "idx"], allowSingleFallback: false)
             let cleanIdx = idxStr.trimmingCharacters(in: CharacterSet(charactersIn: "# "))
-            if webTainted {
+            let valLow = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if cleanIdx == "0" || valLow == "#0" || valLow == "0" {
+                return "Invalid index '#0'; indices are 1-based starting at '#1'."
+            }
+            if anyExternalTaint {
+                if valLow == "*" || valLow == "all" {
+                    return "Wildcard remove_opinion blocked while external web/tool taint is active."
+                }
                 let refID = MemoryStore.appendPendingReflection(
                     tool: "remove_opinion",
                     action: "remove",
-                    summary: "Deferred opinion removal after untrusted web content: \(value.isEmpty ? cleanIdx : String(value.prefix(120)))",
+                    summary: "Deferred opinion removal after untrusted external content: \(value.isEmpty ? cleanIdx : String(value.prefix(120)))",
                     arguments: call.arguments,
                     provTier: "single_web",
                     into: &payload
                 )
                 scheduleVaultSave()
-                return "Deferred remove_opinion to pending_reflections (\(refID)) because this turn contains untrusted web content. Review on a taint-free turn."
+                return "Deferred remove_opinion to pending_reflections (\(refID)) because this turn contains untrusted external content. Review on a taint-free turn."
             }
             let idx = Int(cleanIdx)
             let msg = MemoryStore.manageSelfState(
@@ -2527,6 +2604,8 @@ public final class AppState: ObservableObject {
                 field: "opinion",
                 value: value,
                 index: idx,
+                provTier: "user_turn",
+                externalTainted: false,
                 into: &payload
             )
             let isNoOpOrErr = msg.hasPrefix("Could not find")
@@ -2549,17 +2628,17 @@ public final class AppState: ObservableObject {
             let idx = Int(idxStr.trimmingCharacters(in: CharacterSet(charactersIn: "# ")))
             let effLower = effAction.lowercased()
             let isMutating = !["inspect", "list", "show", ""].contains(effLower)
-            if webTainted && isMutating {
+            if anyExternalTaint && isMutating {
                 let refID = MemoryStore.appendPendingReflection(
                     tool: "self_state",
                     action: effLower,
-                    summary: "Deferred self_state(\(effLower), \(effField)) after untrusted web content: \(String(value.prefix(120)))",
+                    summary: "Deferred self_state(\(effLower), \(effField)) after untrusted external content: \(String(value.prefix(120)))",
                     arguments: call.arguments,
                     provTier: "single_web",
                     into: &payload
                 )
                 scheduleVaultSave()
-                return "Deferred self_state(\(effAction)) to pending_reflections (\(refID)) because this turn contains untrusted web content. Review on a taint-free turn."
+                return "Deferred self_state(\(effAction)) to pending_reflections (\(refID)) because this turn contains untrusted external content. Review on a taint-free turn."
             }
             let msg = MemoryStore.manageSelfState(
                 action: effAction,
@@ -2567,6 +2646,8 @@ public final class AppState: ObservableObject {
                 value: value,
                 index: idx,
                 oldValue: oldValue,
+                provTier: "user_turn",
+                externalTainted: false,
                 into: &payload
             )
             let isNoOpOrErr = msg.hasPrefix("Already present")
@@ -2601,24 +2682,38 @@ public final class AppState: ObservableObject {
             let addTraits = parseListArg(firstArg(call, keys: ["add_traits", "traits"], allowSingleFallback: false))
             let hasTraitMutation = !trait.isEmpty || !style.isEmpty || !opinion.isEmpty || !appearance.isEmpty
                 || !removeOpinions.isEmpty || !removeTraits.isEmpty || !addOpinions.isEmpty || !addTraits.isEmpty
-            if webTainted && hasTraitMutation {
+            if anyExternalTaint && hasTraitMutation {
                 let refID = MemoryStore.appendPendingReflection(
                     tool: "update_self_traits",
                     action: "update",
-                    summary: "Deferred update_self_traits after untrusted web content",
+                    summary: "Deferred update_self_traits after untrusted external content",
                     arguments: call.arguments,
                     provTier: "single_web",
                     into: &payload
                 )
                 scheduleVaultSave()
-                return "Deferred update_self_traits to pending_reflections (\(refID)) because this turn contains untrusted web content. Review on a taint-free turn."
+                return "Deferred update_self_traits to pending_reflections (\(refID)) because this turn contains untrusted external content. Review on a taint-free turn."
+            }
+            let orderedRemoveList: ([String]) -> [String] = { rawList in
+                var idxPairs: [(Int, String)] = []
+                var nonIdx: [String] = []
+                for item in rawList {
+                    let s = item.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if s.hasPrefix("#"), let n = Int(s.dropFirst()) {
+                        idxPairs.append((n, s))
+                    } else {
+                        nonIdx.append(s)
+                    }
+                }
+                idxPairs.sort { $0.0 > $1.0 }
+                return idxPairs.map(\.1) + nonIdx
             }
             var reports: [String] = []
-            for rm in removeOpinions {
-                reports.append(MemoryStore.manageSelfState(action: "remove", field: "opinion", value: rm, into: &payload))
+            for rm in orderedRemoveList(removeOpinions) {
+                reports.append(MemoryStore.manageSelfState(action: "remove", field: "opinion", value: rm, provTier: "user_turn", externalTainted: false, into: &payload))
             }
-            for rm in removeTraits {
-                reports.append(MemoryStore.manageSelfState(action: "remove", field: "trait", value: rm, into: &payload))
+            for rm in orderedRemoveList(removeTraits) {
+                reports.append(MemoryStore.manageSelfState(action: "remove", field: "trait", value: rm, provTier: "user_turn", externalTainted: false, into: &payload))
             }
             if !trait.isEmpty || !style.isEmpty || !opinion.isEmpty || !appearance.isEmpty {
                 reports.append(MemoryStore.updateCharacterGrowth(

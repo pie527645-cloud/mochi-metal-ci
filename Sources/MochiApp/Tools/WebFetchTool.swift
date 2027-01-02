@@ -43,6 +43,36 @@ public enum WebFetchTool {
             self.safeURLs = safeURLs
             self.hitCount = hitCount
         }
+
+        public var distinctDomains: [String] {
+            var out: [String] = []
+            var seen: Set<String> = []
+            for url in safeURLs {
+                let d = MemoryStore.canonicalETLD1(url)
+                if !d.isEmpty && seen.insert(d).inserted {
+                    out.append(d)
+                }
+            }
+            return out
+        }
+    }
+
+    /// Fetches a second independent eTLD+1 domain when available to support honest multi_domain_web provenance.
+    public static func readSecondDomainExcerpt(
+        from safeURLs: [String],
+        excluding firstURL: String
+    ) async -> (url: String, excerpt: String)? {
+        let firstDomain = MemoryStore.canonicalETLD1(firstURL)
+        for candidate in safeURLs {
+            if candidate == firstURL { continue }
+            let dom = MemoryStore.canonicalETLD1(candidate)
+            guard !dom.isEmpty, dom != firstDomain else { continue }
+            let page = await readWebpage(candidate)
+            if page.hasPrefix("<<<UNTRUSTED_DATA_WEBPAGE ") {
+                return (candidate, page)
+            }
+        }
+        return nil
     }
 
     public static func searchDuckDuckGoInstant(_ query: String) async -> String {

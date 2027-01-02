@@ -31,6 +31,21 @@ typedef struct MochiMTLIOQwen4BenchResult {
     uint8_t  reserved[2];
 } MochiMTLIOQwen4BenchResult;
 
+typedef struct MochiMTLIOQwen4SuperpackBenchResult {
+    uint32_t experts_done;
+    uint32_t split_elapsed_us;
+    uint32_t split_mbps_x10;
+    uint32_t sp_mtlio_elapsed_us;
+    uint32_t sp_mtlio_mbps_x10;
+    uint32_t sp_nocache_elapsed_us;
+    uint32_t sp_nocache_mbps_x10;
+    uint32_t avail_jetsam_mib;
+    uint32_t phys_footprint_mib;
+    uint8_t  thermal_state;
+    uint8_t  ok;
+    uint8_t  reserved[2];
+} MochiMTLIOQwen4SuperpackBenchResult;
+
 // Marker: MOCHI_MTLIO_STAGED_FIX_WAVE23
 #define MOCHI_MTLIO_STAGED_FIX_WAVE23 1
 
@@ -109,6 +124,33 @@ int32_t mochi_mtlio_bench_qwen4_io(
     uint32_t n_experts,
     uint32_t queue_depth,
     MochiMTLIOQwen4BenchResult * out
+);
+
+// Open and validate a Q4SP v1 16 KiB-aligned super-pack (40 x 256 x 1,703,936 B triples + bijection slot_table).
+// When use_nocache_pread != 0, reads bypass MTLIOFileHandle and use O_RDONLY + F_NOCACHE=1 + F_RDAHEAD=0 pread.
+int32_t mochi_mtlio_superpack_open(const char * superpack_path, uint8_t use_nocache_pread);
+
+// Returns 1 if a validated Q4SP super-pack is currently open, else 0.
+int32_t mochi_mtlio_superpack_is_ready(void);
+
+// Elevator-sorted contiguous 1,703,936 B triple reads from the active Q4SP super-pack.
+int32_t mochi_mtlio_superpack_read_experts(
+    const int32_t * layers,
+    const int32_t * experts,
+    void * const * dsts,
+    int32_t count
+);
+
+// Close the active Q4SP super-pack descriptor and clear its slot table.
+void mochi_mtlio_superpack_close(void);
+
+// Compare 3x split GGUF MTLIO vs 1x Q4SP MTLIO vs 1x Q4SP F_NOCACHE+F_RDAHEAD=0 pread on identical PRNG sequence.
+int32_t mochi_mtlio_bench_qwen4_superpack_io(
+    const char * model_dir,
+    const char * superpack_path,
+    uint32_t n_experts,
+    uint32_t queue_depth,
+    MochiMTLIOQwen4SuperpackBenchResult * out
 );
 
 // Query live iOS Jetsam headroom, footprint, and ProcessInfo thermal state.

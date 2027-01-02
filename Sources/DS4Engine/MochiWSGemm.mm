@@ -5,6 +5,7 @@
 #import <Metal/Metal.h>
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -29,6 +30,7 @@ struct WSGemmState {
     bool ready = false;
     bool ep2PostInitialized = false;
     bool ep2PostReady = false;
+    bool ep2RawReady = false;
     id<MTLDevice> dev = nil;
     id<MTLLibrary> lib = nil;
     id<MTLLibrary> ep2PostLib = nil;
@@ -36,6 +38,14 @@ struct WSGemmState {
     id<MTLComputePipelineState> psoQ4K = nil;
     id<MTLComputePipelineState> psoSwiGLU = nil;
     id<MTLComputePipelineState> psoReduce = nil;
+    id<MTLComputePipelineState> psoSwiGLUInplace = nil;
+    id<MTLComputePipelineState> psoReduceVec4 = nil;
+    id<MTLComputePipelineState> psoDecodeAct = nil;
+    id<MTLComputePipelineState> psoReduceQ8 = nil;
+    id<MTLComputePipelineState> psoReduceF16 = nil;
+    id<MTLComputePipelineState> psoPackQ8F32 = nil;
+    id<MTLComputePipelineState> psoPackF16F32 = nil;
+    id<MTLComputePipelineState> psoGuSwiGLU = nil;
     id<MTLBuffer> bucketRing = nil;
     std::atomic<uint32_t> ringCursor{0};
     std::atomic<uint64_t> dispatchCount{0};
@@ -56,12 +66,19 @@ struct EP2ExecCtx {
     id<MTLBuffer> midBuf = nil;
     id<MTLBuffer> downBuf = nil;
     id<MTLBuffer> yBuf = nil;
+    id<MTLBuffer> xRawBuf[2] = { nil, nil };
+    id<MTLBuffer> txBuf[2] = { nil, nil };
+    id<MTLBuffer> errFlagBuf = nil;
     size_t xCap = 0;
     size_t gateCap = 0;
     size_t upCap = 0;
     size_t midCap = 0;
     size_t downCap = 0;
     size_t yCap = 0;
+    size_t xRawCap[2] = { 0, 0 };
+    size_t txCap[2] = { 0, 0 };
+    size_t errFlagCap = 0;
+    uint32_t ioPing = 0U;
 };
 
 WSGemmState & ws_state() {
@@ -116,7 +133,9 @@ void sync_residency_locked(id<MTLDevice> dev, EP2ExecCtx & c) {
     if (!dev || !c.cmdQ) return;
     if (@available(iOS 18.0, macOS 15.0, *)) {
         const bool hasAny = !c.resSlabs.empty() || c.xBuf || c.gateBuf || c.upBuf ||
-                            c.midBuf || c.downBuf || c.yBuf || c.ep2BucketRing;
+                            c.midBuf || c.downBuf || c.yBuf || c.ep2BucketRing ||
+                            c.xRawBuf[0] || c.xRawBuf[1] || c.txBuf[0] || c.txBuf[1] ||
+                            c.errFlagBuf;
         if (!hasAny) {
             detach_and_clear_residency_locked(c);
             return;
@@ -125,7 +144,7 @@ void sync_residency_locked(id<MTLDevice> dev, EP2ExecCtx & c) {
         if (!c.resSet) {
             MTLResidencySetDescriptor * desc = [[MTLResidencySetDescriptor alloc] init];
             desc.label = @"mochi.ep2.residency";
-            desc.initialCapacity = static_cast<NSUInteger>(MOCHI_Q4_WS_MAX_SLABS + 8U);
+            desc.initialCapacity = static_cast<NSUInteger>(MOCHI_Q4_WS_MAX_SLABS + 16U);
             NSError * err = nil;
             id<MTLResidencySet> rs = [dev newResidencySetWithDescriptor:desc error:&err];
             if (!rs || err != nil) {
@@ -139,8 +158,9 @@ void sync_residency_locked(id<MTLDevice> dev, EP2ExecCtx & c) {
         for (id<MTLBuffer> sb : c.resSlabs) {
             if (sb) [rs addAllocation:sb];
         }
-        id<MTLBuffer> scratch[7] = {
-            c.xBuf, c.gateBuf, c.upBuf, c.midBuf, c.downBuf, c.yBuf, c.ep2BucketRing
+        id<MTLBuffer> scratch[12] = {
+            c.xBuf, c.gateBuf, c.upBuf, c.midBuf, c.downBuf, c.yBuf, c.ep2BucketRing,
+            c.xRawBuf[0], c.xRawBuf[1], c.txBuf[0], c.txBuf[1], c.errFlagBuf
         };
         for (id<MTLBuffer> b : scratch) {
             if (b) [rs addAllocation:b];
@@ -280,12 +300,23 @@ void mochi_q4_ws_shutdown(void) {
         c.midBuf = nil;
         c.downBuf = nil;
         c.yBuf = nil;
+        c.xRawBuf[0] = nil;
+        c.xRawBuf[1] = nil;
+        c.txBuf[0] = nil;
+        c.txBuf[1] = nil;
+        c.errFlagBuf = nil;
         c.xCap = 0;
         c.gateCap = 0;
         c.upCap = 0;
         c.midCap = 0;
         c.downCap = 0;
         c.yCap = 0;
+        c.xRawCap[0] = 0;
+        c.xRawCap[1] = 0;
+        c.txCap[0] = 0;
+        c.txCap[1] = 0;
+        c.errFlagCap = 0;
+        c.ioPing = 0U;
     }
     WSGemmState & s = ws_state();
     std::lock_guard<std::mutex> lk(s.mu);
@@ -294,6 +325,14 @@ void mochi_q4_ws_shutdown(void) {
     s.psoQ4K = nil;
     s.psoSwiGLU = nil;
     s.psoReduce = nil;
+    s.psoSwiGLUInplace = nil;
+    s.psoReduceVec4 = nil;
+    s.psoDecodeAct = nil;
+    s.psoReduceQ8 = nil;
+    s.psoReduceF16 = nil;
+    s.psoPackQ8F32 = nil;
+    s.psoPackF16F32 = nil;
+    s.psoGuSwiGLU = nil;
     s.lib = nil;
     s.ep2PostLib = nil;
     s.dev = nil;
@@ -301,6 +340,7 @@ void mochi_q4_ws_shutdown(void) {
     s.ready = false;
     s.ep2PostInitialized = false;
     s.ep2PostReady = false;
+    s.ep2RawReady = false;
 }
 
 int32_t mochi_q4_ws_is_ready(void) {
@@ -606,6 +646,26 @@ int32_t mochi_q4_ep2_post_init(void * mtl_device_ptr) {
             return -4;
         }
 
+        auto try_make_pso = [&](NSString * fnName) -> id<MTLComputePipelineState> {
+            id<MTLFunction> fn = [lib newFunctionWithName:fnName];
+            if (!fn) return nil;
+            NSError * perr = nil;
+            id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&perr];
+            return pso;
+        };
+        s.psoSwiGLUInplace = try_make_pso(@"kernel_q4_swiglu_clamp_inplace_f32");
+        s.psoReduceVec4 = try_make_pso(@"kernel_q4_weighted_reduce_vec4_f32");
+        s.psoDecodeAct = try_make_pso(@"kernel_q4_ep2_decode_act");
+        s.psoReduceQ8 = try_make_pso(@"kernel_q4_ep2_reduce_q8_0");
+        s.psoReduceF16 = try_make_pso(@"kernel_q4_ep2_reduce_f16");
+        s.psoPackQ8F32 = try_make_pso(@"kernel_q4_ep2_pack_q8_0_f32");
+        s.psoPackF16F32 = try_make_pso(@"kernel_q4_ep2_pack_f16_f32");
+        s.psoGuSwiGLU = try_make_pso(@"kernel_q4_ep2_gu_swiglu_f32");
+        s.ep2RawReady = (s.psoReduceVec4 != nil && s.psoDecodeAct != nil &&
+                         s.psoReduceQ8 != nil && s.psoReduceF16 != nil &&
+                         s.psoPackQ8F32 != nil && s.psoPackF16F32 != nil &&
+                         s.psoGuSwiGLU != nil);
+
         if (!s.dev) s.dev = dev;
         s.ep2PostLib = lib;
         s.psoSwiGLU = psoSwiGLU;
@@ -620,6 +680,12 @@ int32_t mochi_q4_ep2_post_is_ready(void) {
     WSGemmState & s = ws_state();
     std::lock_guard<std::mutex> lk(s.mu);
     return s.ep2PostReady ? 1 : 0;
+}
+
+int32_t mochi_q4_ep2_raw_is_ready(void) {
+    WSGemmState & s = ws_state();
+    std::lock_guard<std::mutex> lk(s.mu);
+    return (s.ready && s.psoQ4K != nil && s.ep2RawReady) ? 1 : 0;
 }
 
 // Wave 6 additive ABI (add matching prototype to MochiWSGemm.h on integration).
@@ -681,7 +747,8 @@ static int32_t validate_and_encode_ws_table(
     int32_t has_src3,
     id<MTLBuffer> ring_override,
     size_t tbl_off_override,
-    bool copy_tbl
+    bool copy_tbl,
+    id<MTLComputePipelineState> pso_override = nil
 ) {
     if (has_src3 != 0) return 0;
     if (!mtl_encoder_ptr || !args || !prebuilt_tbl || !src0_fb_buf || !src1_buf || !dst_buf || !locs) {
@@ -756,14 +823,14 @@ static int32_t validate_and_encode_ws_table(
         if (eff_off > backing.length || exp_bytes > backing.length - eff_off) return 0;
     }
 
-    id<MTLComputePipelineState> pso = nil;
+    id<MTLComputePipelineState> pso = pso_override;
     id<MTLBuffer> ring = ring_override;
     size_t tbl_off = tbl_off_override;
-    {
+    if (!pso || !ring) {
         WSGemmState & s = ws_state();
         std::lock_guard<std::mutex> lk(s.mu);
         if (!s.ready || (!ring && !s.bucketRing)) return 0;
-        pso = (src0_type == kGGMLTypeIQ4XS) ? s.psoIQ4XS : s.psoQ4K;
+        if (!pso) pso = (src0_type == kGGMLTypeIQ4XS) ? s.psoIQ4XS : s.psoQ4K;
         if (!ring) ring = s.bucketRing;
     }
 
@@ -1199,6 +1266,633 @@ int32_t mochi_q4_ep2_exec_layer_gpu(
             }
 
             std::memcpy(y_out + static_cast<size_t>(t0) * d_model, ctx.yBuf.contents, yBytes);
+        }
+    }
+
+    if (out_gpu_us) {
+        if (total_gpu_us <= 0.0) *out_gpu_us = 0U;
+        else if (total_gpu_us >= static_cast<double>(std::numeric_limits<uint32_t>::max())) *out_gpu_us = std::numeric_limits<uint32_t>::max();
+        else *out_gpu_us = static_cast<uint32_t>(total_gpu_us + 0.5);
+    }
+    return 0;
+}
+
+
+struct RawWavePlan {
+    MochiQ4WSBucketTable tbl{};
+    MochiQ4EP2TokReduce  tok_meta[MOCHI_Q4_WS_MAX_TOK]{};
+    MochiQ4ExpLoc        locs_down[256]{};
+    uint32_t             ne20 = 0U;
+};
+
+static int32_t validate_and_encode_gu_swiglu(
+    id<MTLComputeCommandEncoder> enc,
+    id<MTLComputePipelineState> pso,
+    const MochiQ4EP2GuArgs * args,
+    void * src0_fb_buf,
+    void * src1_buf,
+    const MochiQ4WSBucketTable * prebuilt_tbl,
+    void * dst_buf,
+    const MochiQ4ExpLoc * exp_base_locs,
+    uint32_t gate_bytes,
+    uint32_t up_bytes,
+    void * stg_buf,
+    void * t2_buf,
+    void * const * t1_bufs,
+    id<MTLBuffer> ring,
+    size_t tbl_off,
+    bool copy_tbl
+) {
+    if (!enc || !pso || !args || !prebuilt_tbl || !src0_fb_buf || !src1_buf || !dst_buf || !exp_base_locs || !ring) {
+        return 0;
+    }
+    const MochiQ4WSKargs & ws = args->ws;
+    if (ws.ne00 <= 0 || (ws.ne00 % MOCHI_Q4_WS_QK_K) != 0 ||
+        ws.ne01 <= 0 || ws.ne02 <= 0 || ws.ne02 > 256 ||
+        ws.ne11 <= 0 ||
+        ws.ne20 <= 0 || ws.ne20 > MOCHI_Q4_WS_MAX_PAIRS ||
+        ws.ne21 <= 0 || ws.ne21 > MOCHI_Q4_WS_MAX_TOK ||
+        ws.nb01 == 0 ||
+        (ws.nb01 & 3ULL) != 0ULL ||
+        (ws.nb11 & 15ULL) != 0ULL ||
+        (ws.nb12 & 15ULL) != 0ULL ||
+        (ws.dst_nb1 & 3ULL) != 0ULL ||
+        (ws.dst_nb2 & 3ULL) != 0ULL ||
+        ws.dst_nb1 < static_cast<uint64_t>(ws.ne01) * sizeof(float) ||
+        ws.dst_nb2 < static_cast<uint64_t>(ws.ne20) * ws.dst_nb1 ||
+        ((args->gate_off | args->up_off) & 3U) != 0U ||
+        !std::isfinite(args->clamp_f32) || args->clamp_f32 < 0.0f) {
+        return 0;
+    }
+    if (prebuilt_tbl->overflow != 0 ||
+        prebuilt_tbl->n_unique == 0 ||
+        prebuilt_tbl->n_unique > MOCHI_Q4_WS_MAX_BUCKETS) {
+        return 0;
+    }
+    if (tbl_off > ring.length || sizeof(MochiQ4WSBucketTable) > ring.length - tbl_off) {
+        return 0;
+    }
+
+    id<MTLBuffer> bSrc0FB = (__bridge id<MTLBuffer>)src0_fb_buf;
+    id<MTLBuffer> bSrc1 = (__bridge id<MTLBuffer>)src1_buf;
+    id<MTLBuffer> bDst = (__bridge id<MTLBuffer>)dst_buf;
+    id<MTLBuffer> bStg = (__bridge id<MTLBuffer>)stg_buf;
+    id<MTLBuffer> bT2 = (__bridge id<MTLBuffer>)t2_buf;
+
+    uint64_t s1_a = 0, s1_b = 0, src1_need = 0;
+    if (!mul_add_u64_ok(static_cast<uint64_t>(ws.ne21 - 1), ws.nb12, 0ULL, &s1_a) ||
+        !mul_add_u64_ok(static_cast<uint64_t>(ws.ne11 - 1), ws.nb11, s1_a, &s1_b) ||
+        !mul_add_u64_ok(static_cast<uint64_t>(ws.ne00), sizeof(float), s1_b, &src1_need)) {
+        return 0;
+    }
+    uint64_t d_a = 0, d_b = 0, dst_need = 0;
+    if (!mul_add_u64_ok(static_cast<uint64_t>(ws.ne21 - 1), ws.dst_nb2, 0ULL, &d_a) ||
+        !mul_add_u64_ok(static_cast<uint64_t>(ws.ne20 - 1), ws.dst_nb1, d_a, &d_b) ||
+        !mul_add_u64_ok(static_cast<uint64_t>(ws.ne01), sizeof(float), d_b, &dst_need)) {
+        return 0;
+    }
+    if (src1_need > bSrc1.length || dst_need > bDst.length) {
+        return 0;
+    }
+
+    uint64_t min_gu = 0;
+    if (!mul_add_u64_ok(static_cast<uint64_t>(ws.ne01), ws.nb01, 0ULL, &min_gu) ||
+        static_cast<uint64_t>(gate_bytes) < min_gu ||
+        static_cast<uint64_t>(up_bytes) < min_gu) {
+        return 0;
+    }
+    for (uint32_t bi = 0; bi < prebuilt_tbl->n_unique; ++bi) {
+        const MochiQ4WSBucket & bk = prebuilt_tbl->buckets[bi];
+        if (bk.count == 0 || bk.count > MOCHI_Q4_WS_MAX_PAIRS) return 0;
+        if (bk.expert_id < 0 || bk.expert_id >= ws.ne02) return 0;
+        for (uint32_t p = 0; p < bk.count; ++p) {
+            const uint32_t tok = bk.pairs[p] >> 4;
+            const uint32_t k = bk.pairs[p] & 0xFu;
+            if (tok >= static_cast<uint32_t>(ws.ne21) || k >= static_cast<uint32_t>(ws.ne20)) {
+                return 0;
+            }
+        }
+        const MochiQ4ExpLoc & loc = exp_base_locs[bk.expert_id];
+        if (loc.buf_id >= MOCHI_Q4_WS_MAX_SLABS || (loc.byte_off & 3U) != 0U) return 0;
+        id<MTLBuffer> backing = resolve_loc_buf(loc.buf_id, bSrc0FB, bStg, bT2, t1_bufs);
+        if (!backing) return 0;
+        const uint64_t go = static_cast<uint64_t>(loc.byte_off) + static_cast<uint64_t>(args->gate_off);
+        const uint64_t uo = static_cast<uint64_t>(loc.byte_off) + static_cast<uint64_t>(args->up_off);
+        if (go > backing.length || static_cast<uint64_t>(gate_bytes) > backing.length - go) return 0;
+        if (uo > backing.length || static_cast<uint64_t>(up_bytes) > backing.length - uo) return 0;
+    }
+
+    if (copy_tbl) {
+        std::memcpy(static_cast<uint8_t *>(ring.contents) + tbl_off, prebuilt_tbl, sizeof(MochiQ4WSBucketTable));
+    }
+
+    // Replicate exact buffer(0..23) bindings of ws_q4_gemm.metal using exp_base_locs at buffer(5).
+    id<MTLBuffer> dummy = bSrc0FB;
+    [enc setComputePipelineState:pso];
+    [enc setBytes:args length:sizeof(*args) atIndex:0];
+    [enc setBuffer:bSrc0FB offset:0 atIndex:1];
+    [enc setBuffer:bSrc1 offset:0 atIndex:2];
+    [enc setBuffer:ring offset:tbl_off atIndex:3];
+    [enc setBuffer:bDst offset:0 atIndex:4];
+    [enc setBytes:exp_base_locs length:static_cast<size_t>(ws.ne02) * sizeof(MochiQ4ExpLoc) atIndex:5];
+    [enc setBuffer:(bStg ? bStg : dummy) offset:0 atIndex:6];
+    for (int i = 0; i < MOCHI_Q4_WS_T1_BUFS; ++i) {
+        id<MTLBuffer> tb = (t1_bufs && t1_bufs[i]) ? (__bridge id<MTLBuffer>)t1_bufs[i] : dummy;
+        [enc setBuffer:tb offset:0 atIndex:static_cast<NSUInteger>(7 + i)];
+    }
+    [enc setBuffer:(bT2 ? bT2 : dummy) offset:0 atIndex:23];
+
+    const NSUInteger gx = static_cast<NSUInteger>((ws.ne01 + 7) / 8);
+    const NSUInteger gy = static_cast<NSUInteger>(prebuilt_tbl->n_unique);
+    [enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+    ws_state().dispatchCount.fetch_add(1ULL, std::memory_order_relaxed);
+    return 1;
+}
+
+int32_t mochi_q4_ep2_exec_layer_gpu_raw(
+    const MochiQ4EP2LayerDesc * ld,
+    void * const * slab_bufs,
+    uint32_t n_slabs,
+    const MochiQ4ExpLoc * exp_base_locs,
+    uint32_t n_tok,
+    uint32_t n_pairs,
+    const MochiQ4EP2Pair * pairs,
+    uint32_t act_fmt,
+    uint32_t out_fmt,
+    const void * x_raw,
+    size_t x_raw_bytes,
+    void * y_raw_out,
+    size_t y_raw_cap,
+    uint32_t * out_gpu_us
+) {
+    if (out_gpu_us) *out_gpu_us = 0U;
+    if (!ld || !slab_bufs || n_slabs == 0U || n_slabs > MOCHI_Q4_WS_MAX_SLABS || !slab_bufs[0] ||
+        !exp_base_locs || n_tok == 0U || n_tok > 512U || !x_raw || !y_raw_out) {
+        return -EINVAL;
+    }
+    if (n_pairs > 0U && !pairs) return -EINVAL;
+    if (act_fmt > MOCHI_Q4_EP2_FMT_Q8 || out_fmt > MOCHI_Q4_EP2_FMT_Q8) {
+        return -EINVAL;
+    }
+    if (ld->d_model < 256U || ld->d_model > 4096U || (ld->d_model & 255U) != 0U ||
+        ld->d_ff < 256U || ld->d_ff > 2048U || (ld->d_ff & 255U) != 0U ||
+        ld->n_experts == 0U || ld->n_experts > 256U ||
+        !std::isfinite(ld->clamp_f32) || ld->clamp_f32 < 0.0f) {
+        return -EINVAL;
+    }
+
+    const uint32_t d_model = ld->d_model;
+    const uint32_t d_ff = ld->d_ff;
+    const uint64_t x_row_bytes = (act_fmt == MOCHI_Q4_EP2_FMT_FP16)
+        ? (static_cast<uint64_t>(d_model) * 2ULL)
+        : (static_cast<uint64_t>(d_model) + static_cast<uint64_t>(d_model / 256U) * 4ULL);
+    const uint64_t y_row_bytes = (out_fmt == MOCHI_Q4_EP2_FMT_FP16)
+        ? (static_cast<uint64_t>(d_model) * 2ULL)
+        : (static_cast<uint64_t>(d_model / 32U) * 34ULL);
+    uint64_t total_x_bytes = 0ULL;
+    uint64_t total_y_bytes = 0ULL;
+    if (!mul_add_u64_ok(static_cast<uint64_t>(n_tok), x_row_bytes, 0ULL, &total_x_bytes) ||
+        !mul_add_u64_ok(static_cast<uint64_t>(n_tok), y_row_bytes, 0ULL, &total_y_bytes)) {
+        return -EINVAL;
+    }
+    if (x_raw_bytes != static_cast<size_t>(total_x_bytes) ||
+        y_raw_cap < static_cast<size_t>(total_y_bytes)) {
+        return -EINVAL;
+    }
+
+    if (((ld->gate_off | ld->up_off) & 3U) != 0U || (ld->down_off & 15U) != 0U) {
+        return -EINVAL;
+    }
+    const uint64_t min_gu = static_cast<uint64_t>(d_ff) * static_cast<uint64_t>(d_model / 256U) * 136ULL;
+    const uint64_t min_dn = static_cast<uint64_t>(d_model) * static_cast<uint64_t>(d_ff / 256U) * 144ULL;
+    if (ld->gate_bytes < min_gu || ld->up_bytes < min_gu || ld->down_bytes < min_dn) {
+        return -EINVAL;
+    }
+
+    @autoreleasepool {
+        for (uint32_t i = 0U; i < n_pairs; ++i) {
+            if (pairs[i].tok_idx >= n_tok ||
+                pairs[i].expert_id < 0 ||
+                static_cast<uint32_t>(pairs[i].expert_id) >= ld->n_experts ||
+                !std::isfinite(pairs[i].weight)) {
+                return -EINVAL;
+            }
+            const MochiQ4ExpLoc & base = exp_base_locs[pairs[i].expert_id];
+            if (base.buf_id >= n_slabs || !slab_bufs[base.buf_id]) {
+                return -EINVAL;
+            }
+            if ((base.byte_off & 3U) != 0U) {
+                return -EINVAL;
+            }
+            const uint64_t go = static_cast<uint64_t>(base.byte_off) + static_cast<uint64_t>(ld->gate_off);
+            const uint64_t uo = static_cast<uint64_t>(base.byte_off) + static_cast<uint64_t>(ld->up_off);
+            const uint64_t doff = static_cast<uint64_t>(base.byte_off) + static_cast<uint64_t>(ld->down_off);
+            if ((doff & 15ULL) != 0ULL ||
+                go > std::numeric_limits<uint32_t>::max() ||
+                uo > std::numeric_limits<uint32_t>::max() ||
+                doff > std::numeric_limits<uint32_t>::max()) {
+                return -EINVAL;
+            }
+            id<MTLBuffer> slabObj = (__bridge id<MTLBuffer>)slab_bufs[base.buf_id];
+            const uint64_t slabLen = static_cast<uint64_t>(slabObj.length);
+            if (go > slabLen || static_cast<uint64_t>(ld->gate_bytes) > slabLen - go ||
+                uo > slabLen || static_cast<uint64_t>(ld->up_bytes) > slabLen - uo ||
+                doff > slabLen || static_cast<uint64_t>(ld->down_bytes) > slabLen - doff) {
+                return -EINVAL;
+            }
+        }
+    }
+
+    if (n_pairs == 0U) {
+        std::memset(y_raw_out, 0, static_cast<size_t>(total_y_bytes));
+        return 0;
+    }
+
+    if (!mochi_q4_ws_is_ready()) {
+        (void)mochi_q4_ws_init(nil);
+    }
+    if (!mochi_q4_ep2_post_is_ready()) {
+        (void)mochi_q4_ep2_post_init(nil);
+    }
+
+    id<MTLDevice> dev = nil;
+    // Retain all 8 PSOs strongly locally for commandBufferWithUnretainedReferences safety.
+    id<MTLComputePipelineState> psoGuSwiGLU = nil;
+    id<MTLComputePipelineState> psoQ4K = nil;
+    id<MTLComputePipelineState> psoDecodeAct = nil;
+    id<MTLComputePipelineState> psoReduceQ8 = nil;
+    id<MTLComputePipelineState> psoReduceF16 = nil;
+    id<MTLComputePipelineState> psoReduceVec4 = nil;
+    id<MTLComputePipelineState> psoPackQ8F32 = nil;
+    id<MTLComputePipelineState> psoPackF16F32 = nil;
+    {
+        WSGemmState & s = ws_state();
+        std::lock_guard<std::mutex> lk(s.mu);
+        if (!s.ready || !s.ep2RawReady || !s.dev ||
+            !s.psoGuSwiGLU || !s.psoQ4K || !s.psoDecodeAct ||
+            !s.psoReduceQ8 || !s.psoReduceF16 || !s.psoReduceVec4 ||
+            !s.psoPackQ8F32 || !s.psoPackF16F32) {
+            return -ENOSYS;
+        }
+        dev = s.dev;
+        psoGuSwiGLU = s.psoGuSwiGLU;
+        psoQ4K = s.psoQ4K;
+        psoDecodeAct = s.psoDecodeAct;
+        psoReduceQ8 = s.psoReduceQ8;
+        psoReduceF16 = s.psoReduceF16;
+        psoReduceVec4 = s.psoReduceVec4;
+        psoPackQ8F32 = s.psoPackQ8F32;
+        psoPackF16F32 = s.psoPackF16F32;
+    }
+
+    void * bSrc0FB = slab_bufs[0];
+    void * bStg = (n_slabs > 1U) ? slab_bufs[1] : nullptr;
+    void * bT2 = (n_slabs > 2U) ? slab_bufs[2] : nullptr;
+    void * t1_ptrs[MOCHI_Q4_WS_T1_BUFS]{};
+    for (uint32_t i = 0U; i < MOCHI_Q4_WS_T1_BUFS; ++i) {
+        t1_ptrs[i] = (n_slabs > 3U + i) ? slab_bufs[3U + i] : nullptr;
+    }
+
+    const uint64_t gate_nb01 = static_cast<uint64_t>(d_model / 256U) * 136ULL;
+    const uint64_t down_nb01 = static_cast<uint64_t>(d_ff / 256U) * 144ULL;
+    const uint8_t * x_raw_ptr = static_cast<const uint8_t *>(x_raw);
+    uint8_t * y_raw_ptr = static_cast<uint8_t *>(y_raw_out);
+
+    EP2ExecCtx & ctx = ep2_exec_ctx();
+    std::lock_guard<std::mutex> lk(ctx.mu);
+    if (!ctx.cmdQ) {
+        ctx.cmdQ = [dev newCommandQueue];
+        if (!ctx.cmdQ) return -EIO;
+    }
+
+    double total_gpu_us = 0.0;
+    std::vector<uint32_t> tile_pairs;
+    std::vector<uint8_t> done;
+    std::vector<RawWavePlan> waves;
+
+    @autoreleasepool {
+        for (uint32_t t0 = 0U; t0 < n_tok; t0 += MOCHI_Q4_WS_MAX_TOK) {
+            const uint32_t tc = ((n_tok - t0) > MOCHI_Q4_WS_MAX_TOK) ? MOCHI_Q4_WS_MAX_TOK : (n_tok - t0);
+            tile_pairs.clear();
+            for (uint32_t i = 0U; i < n_pairs; ++i) {
+                if (pairs[i].tok_idx >= t0 && pairs[i].tok_idx < t0 + tc) {
+                    tile_pairs.push_back(i);
+                }
+            }
+            const size_t tile_x_raw_bytes = static_cast<size_t>(tc) * static_cast<size_t>(x_row_bytes);
+            const size_t tile_y_raw_bytes = static_cast<size_t>(tc) * static_cast<size_t>(y_row_bytes);
+            if (tile_pairs.empty()) {
+                std::memset(
+                    y_raw_ptr + static_cast<size_t>(t0) * static_cast<size_t>(y_row_bytes),
+                    0,
+                    tile_y_raw_bytes
+                );
+                continue;
+            }
+
+            // Pre-pack all waves before opening any command buffer so single-wave vs multi-wave is deterministic.
+            done.assign(tile_pairs.size(), 0U);
+            waves.clear();
+            size_t remaining = tile_pairs.size();
+            uint32_t max_ne20 = 0U;
+            while (remaining > 0U) {
+                RawWavePlan wp{};
+                int32_t open_bkt[256];
+                for (int32_t e = 0; e < 256; ++e) open_bkt[e] = -1;
+                size_t placed = 0U;
+
+                for (size_t ti = 0U; ti < tile_pairs.size(); ++ti) {
+                    if (done[ti]) continue;
+                    const MochiQ4EP2Pair & pr = pairs[tile_pairs[ti]];
+                    const uint32_t lt = static_cast<uint32_t>(pr.tok_idx) - t0;
+                    if (lt >= tc || wp.tok_meta[lt].count >= MOCHI_Q4_WS_MAX_PAIRS) continue;
+
+                    const int32_t eid = static_cast<int32_t>(pr.expert_id);
+                    int32_t bi = open_bkt[eid];
+                    if (bi < 0 || wp.tbl.buckets[bi].count >= MOCHI_Q4_WS_MAX_PAIRS) {
+                        if (wp.tbl.n_unique >= MOCHI_Q4_WS_MAX_BUCKETS) continue;
+                        bi = static_cast<int32_t>(wp.tbl.n_unique++);
+                        wp.tbl.buckets[bi].expert_id = eid;
+                        wp.tbl.buckets[bi].count = 0U;
+                        open_bkt[eid] = bi;
+                        const MochiQ4ExpLoc & base = exp_base_locs[eid];
+                        wp.locs_down[eid] = { base.byte_off + ld->down_off, base.buf_id };
+                    }
+                    const uint32_t local_k = wp.tok_meta[lt].count++;
+                    wp.tok_meta[lt].weights[local_k] = pr.weight;
+                    if (local_k + 1U > wp.ne20) wp.ne20 = local_k + 1U;
+                    MochiQ4WSBucket & bk = wp.tbl.buckets[bi];
+                    bk.pairs[bk.count++] = (lt << 4) | local_k;
+                    done[ti] = 1U;
+                    ++placed;
+                }
+                if (placed == 0U || wp.ne20 == 0U || wp.tbl.n_unique == 0U) {
+                    return -EINVAL;
+                }
+                if (wp.ne20 > max_ne20) max_ne20 = wp.ne20;
+                waves.push_back(wp);
+                remaining -= placed;
+            }
+
+            const bool is_single_wave = (waves.size() == 1U);
+            const uint32_t ping = ctx.ioPing & 1U;
+
+            uint64_t xBytes64 = 0ULL;
+            uint64_t midBytes64 = 0ULL;
+            uint64_t downBytes64 = 0ULL;
+            uint64_t tmp = 0ULL;
+            if (!mul_add_u64_ok(static_cast<uint64_t>(tc), static_cast<uint64_t>(d_model) * sizeof(float), 0ULL, &xBytes64) ||
+                !mul_add_u64_ok(static_cast<uint64_t>(tc), static_cast<uint64_t>(max_ne20), 0ULL, &tmp) ||
+                !mul_add_u64_ok(tmp, static_cast<uint64_t>(d_ff) * sizeof(float), 0ULL, &midBytes64) ||
+                !mul_add_u64_ok(tmp, static_cast<uint64_t>(d_model) * sizeof(float), 0ULL, &downBytes64)) {
+                return -EINVAL;
+            }
+            const size_t xBytes = static_cast<size_t>(xBytes64);
+            const size_t yBytes = xBytes;
+            const size_t maxMidBytes = static_cast<size_t>(midBytes64);
+            const size_t maxDownBytes = static_cast<size_t>(downBytes64);
+
+            // Pre-allocate scratch and commit MTLResidencySet strictly outside any open command buffer.
+            bool any_realloc = false;
+            if (!ctx.ep2BucketRing) {
+                const MTLResourceOptions rOpts = MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked;
+                ctx.ep2BucketRing = [dev newBufferWithLength:kBucketRingBytes options:rOpts];
+                if (!ctx.ep2BucketRing) return -EIO;
+                ctx.ep2RingCursor = 0U;
+                any_realloc = true;
+            }
+            if (!ensure_shared_buf(dev, ctx.xRawBuf[ping], ctx.xRawCap[ping], tile_x_raw_bytes, &any_realloc) ||
+                !ensure_shared_buf(dev, ctx.txBuf[ping], ctx.txCap[ping], tile_y_raw_bytes, &any_realloc) ||
+                !ensure_shared_buf(dev, ctx.errFlagBuf, ctx.errFlagCap, 4096ULL, &any_realloc) ||
+                !ensure_shared_buf(dev, ctx.xBuf, ctx.xCap, xBytes, &any_realloc) ||
+                !ensure_shared_buf(dev, ctx.midBuf, ctx.midCap, maxMidBytes, &any_realloc) ||
+                !ensure_shared_buf(dev, ctx.downBuf, ctx.downCap, maxDownBytes, &any_realloc) ||
+                (!is_single_wave && !ensure_shared_buf(dev, ctx.yBuf, ctx.yCap, yBytes, &any_realloc))) {
+                return -EIO;
+            }
+            if (any_realloc) ctx.resSetDirty = true;
+            sync_residency_locked(dev, ctx);
+
+            std::memcpy(
+                ctx.xRawBuf[ping].contents,
+                x_raw_ptr + static_cast<size_t>(t0) * static_cast<size_t>(x_row_bytes),
+                tile_x_raw_bytes
+            );
+            __atomic_store_n(static_cast<uint32_t *>(ctx.errFlagBuf.contents), 0U, __ATOMIC_RELEASE);
+
+            uint32_t waves_in_cb = 0U;
+            ctx.ep2RingCursor = 0U;
+            id<MTLCommandBuffer> cb = nil;
+            id<MTLComputeCommandEncoder> enc = nil;
+
+            for (size_t wi = 0U; wi < waves.size(); ++wi) {
+                const RawWavePlan & wp = waves[wi];
+                const size_t midBytes = static_cast<size_t>(tc) * static_cast<size_t>(wp.ne20) * static_cast<size_t>(d_ff) * sizeof(float);
+                const size_t downBytes = static_cast<size_t>(tc) * static_cast<size_t>(wp.ne20) * static_cast<size_t>(d_model) * sizeof(float);
+                // Read-only capacity check inside the wave loop.
+                if (!ctx.xRawBuf[ping] || ctx.xRawCap[ping] < tile_x_raw_bytes ||
+                    !ctx.txBuf[ping] || ctx.txCap[ping] < tile_y_raw_bytes ||
+                    !ctx.errFlagBuf || ctx.errFlagCap < 4ULL ||
+                    !ctx.xBuf || ctx.xCap < xBytes ||
+                    !ctx.midBuf || ctx.midCap < midBytes ||
+                    !ctx.downBuf || ctx.downCap < downBytes ||
+                    (!is_single_wave && (!ctx.yBuf || ctx.yCap < yBytes)) ||
+                    !ctx.ep2BucketRing || ctx.ep2BucketRing.length < kBucketRingBytes ||
+                    ctx.ep2RingCursor >= kBucketRingSlots) {
+                    if (enc) { [enc endEncoding]; enc = nil; }
+                    cb = nil;
+                    return -EIO;
+                }
+
+                if (!cb) {
+                    cb = [ctx.cmdQ commandBufferWithUnretainedReferences];
+                    enc = cb ? [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent] : nil;
+                    if (!cb || !enc) {
+                        enc = nil;
+                        cb = nil;
+                        return -EIO;
+                    }
+                    waves_in_cb = 0U;
+                    ctx.ep2RingCursor = 0U;
+
+                    // Run decode_act + B0 once per tile before wave 0; xBuf stays intact across CB reopens under ctx.mu.
+                    if (wi == 0U) {
+                        MochiQ4EP2DecodeArgs dec_args{};
+                        dec_args.n_tok = tc;
+                        dec_args.d_model = d_model;
+                        dec_args.act_fmt = act_fmt;
+                        [enc setComputePipelineState:psoDecodeAct];
+                        [enc setBytes:&dec_args length:sizeof(dec_args) atIndex:0];
+                        [enc setBuffer:ctx.xRawBuf[ping] offset:0 atIndex:1];
+                        [enc setBuffer:ctx.xBuf offset:0 atIndex:2];
+                        [enc setBuffer:ctx.errFlagBuf offset:0 atIndex:3];
+                        const NSUInteger dgx = static_cast<NSUInteger>((d_model + 255U) / 256U);
+                        [enc dispatchThreadgroups:MTLSizeMake(dgx, tc, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                        // Barrier B0: make decoded xBuf visible to gu_swiglu_f32.
+                        id<MTLResource> b0[1] = { ctx.xBuf };
+                        [enc memoryBarrierWithResources:b0 count:1];
+                    }
+                }
+
+                // Barrier B4: serialize wave w+1 scratch reuse and yBuf accum=1 read after wave w.
+                if (waves_in_cb > 0U) {
+                    id<MTLResource> b4[3] = { ctx.midBuf, ctx.downBuf, ctx.yBuf };
+                    [enc memoryBarrierWithResources:b4 count:3];
+                }
+
+                MochiQ4EP2GuArgs gu_args{};
+                gu_args.ws.ne00 = static_cast<int32_t>(d_model);
+                gu_args.ws.ne01 = static_cast<int32_t>(d_ff);
+                gu_args.ws.ne02 = static_cast<int32_t>(ld->n_experts);
+                gu_args.ws.nb01 = gate_nb01;
+                gu_args.ws.nb02 = ld->gate_bytes;
+                gu_args.ws.ne11 = 1;
+                gu_args.ws.nb11 = static_cast<uint64_t>(d_model) * sizeof(float);
+                gu_args.ws.nb12 = static_cast<uint64_t>(d_model) * sizeof(float);
+                gu_args.ws.ne20 = static_cast<int32_t>(wp.ne20);
+                gu_args.ws.ne21 = static_cast<int32_t>(tc);
+                gu_args.ws.nb21 = static_cast<uint64_t>(wp.ne20) * sizeof(int32_t);
+                gu_args.ws.dst_nb1 = static_cast<uint64_t>(d_ff) * sizeof(float);
+                gu_args.ws.dst_nb2 = static_cast<uint64_t>(wp.ne20) * gu_args.ws.dst_nb1;
+                gu_args.gate_off = ld->gate_off;
+                gu_args.up_off = ld->up_off;
+                gu_args.clamp_f32 = ld->clamp_f32;
+
+                MochiQ4WSKargs dn_args{};
+                dn_args.ne00 = static_cast<int32_t>(d_ff);
+                dn_args.ne01 = static_cast<int32_t>(d_model);
+                dn_args.ne02 = static_cast<int32_t>(ld->n_experts);
+                dn_args.nb01 = down_nb01;
+                dn_args.nb02 = ld->down_bytes;
+                dn_args.ne11 = static_cast<int32_t>(wp.ne20);
+                dn_args.nb11 = static_cast<uint64_t>(d_ff) * sizeof(float);
+                dn_args.nb12 = static_cast<uint64_t>(wp.ne20) * dn_args.nb11;
+                dn_args.ne20 = static_cast<int32_t>(wp.ne20);
+                dn_args.ne21 = static_cast<int32_t>(tc);
+                dn_args.nb21 = static_cast<uint64_t>(wp.ne20) * sizeof(int32_t);
+                dn_args.dst_nb1 = static_cast<uint64_t>(d_model) * sizeof(float);
+                dn_args.dst_nb2 = static_cast<uint64_t>(wp.ne20) * dn_args.dst_nb1;
+
+                const size_t tbl_off = static_cast<size_t>(ctx.ep2RingCursor++) * kBucketSlotStride;
+                const int32_t ok_gu = validate_and_encode_gu_swiglu(
+                    enc, psoGuSwiGLU, &gu_args,
+                    bSrc0FB, (__bridge void *)ctx.xBuf, &wp.tbl,
+                    (__bridge void *)ctx.midBuf, exp_base_locs,
+                    ld->gate_bytes, ld->up_bytes,
+                    bStg, bT2, t1_ptrs, ctx.ep2BucketRing, tbl_off, true
+                );
+                if (!ok_gu) {
+                    [enc endEncoding];
+                    enc = nil;
+                    cb = nil;
+                    return -EIO;
+                }
+
+                // Barrier B1: make midBuf visible to down Q4_K dispatch.
+                id<MTLResource> b1[1] = { ctx.midBuf };
+                [enc memoryBarrierWithResources:b1 count:1];
+
+                const int32_t ok_d = validate_and_encode_ws_table(
+                    (__bridge void *)enc, kGGMLTypeQ4K, &dn_args,
+                    bSrc0FB, 0, (__bridge void *)ctx.midBuf, 0, &wp.tbl,
+                    (__bridge void *)ctx.downBuf, 0, wp.locs_down, bStg, bT2, t1_ptrs, 0,
+                    ctx.ep2BucketRing, tbl_off, false, psoQ4K
+                );
+                if (!ok_d) {
+                    [enc endEncoding];
+                    enc = nil;
+                    cb = nil;
+                    return -EIO;
+                }
+
+                // Barrier B2: make downBuf visible to fused reduce/pack or reduce_vec4 dispatch.
+                id<MTLResource> b2[1] = { ctx.downBuf };
+                [enc memoryBarrierWithResources:b2 count:1];
+
+                const bool is_final_wave = (wi + 1U == waves.size());
+                if (is_single_wave) {
+                    MochiQ4EP2ReduceArgs red_args{};
+                    red_args.n_tok = tc;
+                    red_args.ne20 = wp.ne20;
+                    red_args.d_model = d_model;
+                    red_args.accum = 0U;
+                    id<MTLComputePipelineState> psoRed = (out_fmt == MOCHI_Q4_EP2_FMT_Q8) ? psoReduceQ8 : psoReduceF16;
+                    [enc setComputePipelineState:psoRed];
+                    [enc setBytes:&red_args length:sizeof(red_args) atIndex:0];
+                    [enc setBuffer:ctx.downBuf offset:0 atIndex:1];
+                    [enc setBytes:wp.tok_meta length:sizeof(MochiQ4EP2TokReduce) * tc atIndex:2];
+                    [enc setBuffer:ctx.txBuf[ping] offset:0 atIndex:3];
+                    [enc setBuffer:ctx.errFlagBuf offset:0 atIndex:4];
+                    const NSUInteger rgx = static_cast<NSUInteger>((d_model + 63U) / 64U);
+                    [enc dispatchThreadgroups:MTLSizeMake(rgx, tc, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                } else {
+                    MochiQ4EP2ReduceArgs red_args{};
+                    red_args.n_tok = tc;
+                    red_args.ne20 = wp.ne20;
+                    red_args.d_model = d_model;
+                    red_args.accum = (wi > 0U) ? 1U : 0U;
+                    [enc setComputePipelineState:psoReduceVec4];
+                    [enc setBytes:&red_args length:sizeof(red_args) atIndex:0];
+                    [enc setBuffer:ctx.downBuf offset:0 atIndex:1];
+                    [enc setBytes:wp.tok_meta length:sizeof(MochiQ4EP2TokReduce) * tc atIndex:2];
+                    [enc setBuffer:ctx.yBuf offset:0 atIndex:3];
+                    const NSUInteger rgx4 = static_cast<NSUInteger>(((d_model / 4U) + 63U) / 64U);
+                    [enc dispatchThreadgroups:MTLSizeMake(rgx4, tc, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+
+                    if (is_final_wave) {
+                        // Barrier B3: make accumulated yBuf visible to wire packer.
+                        id<MTLResource> b3[1] = { ctx.yBuf };
+                        [enc memoryBarrierWithResources:b3 count:1];
+
+                        MochiQ4EP2PackArgs pk_args{};
+                        pk_args.n_tok = tc;
+                        pk_args.d_model = d_model;
+                        id<MTLComputePipelineState> psoPk = (out_fmt == MOCHI_Q4_EP2_FMT_Q8) ? psoPackQ8F32 : psoPackF16F32;
+                        [enc setComputePipelineState:psoPk];
+                        [enc setBytes:&pk_args length:sizeof(pk_args) atIndex:0];
+                        [enc setBuffer:ctx.yBuf offset:0 atIndex:1];
+                        [enc setBuffer:ctx.txBuf[ping] offset:0 atIndex:2];
+                        [enc setBuffer:ctx.errFlagBuf offset:0 atIndex:3];
+                        const NSUInteger pgx = static_cast<NSUInteger>((d_model + 63U) / 64U);
+                        [enc dispatchThreadgroups:MTLSizeMake(pgx, tc, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                    }
+                }
+
+                ++waves_in_cb;
+                if (is_final_wave || waves_in_cb >= kMaxWavesPerCB) {
+                    [enc endEncoding];
+                    enc = nil;
+                    const auto wt0 = std::chrono::steady_clock::now();
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                    const auto wt1 = std::chrono::steady_clock::now();
+                    const MTLCommandBufferStatus st = cb.status;
+                    const double g0 = cb.GPUStartTime;
+                    const double g1 = cb.GPUEndTime;
+                    cb = nil;
+                    if (st != MTLCommandBufferStatusCompleted) {
+                        return -EIO;
+                    }
+                    if (g1 > g0) {
+                        total_gpu_us += (g1 - g0) * 1.0e6;
+                    } else {
+                        total_gpu_us += std::chrono::duration<double, std::micro>(wt1 - wt0).count();
+                    }
+                    if (__atomic_load_n(static_cast<const uint32_t *>(ctx.errFlagBuf.contents), __ATOMIC_ACQUIRE) != 0U) {
+                        return -EINVAL;
+                    }
+                    waves_in_cb = 0U;
+                    ctx.ep2RingCursor = 0U;
+                }
+            }
+
+            std::memcpy(
+                y_raw_ptr + static_cast<size_t>(t0) * static_cast<size_t>(y_row_bytes),
+                ctx.txBuf[ping].contents,
+                tile_y_raw_bytes
+            );
+            ctx.ioPing ^= 1U;
         }
     }
 

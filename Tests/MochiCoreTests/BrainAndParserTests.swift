@@ -933,4 +933,134 @@ final class BrainAndParserTests: XCTestCase {
         _ = MemoryStore.appendEpisode("echoed idle daydream about neon umbrellas", provTier: "self_echo", into: &echoCuriosityPayload)
         XCTAssertNil(LivingMind.pickCuriosityTopic(in: echoCuriosityPayload, recentMessages: [], allowSeedFallback: false))
     }
+
+    func testWave7AutonomyParityAndSafety() {
+        // 1. eTLD+1 anti-laundering & 5-tier provenance lattice.
+        XCTAssertEqual(MemoryStore.canonicalETLD1("https://sub.example.co.uk/path?q=1"), "example.co.uk")
+        XCTAssertEqual(MemoryStore.canonicalETLD1("https://192.168.1.1/secret"), "")
+        XCTAssertEqual(MemoryStore.canonicalETLD1("https://[::1]/loop"), "")
+        XCTAssertEqual(MemoryStore.canonicalETLD1("https://alice.github.io/post"), "")
+        XCTAssertEqual(MemoryStore.canonicalETLD1("https://blog.pages.dev/entry"), "")
+        XCTAssertEqual(MemoryStore.canonicalETLD1("https://news.medium.com/story"), "")
+        let singleProv = MemoryStore.computeProvenanceTier(fetchedURLs: ["https://en.wikipedia.org/a", "https://fr.wikipedia.org/b"])
+        XCTAssertEqual(singleProv.tier, "single_web")
+        let multiProv = MemoryStore.computeProvenanceTier(fetchedURLs: ["https://en.wikipedia.org/a", "https://britannica.com/b"])
+        XCTAssertEqual(multiProv.tier, "multi_domain_web")
+        XCTAssertEqual(multiProv.cap, 0.70, accuracy: 1e-9)
+        let localProv = MemoryStore.computeProvenanceTier(hasVerifiedLocalCheck: true)
+        XCTAssertEqual(localProv.tier, "verified_local")
+        XCTAssertEqual(localProv.cap, 1.00, accuracy: 1e-9)
+
+        // 2. Receipt parity validator rejects missing citations, non-Z timestamps, and internal leaks.
+        let goodReceipt: [String: Any] = ["source": "idle_log", "ts": "2027-01-02T01:00:00Z", "text": "Connected gear trains [src: wikipedia.org]"]
+        XCTAssertTrue(MemoryStore.validateReceiptParity(goodReceipt).ok)
+        let badCite: [String: Any] = ["source": "idle_log", "ts": "2027-01-02T01:00:00Z", "text": "No citation here"]
+        XCTAssertFalse(MemoryStore.validateReceiptParity(badCite).ok)
+        let badLeak: [String: Any] = ["source": "idle_log", "ts": "2027-01-02T01:00:00Z", "text": "opinion_meta leaked [src: a.org]"]
+        XCTAssertFalse(MemoryStore.validateReceiptParity(badLeak).ok)
+        let badTS: [String: Any] = ["source": "study_log", "ts": "2027-01-02 01:00:00", "text": "Study ok"]
+        XCTAssertFalse(MemoryStore.validateReceiptParity(badTS).ok)
+
+        // 3. Polarity safety (curly quotes, double negation, bare antonyms).
+        XCTAssertTrue(MemoryStore.hasOppositePolarity("I don\u{2019}t trust brittle scripts", "I trust brittle scripts"))
+        XCTAssertTrue(MemoryStore.hasOppositePolarity("do not avoid tests", "avoid tests"))
+        XCTAssertTrue(MemoryStore.hasOppositePolarity("I trust clean modules", "I distrust clean modules"))
+        XCTAssertTrue(MemoryStore.hasOppositePolarity("enable caching here", "disable caching here"))
+        XCTAssertTrue(MemoryStore.hasOppositePolarity("love fast builds", "loathe fast builds"))
+
+        // 4. Opinion self-removal guards (#0, wildcard under taint, core_axis protection, FJ resistance, disjoint opinion_meta).
+        var payload = MochiVault.defaultPayload()
+        _ = MemoryStore.manageSelfState(action: "add", field: "opinion", value: "Always keep tests honest", into: &payload)
+        let badZeroRm = MemoryStore.manageSelfState(action: "remove", field: "opinion", value: "#0", into: &payload)
+        XCTAssertTrue(badZeroRm.contains("Invalid index '#0'"))
+        let badWild = MemoryStore.manageSelfState(action: "remove", field: "opinion", value: "*", externalTainted: true, into: &payload)
+        XCTAssertTrue(badWild.contains("blocked"))
+        _ = MemoryStore.updateOpinionMetaFJ(opinionText: "Always keep tests honest", logLR: -2.0, wEv: 1.0, flattery: 0.9, provTier: "user_turn", coreAxis: true, into: &payload)
+        let blockedCore = MemoryStore.manageSelfState(action: "remove", field: "opinion", value: "Always keep tests honest", externalTainted: true, into: &payload)
+        XCTAssertTrue(blockedCore.contains("core_axis opinion protected"))
+        _ = MemoryStore.manageSelfState(action: "add", field: "opinion", value: "Always keep tests honest daily", into: &payload)
+        let rmMixed = MemoryStore.manageSelfState(action: "remove", field: "opinion", value: "keep tests honest", externalTainted: true, into: &payload)
+        XCTAssertTrue(rmMixed.contains("[#2]"))
+        XCTAssertFalse(rmMixed.contains("[#1]"))
+        let cgDict = (payload["character_growth"] as? [String: Any]) ?? [:]
+        XCTAssertNil(cgDict["opinion_meta"])
+        XCTAssertNotNil(payload["opinion_meta"])
+        let prevTrust = (MemoryStore.loadIdentityTrust(from: payload)["trust"] as? Double) ?? 0.70
+        let dropped = MemoryStore.updateIdentityTrustHysteresis(signalDelta: -0.2, flattery: 0.0, verifiedEvidence: false, into: &payload)
+        let repaired = MemoryStore.updateIdentityTrustHysteresis(signalDelta: 0.2, flattery: 1.0, verifiedEvidence: false, into: &payload)
+        XCTAssertLessThan((dropped["trust"] as? Double) ?? 1.0, prevTrust)
+        XCTAssertLessThan(((repaired["trust"] as? Double) ?? 0.0) - ((dropped["trust"] as? Double) ?? 0.0), 0.01)
+
+        // 5. PromptBuilder advertises remove_opinion, trims verbose learned context, and excludes internal opinion_meta keys.
+        let staticPrompt = PromptBuilder.buildStaticSystemPrompt(identityText: "You are Mochi.", ownerName: nil, ownerNote: nil)
+        XCTAssertTrue(staticPrompt.contains("remove_opinion("))
+        let hugeGrowth = CharacterGrowth(
+            appearance: String(repeating: "a", count: 500),
+            evolvingTraits: [String(repeating: "t", count: 400)],
+            selfStyleNote: String(repeating: "s", count: 500),
+            formedOpinions: [String(repeating: "o", count: 400), "leak stance_p0=0.9 here"]
+        )
+        let trimmedTurn = PromptBuilder.composeUserTurn("hi", characterGrowth: hugeGrowth, includeClock: false)
+        XCTAssertFalse(trimmedTurn.contains(String(repeating: "a", count: 241)))
+        XCTAssertFalse(trimmedTurn.contains(String(repeating: "s", count: 241)))
+        XCTAssertFalse(trimmedTurn.contains(String(repeating: "t", count: 121)))
+        XCTAssertFalse(trimmedTurn.contains(String(repeating: "o", count: 181)))
+        XCTAssertFalse(trimmedTurn.contains("stance_p0"))
+
+        // 6. LivingMind self_echo zero synapticTag & TitansSTCEngram protection.
+        var echoLM = MochiVault.defaultPayload()
+        let baseEngram = TitansSTCEngram(dim: TitansSTCEngram.defaultCompactDim)
+        let kVec = LivingMind.hashUnitEmbedding("grounded orbital rule", dim: baseEngram.dim)
+        baseEngram.write(key: kVec, value: kVec, synapticTag: 0.9, isSupersession: false)
+        TitansSTCEngram.save(baseEngram, into: &echoLM)
+        let beforeEngram = echoLM[LivingMind.titansEngramVaultKey] as? String
+        let echoOut = LivingMind.afterResponse(
+            userText: "[idle] echoing own thought",
+            replyText: "Surprising self echo claim",
+            source: "idle_log",
+            isIdle: true,
+            host: LivingMind.HostInteroception(thermalNominal: true),
+            persistUserEntry: false,
+            provTier: "self_echo",
+            into: &echoLM
+        )
+        XCTAssertEqual(echoOut.synapticTag, 0.0, accuracy: 1e-9)
+        XCTAssertEqual(echoLM[LivingMind.titansEngramVaultKey] as? String, beforeEngram)
+
+        // 7. unsent_thoughts cap 8, Jaccard replan, soft hazard gate, ACT247 parity keys, and unified EFE thermal gate.
+        let now = MemoryStore.parseTimestamp("2027-01-02T11:00:00Z") ?? Date()
+        let distinctTopics = [
+            "quasar orbital dynamics",
+            "pulsar timing arrays",
+            "nebula shock fronts",
+            "comet coma chemistry",
+            "asteroid spin states",
+            "magnetar crust quakes",
+            "cepheid period relation",
+            "kuiper belt resonance",
+            "oort cloud perturbations",
+            "triton retrograde orbit",
+        ]
+        var q: [[String: Any]] = []
+        for topic in distinctTopics {
+            q = LivingMind.enqueueUnsentThought(q, topic: topic, lpDelta: 0.25, provTier: "single_web", minDelayS: 0.0, now: now)
+        }
+        XCTAssertEqual(q.count, LivingMind.unsentThoughtsCap)
+        let rp = LivingMind.replanUnsentThoughtsOnUserTurn(q, userText: "triton retrograde orbit", now: now)
+        XCTAssertGreaterThanOrEqual(rp.canceled, 1)
+        let lowHazard = LivingMind.computeSpeakHazard(["state": "pending", "lp_delta": 0.1, "novelty_vs_chat": 0.2, "scheduled_ts": "2027-01-02T10:59:00Z"], unansweredStreak: 3, localHour: 11.0, now: now)
+        XCTAssertFalse(lowHazard.speak)
+        var ctrl = ACT247Controller()
+        ctrl.updateSnapshotMetadata(lastAction: "initiate_speak", lastLP: 0.42, activeUnsentCount: 2, now: now)
+        let snap = ctrl.toDict()
+        XCTAssertEqual(snap["last_action"] as? String, "initiate_speak")
+        XCTAssertEqual(snap["active_unsent_count"] as? Int, 2)
+        XCTAssertEqual((snap["updated_ts"] as? String)?.hasSuffix("Z"), true)
+        XCTAssertNotNil(snap["updated_epoch_s"])
+        let efeWarm = LivingMind.computeUnifiedEFEScores(lpMap: ["wander": 0.6], ado: 0.14, gpuTempC: 75.0)
+        XCTAssertNotEqual(efeWarm.reason, "hardware_thermal_distress")
+        let efeHot = LivingMind.computeUnifiedEFEScores(lpMap: ["wander": 0.6], ado: 0.14, gpuTempC: 93.0)
+        XCTAssertEqual(efeHot.action, "rest")
+        XCTAssertEqual(efeHot.reason, "hardware_thermal_distress")
+    }
 }

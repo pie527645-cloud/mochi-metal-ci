@@ -348,6 +348,7 @@ struct NativeMTPState {
     int32_t recent_head = 0;
     bool chain_enabled = false;
     bool chain_stochastic_enabled = true;
+    bool amortize_mode = false;
     bool enabled = false;
     uint64_t chain_calls = 0;
     uint64_t draft_calls = 0;
@@ -496,6 +497,10 @@ struct MochiDS4Session {
     uint32_t mtlio_ring_mib = 0;
     uint32_t qwen4_bench_split_mbps_x10 = 0;
     uint32_t qwen4_bench_contig_mbps_x10 = 0;
+    uint32_t qwen4_bench_sp_mtlio_mbps_x10 = 0;
+    uint32_t qwen4_bench_sp_nocache_mbps_x10 = 0;
+    bool superpack_ready = false;
+    bool superpack_nocache = false;
     bool last_kv_exact_chain = false;
     bool last_syskv_hit = false;
     double last_load_seconds = 0.0;
@@ -685,6 +690,7 @@ static bool native_mtp_init(MochiDS4Session * s) {
     mtp.chain_enabled = llama_mtp_chain_enabled(mtp.ctx);
     mtp.chain_stochastic_enabled = env_flag_default_true("MOCHI_MTP_CHAIN_STOCHASTIC");
     mtp.strict_two_shape = env_flag_enabled("MOCHI_MTP_2SHAPE");
+    mtp.amortize_mode = env_flag_enabled("MOCHI_Q4_MTP_AMORTIZE");
     if (mtp.strict_two_shape && mtp.two_shape) {
         mtp.n_draft_cur = (mtp.n_draft_max >= 7) ? 7 : mtp.n_draft_max;
     }
@@ -1862,6 +1868,10 @@ MochiDS4Session *ds4_open(
     const std::string dspark_path = is_qwen4 ? resolve_sidecar_path(gguf_path, "MOCHI_Q4_DSPARK_PATH", "dspark.gguf") : std::string{};
     const std::string dv_path = is_qwen4 ? resolve_sidecar_path(gguf_path, "MOCHI_Q4_MTP_DV_PATH", "q4_mtp_dv64k_freq.bin") : std::string{};
     const std::string warmlist_path = is_qwen4 ? resolve_sidecar_path(gguf_path, "MOCHI_Q4_WARMLIST_PATH", "q4_warmlist.bin") : std::string{};
+    const std::string superpack_path = is_qwen4 ? resolve_sidecar_path(gguf_path, "MOCHI_Q4_SUPERPACK_PATH", "q4_trunk_superpack.bin") : std::string{};
+    const bool want_superpack = is_qwen4 && !superpack_path.empty() && env_flag_enabled("MOCHI_Q4_SUPERPACK");
+    const bool superpack_nocache = want_superpack && env_flag_enabled("MOCHI_Q4_SUPERPACK_NOCACHE");
+    const bool superpack_opened = want_superpack && (mochi_mtlio_superpack_open(superpack_path.c_str(), superpack_nocache ? 1U : 0U) == 0);
     const bool no_mtp = env_flag_enabled("MOCHI_Q4_NO_MTP");
     const bool want_native_mtp = is_qwen4 && !no_mtp && (ginfo.nextn_layers > 0 || !ginfo.arch_from_meta);
     const bool has_dflash2 = is_qwen4 && !want_native_mtp && !dspark_path.empty() &&
@@ -2245,6 +2255,8 @@ MochiDS4Session *ds4_open(
     if (!s->mtp.enabled && has_dflash2) {
         (void)dflash2_init(s, dspark_path);
     }
+    s->superpack_ready = superpack_opened;
+    s->superpack_nocache = superpack_nocache;
     if (is_qwen4 && env_flag_enabled("MOCHI_MTLIO_RUN_BENCH")) {
         const size_t sl = s->gguf_path.find_last_of('/');
         if (sl != std::string::npos) {
@@ -2253,6 +2265,13 @@ MochiDS4Session *ds4_open(
             if (mochi_mtlio_bench_qwen4_io(mdir.c_str(), 16U, 8U, &br) == 0 && br.ok) {
                 s->qwen4_bench_split_mbps_x10 = br.split_mbps_x10;
                 s->qwen4_bench_contig_mbps_x10 = br.contig_mbps_x10;
+            }
+            if (s->superpack_ready) {
+                MochiMTLIOQwen4SuperpackBenchResult sbr{};
+                if (mochi_mtlio_bench_qwen4_superpack_io(nullptr, superpack_path.c_str(), 16U, 8U, &sbr) == 0 && sbr.ok) {
+                    s->qwen4_bench_sp_mtlio_mbps_x10 = sbr.sp_mtlio_mbps_x10;
+                    s->qwen4_bench_sp_nocache_mbps_x10 = sbr.sp_nocache_mbps_x10;
+                }
             }
         }
     }
@@ -3051,8 +3070,9 @@ int32_t ds4_chat_role(
                     const double ref_bucket = (n_d == 0) ? cb1
                                             : ((n_d <= 3) ? cb4 : ((n_d <= 5) ? cb6 : cb8));
                     const double ref_ms = (ref_bucket > 0.0) ? ref_bucket : min48;
-                    const bool spike = (ref_ms > 0.0) &&
-                        (ms_per_tok > 2.5 * ref_ms || (step_misses >= 8ULL && ms_per_tok > 1.5 * ref_ms));
+                    const bool miss_spike = !session->mtp.amortize_mode &&
+                        (step_misses >= 8ULL && ms_per_tok > 1.5 * ref_ms);
+                    const bool spike = (ref_ms > 0.0) && (ms_per_tok > 2.5 * ref_ms || miss_spike);
                     if (spike && session->mtp.cold_skip_streak < 4U) {
                         ++session->mtp.cold_skip_streak;
                         skip_cold_ema = true;
@@ -3091,6 +3111,32 @@ int32_t ds4_chat_role(
                             }
                         } else {
                             session->mtp.n_draft_cur = s_hi;
+                        }
+                    } else if (session->mtp.amortize_mode) {
+                        // Solo NVMe mode: climb/drop purely on measured ms/tok hysteresis (auto-drops to B=1 when rho < rho*).
+                        if (session->mtp.n_draft_cur == 0) {
+                            if (cap >= 3 && (b4 <= 0.0 || reprobe || (b1 > 0.0 && b4 < b1 * 0.98))) {
+                                if (reprobe) session->mtp.ema_ms_b4 = 0.0;
+                                session->mtp.n_draft_cur = std::min<int32_t>(3, cap);
+                            }
+                        } else if (session->mtp.n_draft_cur <= 3) {
+                            if (b1 > 0.0 && b4 > b1 * 1.02) {
+                                session->mtp.n_draft_cur = 0;
+                            } else if (cap >= 5 && (b6 <= 0.0 || reprobe || (b4 > 0.0 && b6 < b4 * 0.98))) {
+                                if (reprobe) session->mtp.ema_ms_b6 = 0.0;
+                                session->mtp.n_draft_cur = std::min<int32_t>(5, cap);
+                            }
+                        } else if (session->mtp.n_draft_cur <= 5) {
+                            if (b4 > 0.0 && b6 > b4 * 1.02) {
+                                session->mtp.n_draft_cur = 3;
+                            } else if (cap >= 7 && (b8 <= 0.0 || reprobe || (b6 > 0.0 && b8 < b6 * 0.98))) {
+                                if (reprobe) session->mtp.ema_ms_b8 = 0.0;
+                                session->mtp.n_draft_cur = 7;
+                            }
+                        } else {
+                            if (b6 > 0.0 && b8 > b6 * 1.02) {
+                                session->mtp.n_draft_cur = 5;
+                            }
                         }
                     } else if (session->mtp.n_draft_cur == 0) {
                         if (cap >= 3 && (b4 <= 0.0 || reprobe || (b1 > 0.0 && b4 < b1 * 0.98))) {
@@ -3322,6 +3368,8 @@ int32_t ds4_get_telemetry_json(MochiDS4Session *session, char *buf, size_t buf_c
         "\"mmap_warm_mib\":%u,\"mmap_warm_hits\":%" PRIu64 ",\"t2_hits\":%" PRIu64 ","
         "\"sv_batches\":%" PRIu64 ",\"sv_dropped\":%" PRIu64 ",\"ct_dropped\":%" PRIu64 ","
         "\"qwen4_bench_split_mbps_x10\":%u,\"qwen4_bench_contig_mbps_x10\":%u,"
+        "\"qwen4_bench_sp_mtlio_mbps_x10\":%u,\"qwen4_bench_sp_nocache_mbps_x10\":%u,"
+        "\"superpack_ready\":%d,\"superpack_nocache\":%d,\"mtp_amortize\":%d,"
         "\"ws_gemm_enabled\":%d,\"ws_gemm_ready\":%d,\"ws_dispatches\":%" PRIu64 ","
         "\"mtp_enabled\":%d,\"mtp_chain_enabled\":%d,\"mtp_chain_stochastic\":%d,"
         "\"mtp_chain_calls\":%" PRIu64 ",\"mtp_draft_calls\":%" PRIu64 ","
@@ -3360,6 +3408,11 @@ int32_t ds4_get_telemetry_json(MochiDS4Session *session, char *buf, size_t buf_c
         moe_st.n_ct_dropped,
         session->qwen4_bench_split_mbps_x10,
         session->qwen4_bench_contig_mbps_x10,
+        session->qwen4_bench_sp_mtlio_mbps_x10,
+        session->qwen4_bench_sp_nocache_mbps_x10,
+        session->superpack_ready ? 1 : 0,
+        session->superpack_nocache ? 1 : 0,
+        session->mtp.amortize_mode ? 1 : 0,
         session->ws_gemm_enabled ? 1 : 0,
         mochi_q4_ws_is_ready(),
         mochi_q4_ws_dispatch_count(),
@@ -3405,6 +3458,7 @@ void ds4_close(MochiDS4Session *session) {
     }
     if (g_open_sessions.fetch_sub(1, std::memory_order_acq_rel) == 1) {
         mochi_mtlio_drain_prefetch();
+        mochi_mtlio_superpack_close();
     }
     if (session->ctx) {
         llama_free(session->ctx);

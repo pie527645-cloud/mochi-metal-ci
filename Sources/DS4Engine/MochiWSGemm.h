@@ -15,6 +15,9 @@ extern "C" {
 #define MOCHI_Q4_WS_MAX_PAIRS   16
 #define MOCHI_Q4_WS_T1_BUFS     16
 #define MOCHI_Q4_WS_MAX_SLABS   19 // buf_id 0..18: src0_fb, stg_buf, t2_buf, t1_0..t1_15
+#define MOCHI_Q4_EP2_FMT_FP16   0u // 2 * d_model bytes/token
+#define MOCHI_Q4_EP2_FMT_Q8     1u // act: Q8_256 = d_model + (d_model/256)*4; out: Q8_0 = (d_model/32)*34
+// Format 2 (Q4_ACT / Q4_OUT) is intentionally excluded from the GPU raw path.
 
 typedef struct MochiQ4ExpLoc {
     uint32_t byte_off;
@@ -48,6 +51,28 @@ typedef struct MochiQ4WSKargs {
     uint64_t dst_nb1;
     uint64_t dst_nb2;
 } MochiQ4WSKargs;
+
+typedef struct MochiQ4EP2GuArgs {
+    MochiQ4WSKargs ws;        // 88 B, align 8
+    uint32_t       gate_off;  // offset 88, must be 4 B aligned
+    uint32_t       up_off;    // offset 92, must be 4 B aligned
+    float          clamp_f32; // offset 96, finite and >= 0.0f
+    uint32_t       pad0;      // offset 100
+} MochiQ4EP2GuArgs;
+
+typedef struct MochiQ4EP2DecodeArgs {
+    uint32_t n_tok;
+    uint32_t d_model;
+    uint32_t act_fmt; // 0 = FP16, 1 = Q8_256
+    uint32_t pad0;
+} MochiQ4EP2DecodeArgs;
+
+typedef struct MochiQ4EP2PackArgs {
+    uint32_t n_tok;
+    uint32_t d_model;
+    uint32_t pad0;
+    uint32_t pad1;
+} MochiQ4EP2PackArgs;
 
 typedef struct MochiQ4EP2SwiGLUArgs {
     uint32_t n_elems;
@@ -95,6 +120,13 @@ static_assert(sizeof(MochiQ4ExpLoc) == 8, "MochiQ4ExpLoc size mismatch");
 static_assert(sizeof(MochiQ4WSBucket) == 72, "MochiQ4WSBucket size mismatch");
 static_assert(sizeof(MochiQ4WSBucketTable) == 9224, "MochiQ4WSBucketTable size mismatch");
 static_assert(sizeof(MochiQ4WSKargs) == 88, "MochiQ4WSKargs size mismatch");
+static_assert(sizeof(MochiQ4EP2GuArgs) == 104, "MochiQ4EP2GuArgs size mismatch");
+static_assert(offsetof(MochiQ4EP2GuArgs, gate_off) == 88, "gu.gate_off");
+static_assert(offsetof(MochiQ4EP2GuArgs, up_off) == 92, "gu.up_off");
+static_assert(offsetof(MochiQ4EP2GuArgs, clamp_f32) == 96, "gu.clamp_f32");
+static_assert(offsetof(MochiQ4EP2GuArgs, pad0) == 100, "gu.pad0");
+static_assert(sizeof(MochiQ4EP2DecodeArgs) == 16, "MochiQ4EP2DecodeArgs size mismatch");
+static_assert(sizeof(MochiQ4EP2PackArgs) == 16, "MochiQ4EP2PackArgs size mismatch");
 static_assert(sizeof(MochiQ4EP2SwiGLUArgs) == 16, "MochiQ4EP2SwiGLUArgs size mismatch");
 static_assert(sizeof(MochiQ4EP2ReduceArgs) == 16, "MochiQ4EP2ReduceArgs size mismatch");
 static_assert(sizeof(MochiQ4EP2TokReduce) == 80, "MochiQ4EP2TokReduce size mismatch");
@@ -118,6 +150,13 @@ _Static_assert(sizeof(MochiQ4ExpLoc) == 8, "MochiQ4ExpLoc size mismatch");
 _Static_assert(sizeof(MochiQ4WSBucket) == 72, "MochiQ4WSBucket size mismatch");
 _Static_assert(sizeof(MochiQ4WSBucketTable) == 9224, "MochiQ4WSBucketTable size mismatch");
 _Static_assert(sizeof(MochiQ4WSKargs) == 88, "MochiQ4WSKargs size mismatch");
+_Static_assert(sizeof(MochiQ4EP2GuArgs) == 104, "MochiQ4EP2GuArgs size mismatch");
+_Static_assert(offsetof(MochiQ4EP2GuArgs, gate_off) == 88, "gu.gate_off");
+_Static_assert(offsetof(MochiQ4EP2GuArgs, up_off) == 92, "gu.up_off");
+_Static_assert(offsetof(MochiQ4EP2GuArgs, clamp_f32) == 96, "gu.clamp_f32");
+_Static_assert(offsetof(MochiQ4EP2GuArgs, pad0) == 100, "gu.pad0");
+_Static_assert(sizeof(MochiQ4EP2DecodeArgs) == 16, "MochiQ4EP2DecodeArgs size mismatch");
+_Static_assert(sizeof(MochiQ4EP2PackArgs) == 16, "MochiQ4EP2PackArgs size mismatch");
 _Static_assert(sizeof(MochiQ4EP2SwiGLUArgs) == 16, "MochiQ4EP2SwiGLUArgs size mismatch");
 _Static_assert(sizeof(MochiQ4EP2ReduceArgs) == 16, "MochiQ4EP2ReduceArgs size mismatch");
 _Static_assert(sizeof(MochiQ4EP2TokReduce) == 80, "MochiQ4EP2TokReduce size mismatch");
@@ -247,6 +286,9 @@ int32_t mochi_q4_ep2_post_init(void * mtl_device_ptr);
 // Returns 1 if EP=2 post-GEMM pipelines are initialized and ready, 0 otherwise.
 int32_t mochi_q4_ep2_post_is_ready(void);
 
+// Returns 1 if all Wave 6 fused/raw EP=2 PSOs and Q4_K down PSO loaded cleanly, 0 otherwise.
+int32_t mochi_q4_ep2_raw_is_ready(void);
+
 // Encode a Qwen4 WS-GEMM dispatch using a prebuilt ragged MochiQ4WSBucketTable (no dense ids grid required).
 // Returns 1 if dispatched, 0 on fail-closed validation rejection.
 int32_t mochi_q4_ws_encode_table(
@@ -281,6 +323,29 @@ int32_t mochi_q4_ep2_exec_layer_gpu(
     const MochiQ4EP2Pair * pairs,
     const float * x_in,
     float * y_out,
+    uint32_t * out_gpu_us
+);
+
+// Execute one Qwen4 EP=2 MoE layer directly from/to raw wire buffers (FP16 or Q8).
+// Returns:
+//   0        on success (out_gpu_us populated if non-null)
+//  -EINVAL   on invalid args, Q4_ACT/Q4_OUT rejection, slab bounds failure, or non-finite status_flag
+//  -ENOSYS   if Wave 6 raw PSOs are unavailable
+//  -EIO      on Metal allocation or command-buffer failure
+int32_t mochi_q4_ep2_exec_layer_gpu_raw(
+    const MochiQ4EP2LayerDesc * ld,
+    void * const * slab_bufs,
+    uint32_t n_slabs,
+    const MochiQ4ExpLoc * exp_base_locs,
+    uint32_t n_tok,
+    uint32_t n_pairs,
+    const MochiQ4EP2Pair * pairs,
+    uint32_t act_fmt,
+    uint32_t out_fmt,
+    const void * x_raw,
+    size_t x_raw_bytes,
+    void * y_raw_out,
+    size_t y_raw_cap,
     uint32_t * out_gpu_us
 );
 #endif

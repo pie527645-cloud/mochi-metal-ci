@@ -8,6 +8,7 @@
 #import <mach/mach.h>
 #import <sys/stat.h>
 #import <unistd.h>
+#include <dispatch/dispatch.h>
 #if TARGET_OS_IPHONE
 #import <os/proc.h>
 #endif
@@ -46,6 +47,38 @@ constexpr size_t kDefaultMinSyncReserveSlots = 4;
 // Merge adjacent/overlapping 4 KiB-aligned extents from the same shard when the gap <= 64 KiB and total <= slotBytes.
 constexpr uint64_t kCoalesceGapBytes = 64 * 1024;
 constexpr int32_t kMaxAsyncTickets = 16;
+
+// Q4SP v1 companion super-pack geometry (UD-IQ4_XS trunk routed experts, 100% 16 KiB aligned).
+constexpr uint32_t kQ4SPMagic = 0x50533451U; // "Q4SP" little-endian
+constexpr uint32_t kQ4SPVersion = 1U;
+constexpr uint32_t kQ4SPHeaderBytes = 49152U; // 3 x 16 KiB pages
+constexpr uint32_t kQ4SPLayers = 40U;
+constexpr uint32_t kQ4SPExperts = 256U;
+constexpr uint32_t kQ4SPTableEntries = kQ4SPLayers * kQ4SPExperts;
+constexpr uint32_t kQ4SPGateBytes = 557056U;
+constexpr uint32_t kQ4SPUpBytes = 557056U;
+constexpr uint32_t kQ4SPDownBytes = 589824U;
+constexpr uint32_t kQ4SPSlotStride = kQ4SPGateBytes + kQ4SPUpBytes + kQ4SPDownBytes; // 1,703,936 B
+constexpr uint64_t kQ4SPPayloadBytes = static_cast<uint64_t>(kQ4SPTableEntries) * kQ4SPSlotStride;
+constexpr uint64_t kQ4SPTotalBytes = static_cast<uint64_t>(kQ4SPHeaderBytes) + kQ4SPPayloadBytes;
+
+struct Q4SPHeader {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t header_bytes;
+    uint32_t n_layers;
+    uint32_t n_experts;
+    uint32_t slot_stride;
+    uint32_t gate_bytes;
+    uint32_t up_bytes;
+    uint32_t down_bytes;
+    uint32_t flags;
+    uint64_t total_file_bytes;
+    uint64_t payload_bytes;
+    uint64_t shard1_size_bytes;
+    uint8_t  table_sha256[32];
+};
+static_assert(sizeof(Q4SPHeader) == 96, "Q4SPHeader must be 96 bytes");
 
 // Deadlock-free completion fence signaled solely from MetalIO addCompletedHandler.
 // The completion block never locks MTLIOState::mu or touches shared ring state.
@@ -143,6 +176,11 @@ struct MTLIOState {
     bool shuttingDown = false;
     std::atomic<uint32_t> inflightCBs{0};
     std::atomic<uint32_t> inflightPrefetchCBs{0};
+    bool spOpen = false;
+    bool spUseNoCache = false;
+    std::string spPath;
+    int spFd = -1;
+    std::vector<uint32_t> spSlotTable;
 };
 
 MTLIOState & state();
@@ -429,6 +467,42 @@ std::vector<CoalescedOp> build_coalesced_ops(
         ops.push_back(std::move(op));
     }
     return ops;
+}
+
+int32_t pread_all_fd(int fd, uint64_t off, void * dst, size_t nbytes) {
+    if (fd < 0 || !dst || nbytes == 0) {
+        return -1;
+    }
+    uint8_t * out = static_cast<uint8_t *>(dst);
+    size_t got = 0;
+    while (got < nbytes) {
+        ssize_t r = pread(fd, out + got, nbytes - got, static_cast<off_t>(off + got));
+        if (r > 0) {
+            got += static_cast<size_t>(r);
+        } else if (r < 0 && errno == EINTR) {
+            continue;
+        } else {
+            return -2;
+        }
+    }
+    return 0;
+}
+
+bool validate_q4sp_header_and_table(const Q4SPHeader & hdr, const uint32_t * table, uint64_t file_size) {
+    if (hdr.magic != kQ4SPMagic || hdr.version != kQ4SPVersion) return false;
+    if (hdr.header_bytes != kQ4SPHeaderBytes) return false;
+    if (hdr.n_layers != kQ4SPLayers || hdr.n_experts != kQ4SPExperts) return false;
+    if (hdr.gate_bytes != kQ4SPGateBytes || hdr.up_bytes != kQ4SPUpBytes || hdr.down_bytes != kQ4SPDownBytes) return false;
+    if (hdr.slot_stride != kQ4SPSlotStride || (hdr.flags & ~1U) != 0U) return false;
+    if (hdr.payload_bytes != kQ4SPPayloadBytes || hdr.total_file_bytes != kQ4SPTotalBytes) return false;
+    if (file_size != kQ4SPTotalBytes) return false;
+    std::vector<uint8_t> seen(kQ4SPTableEntries, 0);
+    for (uint32_t i = 0; i < kQ4SPTableEntries; ++i) {
+        const uint32_t sl = table[i];
+        if (sl >= kQ4SPTableEntries || seen[sl]) return false;
+        seen[sl] = 1;
+    }
+    return true;
 }
 
 int32_t pread_nocache_fallback(const char * path, uint64_t off, void * dst, size_t nbytes) {
@@ -2067,6 +2141,348 @@ int32_t mochi_mtlio_bench_qwen4_io(
     return -2;
 }
 
+int32_t mochi_mtlio_superpack_open(const char * superpack_path, uint8_t use_nocache_pread) {
+    if (!superpack_path || superpack_path[0] == '\0') {
+        return -1;
+    }
+    ActiveCallGuard callGuard;
+    if (!callGuard.entered) {
+        return -2;
+    }
+    (void)mochi_mtlio_init();
+
+    int fd = open(superpack_path, O_RDONLY);
+    if (fd < 0) {
+        return -3;
+    }
+    (void)fcntl(fd, F_NOCACHE, 1);
+    (void)fcntl(fd, F_RDAHEAD, 0);
+
+    struct stat st{};
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+        close(fd);
+        return -4;
+    }
+    Q4SPHeader hdr{};
+    std::vector<uint32_t> table(kQ4SPTableEntries, 0);
+    if (pread_all_fd(fd, 0, &hdr, sizeof(hdr)) != 0 ||
+        pread_all_fd(fd, sizeof(hdr), table.data(), table.size() * sizeof(uint32_t)) != 0 ||
+        !validate_q4sp_header_and_table(hdr, table.data(), static_cast<uint64_t>(st.st_size))) {
+        close(fd);
+        return -5;
+    }
+
+    int oldFd = -1;
+    std::string oldPath;
+    {
+        MTLIOState & s = state();
+        std::lock_guard<std::mutex> lk(s.mu);
+        oldFd = s.spFd;
+        oldPath = std::move(s.spPath);
+        s.spFd = fd;
+        s.spPath = superpack_path;
+        s.spSlotTable = std::move(table);
+        s.spUseNoCache = (use_nocache_pread != 0);
+        s.spOpen = true;
+        if (!oldPath.empty() && oldPath != s.spPath) {
+            s.handles.erase(oldPath);
+            s.fileSizes.erase(oldPath);
+        }
+    }
+    if (oldFd >= 0) {
+        close(oldFd);
+    }
+    return 0;
+}
+
+int32_t mochi_mtlio_superpack_is_ready(void) {
+    MTLIOState & s = state();
+    std::lock_guard<std::mutex> lk(s.mu);
+    return (s.spOpen && s.spFd >= 0 && s.spSlotTable.size() == kQ4SPTableEntries) ? 1 : 0;
+}
+
+int32_t mochi_mtlio_superpack_read_experts(
+    const int32_t * layers,
+    const int32_t * experts,
+    void * const * dsts,
+    int32_t count
+) {
+    if (!layers || !experts || !dsts || count <= 0) {
+        return -1;
+    }
+    ActiveCallGuard callGuard;
+    if (!callGuard.entered) {
+        return -2;
+    }
+    struct SPReq {
+        uint64_t off;
+        void * dst;
+    };
+    std::vector<SPReq> reqs;
+    reqs.reserve(static_cast<size_t>(count));
+    std::string spPath;
+    int spFd = -1;
+    bool useNoCache = false;
+    {
+        MTLIOState & s = state();
+        std::lock_guard<std::mutex> lk(s.mu);
+        if (!s.spOpen || s.spFd < 0 || s.spSlotTable.size() != kQ4SPTableEntries) {
+            return -3;
+        }
+        spPath = s.spPath;
+        spFd = s.spFd;
+        useNoCache = s.spUseNoCache;
+        for (int32_t i = 0; i < count; ++i) {
+            const int32_t l = layers[i];
+            const int32_t e = experts[i];
+            if (l < 0 || static_cast<uint32_t>(l) >= kQ4SPLayers ||
+                e < 0 || static_cast<uint32_t>(e) >= kQ4SPExperts ||
+                !dsts[i]) {
+                return -1;
+            }
+            const uint32_t sl = s.spSlotTable[static_cast<size_t>(l) * kQ4SPExperts + static_cast<size_t>(e)];
+            const uint64_t off = static_cast<uint64_t>(kQ4SPHeaderBytes) +
+                                 static_cast<uint64_t>(sl) * static_cast<uint64_t>(kQ4SPSlotStride);
+            reqs.push_back({off, dsts[i]});
+        }
+    }
+    std::sort(reqs.begin(), reqs.end(), [](const SPReq & a, const SPReq & b) {
+        return a.off < b.off;
+    });
+
+    if (useNoCache || current_thermal_u8() >= 3) {
+        const size_t n = reqs.size();
+        const size_t workers = std::min<size_t>(n, 8);
+        std::atomic<int32_t> firstErr{0};
+        if (workers <= 1) {
+            for (const auto & r : reqs) {
+                const int32_t rc = pread_all_fd(spFd, r.off, r.dst, kQ4SPSlotStride);
+                if (rc != 0) return rc;
+            }
+            return 0;
+        }
+        const SPReq * reqPtr = reqs.data();
+        std::atomic<int32_t> * firstErrPtr = &firstErr;
+        dispatch_apply(workers, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t w) {
+            for (size_t i = w; i < n; i += workers) {
+                if (firstErrPtr->load(std::memory_order_acquire) != 0) break;
+                const int32_t rc = pread_all_fd(spFd, reqPtr[i].off, reqPtr[i].dst, kQ4SPSlotStride);
+                if (rc != 0) {
+                    int32_t exp0 = 0;
+                    (void)firstErrPtr->compare_exchange_strong(exp0, rc, std::memory_order_acq_rel);
+                    break;
+                }
+            }
+        });
+        return firstErr.load(std::memory_order_acquire);
+    }
+
+    std::vector<const char *> paths(reqs.size(), spPath.c_str());
+    std::vector<uint64_t> offs(reqs.size(), 0);
+    std::vector<void *> outDsts(reqs.size(), nullptr);
+    std::vector<size_t> lens(reqs.size(), kQ4SPSlotStride);
+    for (size_t i = 0; i < reqs.size(); ++i) {
+        offs[i] = reqs[i].off;
+        outDsts[i] = reqs[i].dst;
+    }
+    return mochi_mtlio_read_batch(paths.data(), offs.data(), outDsts.data(), lens.data(), static_cast<int32_t>(reqs.size()));
+}
+
+void mochi_mtlio_superpack_close(void) {
+    int oldFd = -1;
+    std::string oldPath;
+    {
+        MTLIOState & s = state();
+        std::lock_guard<std::mutex> lk(s.mu);
+        oldFd = s.spFd;
+        oldPath = std::move(s.spPath);
+        s.spFd = -1;
+        s.spPath.clear();
+        s.spSlotTable.clear();
+        s.spUseNoCache = false;
+        s.spOpen = false;
+        if (!oldPath.empty()) {
+            s.handles.erase(oldPath);
+            s.fileSizes.erase(oldPath);
+        }
+    }
+    if (oldFd >= 0) {
+        close(oldFd);
+    }
+}
+
+int32_t mochi_mtlio_bench_qwen4_superpack_io(
+    const char * model_dir,
+    const char * superpack_path,
+    uint32_t n_experts,
+    uint32_t queue_depth,
+    MochiMTLIOQwen4SuperpackBenchResult * out
+) {
+    if (!out) return -1;
+    std::memset(out, 0, sizeof(*out));
+    if (!superpack_path || superpack_path[0] == '\0') {
+        mochi_mtlio_snapshot_telemetry(&out->avail_jetsam_mib, &out->phys_footprint_mib, &out->thermal_state);
+        return -1;
+    }
+    ActiveCallGuard callGuard;
+    if (!callGuard.entered) {
+        mochi_mtlio_snapshot_telemetry(&out->avail_jetsam_mib, &out->phys_footprint_mib, &out->thermal_state);
+        return -2;
+    }
+    (void)mochi_mtlio_init();
+
+    const uint32_t effExperts = std::clamp<uint32_t>(n_experts ? n_experts : 64, 4, 256);
+    const uint32_t effQD = std::clamp<uint32_t>(queue_depth ? queue_depth : 8, 1, 16);
+
+    if (model_dir && model_dir[0] != '\0') {
+        MochiMTLIOQwen4BenchResult splitRes{};
+        if (mochi_mtlio_bench_qwen4_io(model_dir, effExperts, effQD, &splitRes) == 0 && splitRes.ok) {
+            out->split_elapsed_us = splitRes.split_elapsed_us;
+            out->split_mbps_x10 = splitRes.split_mbps_x10;
+        }
+    }
+
+#if !TARGET_OS_SIMULATOR
+    if (@available(iOS 16.0, macOS 13.0, *)) {
+        int fd = open(superpack_path, O_RDONLY);
+        if (fd < 0) {
+            mochi_mtlio_snapshot_telemetry(&out->avail_jetsam_mib, &out->phys_footprint_mib, &out->thermal_state);
+            return -3;
+        }
+        (void)fcntl(fd, F_NOCACHE, 1);
+        (void)fcntl(fd, F_RDAHEAD, 0);
+        struct stat st{};
+        Q4SPHeader hdr{};
+        std::vector<uint32_t> table(kQ4SPTableEntries, 0);
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+            pread_all_fd(fd, 0, &hdr, sizeof(hdr)) != 0 ||
+            pread_all_fd(fd, sizeof(hdr), table.data(), table.size() * sizeof(uint32_t)) != 0 ||
+            !validate_q4sp_header_and_table(hdr, table.data(), static_cast<uint64_t>(st.st_size))) {
+            close(fd);
+            mochi_mtlio_snapshot_telemetry(&out->avail_jetsam_mib, &out->phys_footprint_mib, &out->thermal_state);
+            return -4;
+        }
+
+        MTLIOState & s = state();
+        id<MTLDevice> dev = nil;
+        id<MTLIOCommandQueue> queue = nil;
+        id<MTLIOFileHandle> spHandle = nil;
+        {
+            std::lock_guard<std::mutex> lk(s.mu);
+            dev = s.device;
+            queue = static_cast<id<MTLIOCommandQueue>>(s.ioQueue);
+            if (dev && queue) {
+                spHandle = static_cast<id<MTLIOFileHandle>>(get_or_open_io_handle(s, superpack_path));
+            }
+        }
+        if (!dev || !queue || !spHandle) {
+            close(fd);
+            mochi_mtlio_snapshot_telemetry(&out->avail_jetsam_mib, &out->phys_footprint_mib, &out->thermal_state);
+            return -2;
+        }
+
+        @autoreleasepool {
+            std::vector<id<MTLBuffer>> ring;
+            ring.reserve(effQD);
+            for (uint32_t i = 0; i < effQD; ++i) {
+                id<MTLBuffer> b = [dev newBufferWithLength:kQ4SPSlotStride options:MTLResourceStorageModeShared];
+                if (!b) break;
+                ring.push_back(b);
+            }
+            if (ring.empty()) {
+                close(fd);
+                mochi_mtlio_snapshot_telemetry(&out->avail_jetsam_mib, &out->phys_footprint_mib, &out->thermal_state);
+                return -5;
+            }
+            const uint32_t ringN = static_cast<uint32_t>(ring.size());
+
+            uint64_t rng = 0xD1B54A32D192ED03ULL ^ static_cast<uint64_t>(effExperts);
+            auto next_u64 = [&]() {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                return rng;
+            };
+            std::vector<uint64_t> offs(effExperts, 0);
+            for (uint32_t i = 0; i < effExperts; ++i) {
+                const uint32_t idx = static_cast<uint32_t>(next_u64() % kQ4SPTableEntries);
+                const uint32_t sl = table[idx];
+                offs[i] = static_cast<uint64_t>(kQ4SPHeaderBytes) +
+                          static_cast<uint64_t>(sl) * static_cast<uint64_t>(kQ4SPSlotStride);
+            }
+
+            // Arm A: 1x contiguous Q4SP load via MTLIOCommandQueue.
+            const auto tM0 = std::chrono::steady_clock::now();
+            uint32_t mtlioDone = 0;
+            while (mtlioDone < effExperts) {
+                const uint32_t batch = std::min<uint32_t>(ringN, effExperts - mtlioDone);
+                id<MTLIOCommandBuffer> cb = [queue commandBuffer];
+                if (!cb) break;
+                for (uint32_t j = 0; j < batch; ++j) {
+                    [cb loadBuffer:ring[j] offset:0 size:kQ4SPSlotStride sourceHandle:spHandle sourceHandleOffset:offs[mtlioDone + j]];
+                }
+                std::shared_ptr<CompletionFence> fence = attach_fence(cb);
+                [cb commit];
+                if (!fence->wait_ok()) break;
+                mtlioDone += batch;
+            }
+            const auto tM1 = std::chrono::steady_clock::now();
+            const uint64_t mtlioUs = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(tM1 - tM0).count()
+            );
+
+            // Arm B: 1x contiguous Q4SP load via F_NOCACHE=1 + F_RDAHEAD=0 concurrent pread.
+            std::vector<void *> ringPtrs(ringN, nullptr);
+            for (uint32_t j = 0; j < ringN; ++j) {
+                ringPtrs[j] = ring[j].contents;
+            }
+            std::atomic<uint32_t> ncDone{0};
+            std::atomic<int32_t> ncErr{0};
+            const uint64_t * offsData = offs.data();
+            void * const * ringPtrData = ringPtrs.data();
+            std::atomic<uint32_t> * ncDonePtr = &ncDone;
+            std::atomic<int32_t> * ncErrPtr = &ncErr;
+            const auto tN0 = std::chrono::steady_clock::now();
+            dispatch_apply(std::min<uint32_t>(ringN, effExperts), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t w) {
+                for (uint32_t i = static_cast<uint32_t>(w); i < effExperts; i += ringN) {
+                    if (ncErrPtr->load(std::memory_order_acquire) != 0) break;
+                    if (pread_all_fd(fd, offsData[i], ringPtrData[w], kQ4SPSlotStride) != 0) {
+                        int32_t exp0 = 0;
+                        (void)ncErrPtr->compare_exchange_strong(exp0, -1, std::memory_order_acq_rel);
+                        break;
+                    }
+                    ncDonePtr->fetch_add(1, std::memory_order_relaxed);
+                }
+            });
+            const auto tN1 = std::chrono::steady_clock::now();
+            const uint64_t ncUs = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(tN1 - tN0).count()
+            );
+            close(fd);
+
+            const uint32_t ncDoneVal = ncDone.load(std::memory_order_relaxed);
+            const double mMB = (static_cast<double>(mtlioDone) * static_cast<double>(kQ4SPSlotStride)) / 1e6;
+            const double mMbps = (mtlioUs > 0) ? (mMB / (static_cast<double>(mtlioUs) / 1e6)) : 0.0;
+            const double nMB = (static_cast<double>(ncDoneVal) * static_cast<double>(kQ4SPSlotStride)) / 1e6;
+            const double nMbps = (ncUs > 0) ? (nMB / (static_cast<double>(ncUs) / 1e6)) : 0.0;
+
+            out->experts_done = std::min(mtlioDone, ncDoneVal);
+            out->sp_mtlio_elapsed_us = static_cast<uint32_t>(std::min<uint64_t>(mtlioUs, UINT32_MAX));
+            out->sp_mtlio_mbps_x10 = static_cast<uint32_t>(mMbps * 10.0 + 0.5);
+            out->sp_nocache_elapsed_us = static_cast<uint32_t>(std::min<uint64_t>(ncUs, UINT32_MAX));
+            out->sp_nocache_mbps_x10 = static_cast<uint32_t>(nMbps * 10.0 + 0.5);
+            out->ok = (mtlioDone == effExperts && ncDoneVal == effExperts && ncErr.load() == 0) ? 1 : 0;
+            mochi_mtlio_snapshot_telemetry(&out->avail_jetsam_mib, &out->phys_footprint_mib, &out->thermal_state);
+            return out->ok ? 0 : -6;
+        }
+    }
+#endif
+    (void)effExperts;
+    (void)effQD;
+    mochi_mtlio_snapshot_telemetry(&out->avail_jetsam_mib, &out->phys_footprint_mib, &out->thermal_state);
+    return -2;
+}
+
 void mochi_mtlio_shutdown(void) {
     llama_moe_set_apple_io_reader(nullptr);
     llama_moe_set_apple_io_batch_reader(nullptr);
@@ -2103,6 +2519,7 @@ void mochi_mtlio_shutdown(void) {
 #endif
         pendingCbs.clear();
     }
+    mochi_mtlio_superpack_close();
     std::lock_guard<std::mutex> lk(s.mu);
     for (auto & kv : s.nocacheFds) {
         if (kv.second >= 0) close(kv.second);

@@ -91,12 +91,26 @@ bool is_private_or_loopback_ipv4(uint32_t net_addr) {
     const uint32_t ip = ntohl(net_addr);
     const uint8_t a = static_cast<uint8_t>((ip >> 24) & 0xFFu);
     const uint8_t b = static_cast<uint8_t>((ip >> 16) & 0xFFu);
+    const uint8_t c = static_cast<uint8_t>((ip >> 8) & 0xFFu);
+    const uint8_t d = static_cast<uint8_t>(ip & 0xFFu);
+    if (a == 0u || a >= 224u) return false;
+    if (a == 192u && b == 0u && c == 2u) return false;
+    if (a == 198u && b == 51u && c == 100u) return false;
+    if (a == 203u && b == 0u && c == 113u) return false;
+    if (d == 0u || d == 255u) return false;
+    if (a == 172u && b == 20u && c == 10u && d == 15u) return false;
     if (a == 127u) return true;
     if (a == 10u) return true;
     if (a == 172u && b >= 16u && b <= 31u) return true;
     if (a == 192u && b == 168u) return true;
     if (a == 169u && b == 254u) return true;
     return false;
+}
+
+bool is_ncm_ipv4_no_loopback(uint32_t net_addr) {
+    const uint32_t ip = ntohl(net_addr);
+    const uint8_t a = static_cast<uint8_t>((ip >> 24) & 0xFFu);
+    return (a != 127u) && is_private_or_loopback_ipv4(net_addr);
 }
 
 bool is_wouldblock(int e) {
@@ -987,6 +1001,10 @@ struct EP2ServerState {
     size_t seenNonceCount = 0u;
 
     std::atomic<bool> packLoading{false};
+    std::atomic<bool> useGpuRaw{false};
+    std::atomic<bool> rejectQ4AO{true};
+    std::atomic<bool> strictNcm{false};
+    std::atomic<uint64_t> udpSendErrs{0ULL};
     std::atomic<uint8_t> cachedTherm{0u};
     std::atomic<uint64_t> cachedThermUs{0ULL};
     id<NSObject> thermObserver = nil;
@@ -1017,49 +1035,6 @@ uint8_t cached_thermal_state(EP2ServerState & srv) {
 // ---------------------------------------------------------------------------
 // Socket framing helpers
 // ---------------------------------------------------------------------------
-
-bool recv_exact_timed(
-    int fd,
-    void * dst,
-    size_t n,
-    int timeout_ms,
-    int wake_r = -1,
-    const std::atomic<bool> * running = nullptr
-) {
-    uint8_t * p = static_cast<uint8_t *>(dst);
-    size_t got = 0;
-    const uint64_t deadline = now_us() + static_cast<uint64_t>(timeout_ms) * 1000ULL;
-    while (got < n) {
-        if (running && !running->load()) return false;
-        const uint64_t cur = now_us();
-        if (cur >= deadline) return false;
-        int rem = static_cast<int>((deadline - cur + 999ULL) / 1000ULL);
-        if (rem < 1) rem = 1;
-        struct pollfd pfds[2];
-        nfds_t nf = 1;
-        pfds[0] = { fd, POLLIN, 0 };
-        if (wake_r >= 0) {
-            pfds[1] = { wake_r, POLLIN, 0 };
-            nf = 2;
-        }
-        const int pr = poll(pfds, nf, rem);
-        if (pr < 0) {
-            if (errno == EINTR) continue;
-            return false;
-        }
-        if (pr == 0) continue;
-        if (nf == 2 && (pfds[1].revents & POLLIN) != 0) return false;
-        const ssize_t r = recv(fd, p + got, n - got, MSG_DONTWAIT);
-        if (r > 0) {
-            got += static_cast<size_t>(r);
-        } else if (r < 0 && (errno == EINTR || is_wouldblock(errno))) {
-            continue;
-        } else {
-            return false;
-        }
-    }
-    return true;
-}
 
 bool send_exact(
     int fd,
@@ -1137,7 +1112,9 @@ void udp_send_rsp(int ufd, const struct sockaddr_in * peer, socklen_t plen,
     if (ufd < 0 || !peer || fsz == 0u) return;
     const size_t direct_max = ((req_flags & MOCHI_EP2_FLAG_RSP_FRAG) != 0u) ? 1472u : static_cast<size_t>(MOCHI_EP2_UDP_MAX_BYTES);
     if (fsz <= direct_max) {
-        (void)sendto(ufd, frame, fsz, 0, reinterpret_cast<const struct sockaddr *>(peer), plen);
+        if (sendto(ufd, frame, fsz, 0, reinterpret_cast<const struct sockaddr *>(peer), plen) < 0) {
+            g_ep2().udpSendErrs.fetch_add(1ULL, std::memory_order_relaxed);
+        }
         return;
     }
     if ((req_flags & MOCHI_EP2_FLAG_RSP_FRAG) == 0u || fsz < sizeof(MochiEP2Header) ||
@@ -1161,8 +1138,10 @@ void udp_send_rsp(int ufd, const struct sockaddr_in * peer, socklen_t plen,
         std::memcpy(pkt, &fh, sizeof(fh));
         std::memcpy(pkt + sizeof(fh), &fm, sizeof(fm));
         std::memcpy(pkt + sizeof(fh) + sizeof(fm), frame + sizeof(MochiEP2Header) + off, len);
-        (void)sendto(ufd, pkt, sizeof(fh) + sizeof(fm) + len, 0,
-                     reinterpret_cast<const struct sockaddr *>(peer), plen);
+        if (sendto(ufd, pkt, sizeof(fh) + sizeof(fm) + len, 0,
+                   reinterpret_cast<const struct sockaddr *>(peer), plen) < 0) {
+            g_ep2().udpSendErrs.fetch_add(1ULL, std::memory_order_relaxed);
+        }
     }
 }
 
@@ -1220,6 +1199,9 @@ size_t exec_dispatch_qwen4(
     const bool use_q8a = (flags & MOCHI_EP2_FLAG_Q8_ACT) != 0u;
     const bool use_q4o = (flags & MOCHI_EP2_FLAG_Q4_OUT) != 0u;
     const bool use_q8o = (flags & MOCHI_EP2_FLAG_Q8_OUT) != 0u;
+    if (srv.rejectQ4AO.load(std::memory_order_relaxed) && (use_q4a || use_q4o)) {
+        return format_exec_error(tx, op_rsp, seq, lid, n_tok, 1u, flags, therm);
+    }
     if ((use_q4a && use_q8a) || (use_q4o && use_q8o) || n_tok == 0u || n_tok > MOCHI_EP2_MAX_BATCH_TOKENS) {
         return format_exec_error(tx, op_rsp, seq, lid, n_tok, 1u, flags, therm);
     }
@@ -1260,16 +1242,6 @@ size_t exec_dispatch_qwen4(
         }
     }
 
-    x_tile.resize(static_cast<size_t>(n_tok) * d_model);
-    // GPU zeroes any 0-pair rows cleanly; skip dead CPU zero-fill.
-    y_tile.resize(static_cast<size_t>(n_tok) * d_model);
-    for (uint32_t t = 0; t < n_tok; ++t) {
-        if (q4_decode_act(x_raw + static_cast<size_t>(t) * xs, d_model, use_q4a, use_q8a,
-                          x_tile.data() + static_cast<size_t>(t) * d_model) != 0) {
-            return format_exec_error(tx, op_rsp, seq, lid, n_tok, 1u, flags, therm);
-        }
-    }
-
     const MochiQ4EPLayerDesc & pld = pk.descs[lid];
     MochiQ4EP2LayerDesc gld{};
     gld.d_model = d_model;
@@ -1283,29 +1255,71 @@ size_t exec_dispatch_qwen4(
     gld.down_bytes = pld.down_bytes;
     gld.clamp_f32 = pld.clamp_f32;
 
-    uint32_t gpu_us = 0u;
-    const int32_t rc = mochi_q4_ep2_exec_layer_gpu(
-        &gld,
-        pk.slabPtrs.data(),
-        static_cast<uint32_t>(pk.slabPtrs.size()),
-        pk.expLocs.data() + static_cast<size_t>(lid) * n_experts,
-        n_tok,
-        n_pairs,
-        pairs,
-        x_tile.data(),
-        y_tile.data(),
-        &gpu_us
-    );
-    if (rc != 0) {
-        return format_exec_error(tx, op_rsp, seq, lid, n_tok, 1u, flags, therm);
-    }
+    // Gate raw GPU path strictly behind MOCHI_EP2_GPU_RAW=1 and exclude Q4_ACT/Q4_OUT.
+    // Lock order remains packMu -> ws_state().mu / ctx.mu.
+    const bool use_gpu_raw = srv.useGpuRaw.load(std::memory_order_relaxed) &&
+                             !use_q4a && !use_q4o &&
+                             (mochi_q4_ep2_raw_is_ready() == 1);
 
-    tx.resize(sizeof(MochiEP2Header) + plen);
-    uint8_t * y_all = tx.data() + sizeof(MochiEP2Header) + sizeof(MochiEP2ExpertRsp) + ext_len;
-    for (uint32_t t = 0; t < n_tok; ++t) {
-        if (q4_encode_out(y_tile.data() + static_cast<size_t>(t) * d_model, d_model,
-                          use_q4o, use_q8o, y_all + static_cast<size_t>(t) * ys) != 0) {
+    uint32_t gpu_us = 0u;
+    if (use_gpu_raw) {
+        tx.resize(sizeof(MochiEP2Header) + plen);
+        uint8_t * y_all = tx.data() + sizeof(MochiEP2Header) + sizeof(MochiEP2ExpertRsp) + ext_len;
+        const uint32_t act_fmt = use_q8a ? MOCHI_Q4_EP2_FMT_Q8 : MOCHI_Q4_EP2_FMT_FP16;
+        const uint32_t out_fmt = use_q8o ? MOCHI_Q4_EP2_FMT_Q8 : MOCHI_Q4_EP2_FMT_FP16;
+        const int32_t rc = mochi_q4_ep2_exec_layer_gpu_raw(
+            &gld,
+            pk.slabPtrs.data(),
+            static_cast<uint32_t>(pk.slabPtrs.size()),
+            pk.expLocs.data() + static_cast<size_t>(lid) * n_experts,
+            n_tok,
+            n_pairs,
+            pairs,
+            act_fmt,
+            out_fmt,
+            x_raw,
+            static_cast<size_t>(n_tok) * xs,
+            y_all,
+            static_cast<size_t>(n_tok) * ys,
+            &gpu_us
+        );
+        if (rc != 0) {
             return format_exec_error(tx, op_rsp, seq, lid, n_tok, 1u, flags, therm);
+        }
+    } else {
+        x_tile.resize(static_cast<size_t>(n_tok) * d_model);
+        // GPU zeroes any 0-pair rows cleanly; skip dead CPU zero-fill.
+        y_tile.resize(static_cast<size_t>(n_tok) * d_model);
+        for (uint32_t t = 0; t < n_tok; ++t) {
+            if (q4_decode_act(x_raw + static_cast<size_t>(t) * xs, d_model, use_q4a, use_q8a,
+                              x_tile.data() + static_cast<size_t>(t) * d_model) != 0) {
+                return format_exec_error(tx, op_rsp, seq, lid, n_tok, 1u, flags, therm);
+            }
+        }
+
+        const int32_t rc = mochi_q4_ep2_exec_layer_gpu(
+            &gld,
+            pk.slabPtrs.data(),
+            static_cast<uint32_t>(pk.slabPtrs.size()),
+            pk.expLocs.data() + static_cast<size_t>(lid) * n_experts,
+            n_tok,
+            n_pairs,
+            pairs,
+            x_tile.data(),
+            y_tile.data(),
+            &gpu_us
+        );
+        if (rc != 0) {
+            return format_exec_error(tx, op_rsp, seq, lid, n_tok, 1u, flags, therm);
+        }
+
+        tx.resize(sizeof(MochiEP2Header) + plen);
+        uint8_t * y_all = tx.data() + sizeof(MochiEP2Header) + sizeof(MochiEP2ExpertRsp) + ext_len;
+        for (uint32_t t = 0; t < n_tok; ++t) {
+            if (q4_encode_out(y_tile.data() + static_cast<size_t>(t) * d_model, d_model,
+                              use_q4o, use_q8o, y_all + static_cast<size_t>(t) * ys) != 0) {
+                return format_exec_error(tx, op_rsp, seq, lid, n_tok, 1u, flags, therm);
+            }
         }
     }
 
@@ -1361,16 +1375,48 @@ struct ClientSession {
     uint64_t lastRxUs = 0ULL;
 };
 
-bool accept_and_auth_hello(EP2ServerState & srv, int lfd, int wake_r, ClientSession * out_sess) {
+struct PendingHello {
+    int fd = -1;
+    uint32_t peerAddr = 0u;
+    uint8_t buf[sizeof(MochiEP2Header) + sizeof(MochiEP2HelloReq)]{};
+    size_t got = 0u;
+    uint64_t t0Us = 0ULL;
+    uint64_t deadlineUs = 0ULL;
+
+    void reset() {
+        if (fd >= 0) {
+            close(fd);
+            fd = -1;
+        }
+        peerAddr = 0u;
+        got = 0u;
+        t0Us = 0ULL;
+        deadlineUs = 0ULL;
+    }
+};
+
+// Non-blocking HELLO authentication off the UDP 48733 receive loop (fixes D05).
+bool begin_pending_hello(EP2ServerState & srv, int lfd, PendingHello & ph) {
     sockaddr_in peer{};
     socklen_t plen = sizeof(peer);
     const int cfd = accept(lfd, reinterpret_cast<sockaddr *>(&peer), &plen);
     if (cfd < 0) return false;
-    if (!is_private_or_loopback_ipv4(peer.sin_addr.s_addr)) {
+    const bool addrOk = srv.strictNcm.load(std::memory_order_relaxed)
+        ? is_ncm_ipv4_no_loopback(peer.sin_addr.s_addr)
+        : is_private_or_loopback_ipv4(peer.sin_addr.s_addr);
+    if (!addrOk) {
         close(cfd);
         return false;
     }
-
+    const uint64_t now = now_us();
+    if (ph.fd >= 0) {
+        // Evict stale incomplete handshake after 250 ms so one stalled TCP peer cannot starve reconnect.
+        if (now < ph.t0Us || (now - ph.t0Us) < 250000ULL) {
+            close(cfd);
+            return false;
+        }
+        ph.reset();
+    }
     int one = 1;
     (void)setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 #ifdef SO_NOSIGPIPE
@@ -1381,13 +1427,27 @@ bool accept_and_auth_hello(EP2ServerState & srv, int lfd, int wake_r, ClientSess
     (void)setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     set_sock_bufs(cfd, 4 * 1024 * 1024);
     apply_net_service_type(cfd);
+    set_fd_nonblock_cloexec(cfd);
 
-    MochiEP2Header hdr{};
-    MochiEP2HelloReq req{};
-    if (!recv_exact_timed(cfd, &hdr, sizeof(hdr), 1500, wake_r, &srv.running) ||
-        hdr.magic != MOCHI_EP2_MAGIC || hdr.version != MOCHI_EP2_VERSION ||
-        hdr.opcode != EP2_OP_HELLO_REQ || hdr.payload_len != sizeof(req) ||
-        !recv_exact_timed(cfd, &req, sizeof(req), 1500, wake_r, &srv.running)) {
+    ph.fd = cfd;
+    ph.peerAddr = peer.sin_addr.s_addr;
+    ph.got = 0u;
+    ph.t0Us = now;
+    ph.deadlineUs = now + 1500000ULL;
+    return true;
+}
+
+bool complete_hello_frame(
+    EP2ServerState & srv,
+    int wake_r,
+    int cfd,
+    uint32_t peerAddr,
+    const MochiEP2Header & hdr,
+    const MochiEP2HelloReq & req,
+    ClientSession * out_sess
+) {
+    if (hdr.magic != MOCHI_EP2_MAGIC || hdr.version != MOCHI_EP2_VERSION ||
+        hdr.opcode != EP2_OP_HELLO_REQ || hdr.payload_len != sizeof(req)) {
         close(cfd);
         return false;
     }
@@ -1501,7 +1561,7 @@ bool accept_and_auth_hello(EP2ServerState & srv, int lfd, int wake_r, ClientSess
     }
 
     out_sess->fd = cfd;
-    out_sess->peerAddr = peer.sin_addr.s_addr;
+    out_sess->peerAddr = peerAddr;
     out_sess->isQwen4 = isQwen4;
     out_sess->modelDModel = req.hidden_dim;
     out_sess->peerCsyncBytes = static_cast<uint32_t>(req.n_layers) * ((static_cast<uint32_t>(req.n_experts) + 7u) / 8u);
@@ -1630,6 +1690,7 @@ void server_loop() {
     }
 
     ClientSession sess;
+    PendingHello pendingHello;
     auto fragPool = std::make_unique<FragPool>();
     auto dedupPool = std::make_unique<DedupPool>();
     std::vector<uint8_t> udpRx(MOCHI_EP2_UDP_MAX_BYTES, 0u);
@@ -1640,14 +1701,20 @@ void server_loop() {
     tx.reserve(MOCHI_EP2_FRAG_MAX_FULL + 1024u);
 
     while (srv.running.load()) {
-        struct pollfd pfds[4];
+        struct pollfd pfds[5];
         nfds_t nf = 3;
+        int sessIdx = -1;
+        int pendIdx = -1;
         pfds[0] = { wakeR, POLLIN, 0 };
         pfds[1] = { ufd, POLLIN, 0 };
         pfds[2] = { lfd, POLLIN, 0 };
         if (sess.fd >= 0) {
-            pfds[3] = { sess.fd, POLLIN, 0 };
-            nf = 4;
+            sessIdx = static_cast<int>(nf);
+            pfds[nf++] = { sess.fd, POLLIN, 0 };
+        }
+        if (pendingHello.fd >= 0) {
+            pendIdx = static_cast<int>(nf);
+            pfds[nf++] = { pendingHello.fd, POLLIN, 0 };
         }
 
         const int pr = poll(pfds, nf, 250);
@@ -1661,20 +1728,67 @@ void server_loop() {
             if (!srv.running.load()) break;
         }
 
-        // Accept new TCP session; only displace existing authenticated peer after full valid HELLO.
+        if (pendingHello.fd >= 0 && now_us() >= pendingHello.deadlineUs) {
+            pendingHello.reset();
+            pendIdx = -1;
+        }
+
+        // Queue incoming TCP peer non-blockingly so UDP 48733 never stalls during HELLO auth.
         if ((pfds[2].revents & POLLIN) != 0) {
-            ClientSession nextSess;
-            if (accept_and_auth_hello(srv, lfd, wakeR, &nextSess)) {
-                close_session(srv, sess);
-                sess = std::move(nextSess);
-                fragPool->reset();
-                dedupPool->reset();
-                {
-                    std::lock_guard<std::mutex> lk(srv.mu);
-                    srv.clientFd = sess.fd;
+            if (begin_pending_hello(srv, lfd, pendingHello)) {
+                // Skip revents from any evicted old socket at pendIdx on this poll iteration.
+                pendIdx = -1;
+            }
+        }
+
+        // Advance pending non-blocking HELLO; displace active session only after full valid auth.
+        if (pendIdx >= 0 && pendingHello.fd >= 0 &&
+            (pfds[pendIdx].revents & (POLLIN | POLLERR | POLLHUP)) != 0) {
+            const size_t wantTotal = sizeof(pendingHello.buf);
+            bool dropPending = false;
+            while (pendingHello.got < wantTotal) {
+                const ssize_t r = recv(pendingHello.fd, pendingHello.buf + pendingHello.got,
+                                       wantTotal - pendingHello.got, MSG_DONTWAIT);
+                if (r > 0) {
+                    pendingHello.got += static_cast<size_t>(r);
+                } else if (r < 0 && errno == EINTR) {
+                    continue;
+                } else if (r < 0 && is_wouldblock(errno)) {
+                    break;
+                } else {
+                    dropPending = true;
+                    break;
                 }
-                srv.connected.store(true);
-                continue;
+            }
+            if (dropPending) {
+                pendingHello.reset();
+            } else if (pendingHello.got >= sizeof(MochiEP2Header)) {
+                MochiEP2Header hdr{};
+                std::memcpy(&hdr, pendingHello.buf, sizeof(hdr));
+                if (hdr.magic != MOCHI_EP2_MAGIC || hdr.version != MOCHI_EP2_VERSION ||
+                    hdr.opcode != EP2_OP_HELLO_REQ || hdr.payload_len != sizeof(MochiEP2HelloReq)) {
+                    pendingHello.reset();
+                } else if (pendingHello.got == wantTotal) {
+                    MochiEP2HelloReq req{};
+                    std::memcpy(&req, pendingHello.buf + sizeof(MochiEP2Header), sizeof(req));
+                    const int pfd = pendingHello.fd;
+                    const uint32_t paddr = pendingHello.peerAddr;
+                    pendingHello.fd = -1;
+                    pendingHello.reset();
+                    ClientSession nextSess;
+                    if (complete_hello_frame(srv, wakeR, pfd, paddr, hdr, req, &nextSess)) {
+                        close_session(srv, sess);
+                        sess = std::move(nextSess);
+                        fragPool->reset();
+                        dedupPool->reset();
+                        {
+                            std::lock_guard<std::mutex> lk(srv.mu);
+                            srv.clientFd = sess.fd;
+                        }
+                        srv.connected.store(true);
+                        continue;
+                    }
+                }
             }
         }
 
@@ -1773,7 +1887,7 @@ void server_loop() {
         }
 
         // TCP 48732 receive loop (no fatal lastSeq drop; handles 0x0020/0x0022/0x0031/0x0040/0x0030).
-        if (nf == 4 && sess.fd >= 0 && (pfds[3].revents & (POLLIN | POLLERR | POLLHUP)) != 0) {
+        if (sessIdx >= 0 && sess.fd >= 0 && (pfds[sessIdx].revents & (POLLIN | POLLERR | POLLHUP)) != 0) {
             uint8_t chunk[64 * 1024];
             bool dead = false;
             for (;;) {
@@ -1927,6 +2041,7 @@ void server_loop() {
         }
     }
 
+    pendingHello.reset();
     close_session(srv, sess);
 }
 
@@ -2103,6 +2218,19 @@ int32_t mochi_ep2_load_q4_pack(const char * pack_dir, int32_t verify_sha) {
             MochiQ4ExpLoc{ 0u, kAbsentLocBufId }
         );
 
+        size_t bounceCap = 0u;
+        for (const auto & ld : next.descs) {
+            const size_t fs = static_cast<size_t>(ld.file_stride);
+            if (fs > bounceCap) bounceCap = fs;
+        }
+        bounceCap = (bounceCap + 16383u) & ~static_cast<size_t>(16383u);
+        void * bounceRaw = nullptr;
+        if (bounceCap > 0u && posix_memalign(&bounceRaw, 16384u, bounceCap) != 0) {
+            bounceRaw = nullptr;
+        }
+        std::unique_ptr<void, decltype(&std::free)> bounceGuard(bounceRaw, &std::free);
+        uint8_t * const bounce = static_cast<uint8_t *>(bounceGuard.get());
+
         for (uint32_t p = 0u; p < next.hdr.n_packs; ++p) {
             std::string ppath = std::string(pack_dir) + "/q4ep_pack_" + std::to_string(p) + ".bin";
             const int pfd = open(ppath.c_str(), O_RDONLY | O_CLOEXEC);
@@ -2114,7 +2242,7 @@ int32_t mochi_ep2_load_q4_pack(const char * pack_dir, int32_t verify_sha) {
             (void)fcntl(pfd, F_NOCACHE, 1);
 #endif
 #ifdef F_RDAHEAD
-            (void)fcntl(pfd, F_RDAHEAD, 1);
+            (void)fcntl(pfd, F_RDAHEAD, 0);
 #endif
             struct stat psb{};
             if (fstat(pfd, &psb) != 0 || static_cast<uint64_t>(psb.st_size) != next.packs[p].file_size) {
@@ -2154,13 +2282,22 @@ int32_t mochi_ep2_load_q4_pack(const char * pack_dir, int32_t verify_sha) {
                     return -EOVERFLOW;
                 }
                 uint8_t * dst = static_cast<uint8_t *>(next.slabBuffers[si].contents) + off;
-                if (!pread_full(pfd, dst, ld.file_stride, r.file_off)) {
+                const bool useBounce = (bounce != nullptr) &&
+                    ((reinterpret_cast<uintptr_t>(dst) & 16383u) != 0u) &&
+                    ((r.file_off & 16383u) == 0u) &&
+                    ((ld.file_stride & 16383u) == 0u) &&
+                    (static_cast<size_t>(ld.file_stride) <= bounceCap);
+                uint8_t * const readDst = useBounce ? bounce : dst;
+                if (!pread_full(pfd, readDst, ld.file_stride, r.file_off)) {
                     close(pfd);
                     next.clear();
                     return -EIO;
                 }
                 if (verify_sha != 0) {
-                    sha256_update_chunked(&sc, dst, ld.file_stride);
+                    sha256_update_chunked(&sc, readDst, ld.file_stride);
+                }
+                if (useBounce) {
+                    std::memcpy(dst, bounce, ld.file_stride);
                 }
                 if (ld.slab_stride > ld.data_bytes) {
                     std::memset(dst + ld.data_bytes, 0, ld.slab_stride - ld.data_bytes);
@@ -2253,6 +2390,43 @@ int32_t mochi_ep2_server_start_ex(uint16_t tcp_port, uint16_t udp_port) {
             allowLan = (env && env[0] == '1' && env[1] == '\0');
         }
     }
+    {
+        const char * rawEnv = std::getenv("MOCHI_EP2_GPU_RAW");
+        const bool enableRaw = (rawEnv && rawEnv[0] == '1' && rawEnv[1] == '\0');
+        srv.useGpuRaw.store(enableRaw, std::memory_order_relaxed);
+    }
+    {
+        // Fail-closed default: reject Q4_ACT/Q4_OUT on the wire unless explicitly opted out via "0".
+        const char * rejEnv = std::getenv("MOCHI_EP2_REJECT_Q4_AO");
+        const bool rejQ4 = !(rejEnv && rejEnv[0] == '0' && rejEnv[1] == '\0');
+        srv.rejectQ4AO.store(rejQ4, std::memory_order_relaxed);
+    }
+    bool strictNcm = false;
+    {
+        const char * sncm = std::getenv("MOCHI_EP2_STRICT_NCM");
+        strictNcm = (sncm && sncm[0] == '1' && sncm[1] == '\0');
+        srv.strictNcm.store(strictNcm, std::memory_order_relaxed);
+    }
+    srv.udpSendErrs.store(0ULL, std::memory_order_relaxed);
+    in_addr bindAddr{};
+    if (allowLan) {
+        const char * bip = std::getenv("MOCHI_EP2_BIND_IP");
+        if (bip && bip[0] != '\0') {
+            if (inet_pton(AF_INET, bip, &bindAddr) != 1 ||
+                !(strictNcm ? is_ncm_ipv4_no_loopback(bindAddr.s_addr) : is_private_or_loopback_ipv4(bindAddr.s_addr))) {
+                srv.running.store(false);
+                return -EINVAL;
+            }
+        } else if (strictNcm) {
+            // Strict NCM mode refuses INADDR_ANY wildcard binding.
+            srv.running.store(false);
+            return -EINVAL;
+        } else {
+            bindAddr.s_addr = htonl(INADDR_ANY);
+        }
+    } else {
+        bindAddr.s_addr = htonl(INADDR_LOOPBACK);
+    }
 
     int pfd[2] = { -1, -1 };
     if (pipe(pfd) != 0) {
@@ -2285,7 +2459,7 @@ int32_t mochi_ep2_server_start_ex(uint16_t tcp_port, uint16_t udp_port) {
 
     sockaddr_in sa{};
     sa.sin_family = AF_INET;
-    sa.sin_addr.s_addr = htonl(allowLan ? INADDR_ANY : INADDR_LOOPBACK);
+    sa.sin_addr = bindAddr;
     sa.sin_port = htons(effTcp);
     if (bind(lfd, reinterpret_cast<sockaddr *>(&sa), sizeof(sa)) != 0 || listen(lfd, 4) != 0) {
         close(lfd);
@@ -2388,6 +2562,9 @@ void mochi_ep2_server_stop(void) {
         }
         srv.connected.store(false);
     }
+    srv.useGpuRaw.store(false, std::memory_order_relaxed);
+    srv.rejectQ4AO.store(true, std::memory_order_relaxed);
+    srv.strictNcm.store(false, std::memory_order_relaxed);
     mochi_ep2_unload_q4_pack();
 }
 

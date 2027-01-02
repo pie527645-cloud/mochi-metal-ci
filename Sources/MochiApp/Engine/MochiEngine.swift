@@ -875,6 +875,15 @@ public final class MochiEngine: @unchecked Sendable {
         }
     }
 
+    /// Qwen4-35B-A3B blk.40 native MTP verify-batch draft budget (n_max=7 -> B=8; 0 only at critical distress).
+    public static func qwen4AdaptiveDraftBudget(for state: ProcessInfo.ThermalState) -> Int {
+        switch state {
+        case .nominal, .fair, .serious: return 7
+        case .critical: return 0
+        @unknown default: return 0
+        }
+    }
+
     /// Thermal cache eviction fraction; zero soft throttling below critical hardware distress.
     public static func thermalEvictPct(for state: ProcessInfo.ThermalState) -> Int {
         switch state {
@@ -1043,6 +1052,8 @@ public final class MochiEngine: @unchecked Sendable {
         let draftG = Self.refreshThermalStateEnv()
         let warmPath = modelDir.appendingPathComponent("q4_warmlist.bin")
         let warmExists = isQwen4 && FileManager.default.fileExists(atPath: warmPath.path)
+        let spPath = modelDir.appendingPathComponent("q4_trunk_superpack.bin")
+        let spExists = isQwen4 && FileManager.default.fileExists(atPath: spPath.path)
         let dvPath = modelDir.appendingPathComponent("q4_mtp_dv64k_freq.bin")
         let dvExists = isQwen4 && FileManager.default.fileExists(atPath: dvPath.path)
         let dsparkPath = modelDir.appendingPathComponent("dspark.gguf")
@@ -1098,6 +1109,11 @@ public final class MochiEngine: @unchecked Sendable {
                 } else {
                     unsetenv("MOCHI_Q4_DSPARK_PATH")
                 }
+                if spExists {
+                    setenv("MOCHI_Q4_SUPERPACK_PATH", spPath.path, 1)
+                } else {
+                    unsetenv("MOCHI_Q4_SUPERPACK_PATH")
+                }
             } else if isMiniCPM5 {
                 unsetenv("TF_SOLO_763B_ACTIVE")
                 unsetenv("TF_SOLO_763B_S12_STREAMER")
@@ -1107,6 +1123,7 @@ public final class MochiEngine: @unchecked Sendable {
                 unsetenv("MOCHI_Q4_WARMLIST_PATH")
                 unsetenv("MOCHI_Q4_MTP_DV_PATH")
                 unsetenv("MOCHI_Q4_DSPARK_PATH")
+                unsetenv("MOCHI_Q4_SUPERPACK_PATH")
                 setenv("TF_SOLO_763B_JETSAM_SAFE", shedPlan.allow ? "1" : "0", 1)
                 setenv("TF_SOLO_763B_EVICT_MIB", String(shedPlan.evictMiB), 1)
                 setenv("TF_SOLO_763B_IO_ALIGN", String(Self.soloPageAlignBytes), 1)
@@ -1115,6 +1132,7 @@ public final class MochiEngine: @unchecked Sendable {
                 unsetenv("MOCHI_Q4_WARMLIST_PATH")
                 unsetenv("MOCHI_Q4_MTP_DV_PATH")
                 unsetenv("MOCHI_Q4_DSPARK_PATH")
+                unsetenv("MOCHI_Q4_SUPERPACK_PATH")
                 setenv("TF_SOLO_763B_S12_STREAMER", Self.solo763BStreamerCore, 1)
                 setenv("TF_SOLO_763B_MODEL_ID", Self.solo763BModelID, 1)
                 setenv("TF_SOLO_763B_JETSAM_SAFE", shedPlan.allow ? "1" : "0", 1)
