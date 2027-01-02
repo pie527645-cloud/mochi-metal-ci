@@ -265,8 +265,14 @@ final class VaultParityTests: XCTestCase {
         let saved = ConativeDesireEngine.save(engine.state, into: &payload)
         XCTAssertTrue(saved.saved)
         let outObj = try XCTUnwrap(payload[LivingMind.conatusVaultKey] as? [String: Any])
-        XCTAssertEqual(outObj["last_attended_id"] as? String, "d_1")
+        XCTAssertNil(outObj["last_attended_id"])
         XCTAssertEqual(outObj["schema_version"] as? Int, 1)
+        let outDesires = try XCTUnwrap(outObj["desires"] as? [[String: Any]])
+        let outDesire0 = try XCTUnwrap(outDesires.first)
+        XCTAssertEqual(outDesire0["anchor_dim"] as? Int, 2)
+        for metaOnlyKey in ["boredom", "refractory", "streak", "err_prev", "err_fast", "err_slow", "lp_ema"] {
+            XCTAssertNil(outDesire0[metaOnlyKey], "DesireTrace must not duplicate meta key '\(metaOnlyKey)' outside meta[]")
+        }
         let likes = try XCTUnwrap(outObj["taste_likes"] as? [[String: Any]])
         XCTAssertNotNil(likes.first?["emb"])
         XCTAssertNotNil(likes.first?["w"])
@@ -285,7 +291,7 @@ final class VaultParityTests: XCTestCase {
         XCTAssertEqual(legacyDecoded.taste.likes.count, 1)
         XCTAssertEqual(legacyDecoded.taste.likes[0].weight, 0.9, accuracy: 1e-6)
 
-        // 4b. Empty desktop taste arrays still fall back to legacy taste field.
+        // 4b. Explicit empty desktop taste arrays must NOT resurrect stale legacy taste field.
         let emptyDesktopTasteObj: [String: Any] = [
             "desires": [Any](),
             "taste_likes": [Any](),
@@ -297,8 +303,23 @@ final class VaultParityTests: XCTestCase {
         ]
         let emptyDesktopTasteData = try JSONSerialization.data(withJSONObject: emptyDesktopTasteObj)
         let emptyDesktopTasteDecoded = try JSONDecoder().decode(ConativeDesireState.self, from: emptyDesktopTasteData)
-        XCTAssertEqual(emptyDesktopTasteDecoded.taste.likes.count, 1)
-        XCTAssertEqual(emptyDesktopTasteDecoded.taste.likes[0].weight, 0.75, accuracy: 1e-6)
+        XCTAssertEqual(emptyDesktopTasteDecoded.taste.likes.count, 0)
+        XCTAssertEqual(emptyDesktopTasteDecoded.taste.aversions.count, 0)
+
+        // 4e. Negative/unrounded work_duration_s clamps to non-negative rounded 2 decimals.
+        var durPayload = MochiVault.defaultPayload()
+        let durConv = ConversationThread(
+            id: "conv_dur_clamp",
+            title: "Dur Clamp",
+            messages: [
+                ChatMessage(id: "m_neg", role: "assistant", text: "neg", workDurationS: -3.4),
+                ChatMessage(id: "m_rnd", role: "assistant", text: "rnd", workDurationS: 1.236),
+            ]
+        )
+        MemoryStore.upsertConversation(durConv, into: &durPayload)
+        let durLoaded = MemoryStore.listConversations(from: durPayload)
+        XCTAssertEqual(durLoaded[0].messages[0].workDurationS, 0.0)
+        XCTAssertEqual(durLoaded[0].messages[1].workDurationS ?? -1.0, 1.24, accuracy: 1e-6)
 
         // 4c. Single corrupt meta overlay entry must preserve sibling overlay.
         let corruptMetaObj: [String: Any] = [

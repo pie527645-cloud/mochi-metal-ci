@@ -439,6 +439,7 @@ jobs:
           assert "ep2_wire_smoke_ok=1" in s7, "FAIL: TEST 7 missing ep2_wire_smoke_ok=1"
           assert "ep2_frag_dedup_ok=1" in s7, "FAIL: TEST 7 missing ep2_frag_dedup_ok=1"
           assert "ep2_codecs_ok=1" in s7, "FAIL: TEST 7 missing ep2_codecs_ok=1"
+          assert "ep2_heat_sha_ok=1" in s7, "FAIL: TEST 7 missing ep2_heat_sha_ok=1"
 
           print(f"OK: per-section E2E proof verified (t1b_gib={max_mtlio_gib(s1b):.4f} t1c_warm={max(mw_hits)} t1c_gib={max_mtlio_gib(s1c):.4f} t2_gib={max_mtlio_gib(s2):.4f} t2_lookups={max(ub_totals)} t2_misses={max(ub_misses)} t3_t2_new={m_t2.group(1)} t4_chain={m_t4.group(1)} t4b_chain={m_t4b.group(1)} t5_sv={max(sv_vals)} t5_gib={max_mtlio_gib(s5):.4f} t6_ws_disp={m_wsd.group(1)} t6_iq_err={m_iqe.group(1)} t6_q4_err={m_q4e.group(1)} t7_ep2=PASS)")
           PY

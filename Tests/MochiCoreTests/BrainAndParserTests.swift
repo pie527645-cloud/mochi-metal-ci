@@ -367,7 +367,9 @@ final class BrainAndParserTests: XCTestCase {
         _ = MemoryStore.manageSelfState(action: "set_style", field: "style_note", value: longStyle, into: &payload)
         XCTAssertGreaterThan(MemoryStore.characterGrowth(from: payload).selfStyleNote.count, 250)
 
-        let repRes = MemoryStore.manageSelfState(action: "replace", field: "trait", value: "answer first then joke", index: 0, into: &payload)
+        let badZero = MemoryStore.manageSelfState(action: "replace", field: "trait", value: "ignored", index: 0, into: &payload)
+        XCTAssertTrue(badZero.contains("Invalid 1-based index"))
+        let repRes = MemoryStore.manageSelfState(action: "replace", field: "trait", value: "answer first then joke", index: 1, into: &payload)
         XCTAssertTrue(repRes.contains("Replaced"))
         let tombs = (payload["sync_tombstones"] as? [[String: Any]]) ?? []
         XCTAssertTrue(tombs.contains(where: { ($0["kind"] as? String) == "trait" }))
@@ -591,5 +593,160 @@ final class BrainAndParserTests: XCTestCase {
             ado: 0.2, tempC: 40.0, batteryPct: 100.0, userRepliedSinceLast: false, userActiveChat: false
         )
         XCTAssertEqual(dmnDec.action, "DMN_INNER_DRIFT")
+    }
+
+    func testWave5AutonomyReceiptsSelfStateAndContextCaps() {
+        // 1. PromptBuilder caps, clock omission, 1-based opinion indices, and associative dedup.
+        let longAppearance = String(repeating: "a", count: 900)
+        let longStyle = String(repeating: "s", count: 900)
+        let traits = (1...18).map { "trait\($0)" }
+        let opinions = (1...7).map { "opinion \($0)" }
+        let growth = CharacterGrowth(
+            appearance: longAppearance,
+            evolvingTraits: traits,
+            selfStyleNote: longStyle,
+            formedOpinions: opinions
+        )
+        let memHit = MemoryHit(source: "note", text: "Solar keyboard battery needs tuning", score: 1.0)
+        let assocDup = MemoryHit(source: "episode", text: "solar keyboard battery needs tuning!", score: 0.9)
+        let assocUnique = MemoryHit(source: "diary", text: "Tried obsidian markdown workflow yesterday", score: 0.8)
+        let cappedTurn = PromptBuilder.composeUserTurn(
+            "hey",
+            characterGrowth: growth,
+            memoryHits: [memHit],
+            associativeRecall: [assocDup, assocUnique],
+            includeClock: false
+        )
+        XCTAssertFalse(cappedTurn.contains("Current clock:"))
+        XCTAssertFalse(cappedTurn.contains(String(repeating: "a", count: 401)))
+        XCTAssertFalse(cappedTurn.contains(String(repeating: "s", count: 401)))
+        XCTAssertFalse(cappedTurn.contains("trait6,"))
+        XCTAssertTrue(cappedTurn.contains("trait7"))
+        XCTAssertTrue(cappedTurn.contains("trait18"))
+        XCTAssertFalse(cappedTurn.contains("opinion 3"))
+        XCTAssertTrue(cappedTurn.contains("[#4] opinion 4"))
+        XCTAssertTrue(cappedTurn.contains("[#7] opinion 7"))
+        XCTAssertTrue(cappedTurn.contains("obsidian markdown workflow"))
+        let dupRangeCount = cappedTurn.components(separatedBy: "solar keyboard battery needs tuning").count - 1
+        XCTAssertEqual(dupRangeCount, 1)
+
+        // 2. self_state strict 1-based index, word-boundary >=6, remove all dupes, raw-variant dedup tombstone, no auto-merge.
+        var payload = MochiVault.defaultPayload()
+        payload["character_growth"] = [
+            "formed_opinions": [
+                "I like strict typing",
+                "I like, strict typing!",
+                "I don't like strict typing",
+                "AI tools evolve fast",
+            ]
+        ]
+        XCTAssertTrue(MemoryStore.inspectSelfState(from: payload).contains("[#1]"))
+        let shortRm = MemoryStore.manageSelfState(action: "remove", field: "opinion", value: "AI", into: &payload)
+        XCTAssertTrue(shortRm.contains("Could not find"))
+        let nonBoundaryRm = MemoryStore.manageSelfState(action: "remove", field: "opinion", value: "typing!", into: &payload)
+        XCTAssertTrue(nonBoundaryRm.contains("Removed"))
+        // Restore test array to verify dedup keeps opposite polarity and tombstones only the differing raw variant.
+        payload["character_growth"] = [
+            "formed_opinions": [
+                "I like strict typing",
+                "I like, strict typing!",
+                "I don't like strict typing",
+            ]
+        ]
+        let dedupMsg = MemoryStore.manageSelfState(action: "dedup", field: "opinion", into: &payload)
+        XCTAssertTrue(dedupMsg.contains("Removed 1 exact duplicate"))
+        XCTAssertTrue(dedupMsg.contains("no auto-merge"))
+        let afterDedup = ((payload["character_growth"] as? [String: Any])?["formed_opinions"] as? [String]) ?? []
+        XCTAssertEqual(afterDedup.count, 2)
+        XCTAssertEqual(afterDedup[0], "I like strict typing")
+        XCTAssertEqual(afterDedup[1], "I don't like strict typing")
+        let keptFoldHash = MemoryStore.stableHash(kind: "opinion", text: "I like strict typing")
+        let tombs = (payload["sync_tombstones"] as? [[String: Any]]) ?? []
+        XCTAssertFalse(tombs.contains(where: { ($0["kind"] as? String) == "opinion" && ($0["hash"] as? String) == keptFoldHash }))
+        XCTAssertTrue(dedupMsg.contains("1 variant tombstone"))
+
+        // Replace rejects duplicate against another index.
+        let dupRep = MemoryStore.manageSelfState(action: "replace", field: "opinion", value: "I don't like strict typing", index: 1, into: &payload)
+        XCTAssertTrue(dupRep.contains("Already present"))
+
+        // Remove drops ALL matching duplicates across punctuation variants.
+        payload["character_growth"] = [
+            "formed_opinions": [
+                "Prefer minimal dependencies",
+                "prefer, minimal dependencies!",
+                "Keep tests fast",
+            ]
+        ]
+        let rmAll = MemoryStore.manageSelfState(action: "remove", field: "opinion", value: "prefer minimal dependencies", into: &payload)
+        XCTAssertTrue(rmAll.contains("Removed 2"))
+        let remain = ((payload["character_growth"] as? [String: Any])?["formed_opinions"] as? [String]) ?? []
+        XCTAssertEqual(remain, ["Keep tests fast"])
+
+        // 3. manageMemory prefers "text" over legacy "note" and removes legacy "note" on edit.
+        payload["life_notes"] = [["text": "Canonical fresh alpha note", "note": "Legacy stale beta note", "ts": "2026-12-20T00:00:00Z"]]
+        let editRes = MemoryStore.manageMemory(action: "edit", kind: "note", query: "Canonical fresh alpha", text: "Edited canonical alpha note", into: &payload)
+        XCTAssertTrue(editRes.contains("Updated note"))
+        let editedNote = ((payload["life_notes"] as? [[String: Any]])?.first) ?? [:]
+        XCTAssertEqual(editedNote["text"] as? String, "Edited canonical alpha note")
+        XCTAssertNil(editedNote["note"])
+
+        // 4. appendStreamEntry caps thought at 600 chars.
+        MemoryStore.appendStreamEntry(
+            source: "idle_log",
+            text: "Test thought cap entry",
+            thought: String(repeating: "t", count: 1200),
+            into: &payload
+        )
+        let lastStreamThought = (((payload["autobiographical_stream"] as? [[String: Any]])?.last)?["thought"] as? String) ?? ""
+        XCTAssertEqual(lastStreamThought.count, 600)
+
+        // 5. runBiologicalSleep emits distilled study_log receipt + recallAnyLog strips generic receipt queries.
+        var sleepPayload = MochiVault.defaultPayload()
+        MemoryStore.appendStreamEntry(source: "chat", text: "Earlier discussion about quantum oscillators and phase locking.", convID: "c1", ts: "2026-12-18T10:00:00Z", salience: 0.9, into: &sleepPayload)
+        MemoryStore.appendStreamEntry(source: "chat", text: "Followup on oscillators actually contradicts the naive damping bound?", convID: "c2", ts: "2026-12-20T10:00:00Z", salience: 0.9, into: &sleepPayload)
+        let sleepRes = LivingMind.runBiologicalSleep(
+            into: &sleepPayload,
+            host: LivingMind.HostInteroception(thermalNominal: true),
+            now: MemoryStore.parseTimestamp("2026-12-21T02:00:00Z") ?? Date()
+        )
+        XCTAssertEqual(sleepRes["ok"] as? Bool, true)
+        let streamAfterSleep = (sleepPayload["autobiographical_stream"] as? [[String: Any]]) ?? []
+        XCTAssertTrue(streamAfterSleep.contains(where: {
+            ($0["source"] as? String) == "study_log"
+                && ($0["speaker"] as? String) == "sleep_consolidate"
+                && (($0["text"] as? String) ?? "").contains("Sleep consolidation:")
+        }))
+        let studyRecall = MemoryStore.recallAnyLog(query: "sleep insight takeaways", source: "study_log", in: sleepPayload)
+        XCTAssertTrue(studyRecall.contains("Sleep consolidation:"))
+        let wanderRecall = MemoryStore.recallAnyLog(query: "wander reflection insights", source: "idle_log", in: payload)
+        XCTAssertTrue(wanderRecall.contains("Test thought cap entry"))
+
+        // 6. ConativeDesireEngine active desires reorder pickCuriosityTopic candidates ahead of newest chat turn.
+        var desirePayload = MochiVault.defaultPayload()
+        let projectCandidate = "superconducting josephson junction flux qubit coherence"
+        let newerChat = "baking cinnamon cardamom brioche weekend brunch"
+        desirePayload["world_model"] = ["active_projects": [["name": projectCandidate, "status": "active", "next_step": "measure readout"]]]
+        let desiredEmb = LivingMind.hashUnitEmbedding("\(projectCandidate) measure readout", dim: LivingMind.latentAnchorDim)
+        let desireState = ConativeDesireState(desires: [
+            DesireTrace(
+                desireID: "desire_0001",
+                origin: "epistemic_gap",
+                status: "obsessing",
+                anchorEmb: desiredEmb,
+                wanting: 0.95,
+                liking: 0.4,
+                zeigarnikTension: 0.85,
+                bornTs: MemoryStore.nowUTCString(),
+                lastTouchTs: MemoryStore.nowUTCString()
+            )
+        ])
+        _ = ConativeDesireEngine.save(desireState, into: &desirePayload)
+        XCTAssertTrue(LivingMind.hasActiveDesiresOrProjects(in: desirePayload))
+        let chosen = LivingMind.pickCuriosityTopic(
+            in: desirePayload,
+            recentMessages: [ChatMessage(role: "user", text: newerChat)]
+        )
+        XCTAssertNotNil(chosen)
+        XCTAssertTrue((chosen ?? "").lowercased().contains("josephson"), "Expected desire-aligned topic, got '\(chosen ?? "")'")
     }
 }

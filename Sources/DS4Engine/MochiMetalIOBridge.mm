@@ -17,6 +17,7 @@
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -125,6 +126,7 @@ struct MTLIOState {
     id<MTLDevice> device = nil;
     id ioQueue = nil;
     id prefetchQueue = nil;
+    id lowPrefetchQueue = nil;
     std::unordered_map<std::string, id> handles;
     std::unordered_map<std::string, uint64_t> fileSizes;
     std::unordered_map<std::string, int> nocacheFds;
@@ -180,7 +182,11 @@ size_t clamp_reserve_slots(size_t ringDepth, size_t reqReserve) {
 
 bool parse_env_size(const char * name, size_t * outVal) {
     const char * env = std::getenv(name);
-    if (!env || env[0] == '\0') return false;
+    if (!env) return false;
+    while (*env == ' ' || *env == '\t' || *env == '\r' || *env == '\n' || *env == '\v' || *env == '\f') {
+        ++env;
+    }
+    if (*env == '\0' || *env == '-') return false;
     char * endp = nullptr;
     errno = 0;
     unsigned long v = std::strtoul(env, &endp, 10);
@@ -584,6 +590,13 @@ int32_t mochi_mtlio_init(void) {
                     NSError * perr = nil;
                     id<MTLIOCommandQueue> pq = [s.device newIOCommandQueueWithDescriptor:pdesc error:&perr];
                     s.prefetchQueue = (pq && perr == nil) ? pq : nil;
+                    MTLIOCommandQueueDescriptor * ldesc = [[MTLIOCommandQueueDescriptor alloc] init];
+                    ldesc.type = MTLIOCommandQueueTypeConcurrent;
+                    ldesc.priority = MTLIOPriorityLow;
+                    ldesc.maxCommandBufferCount = 16;
+                    NSError * lerr = nil;
+                    id<MTLIOCommandQueue> lq = [s.device newIOCommandQueueWithDescriptor:ldesc error:&lerr];
+                    s.lowPrefetchQueue = (lq && lerr == nil) ? lq : nil;
                     rebuild_staging_pool_locked(s);
                 }
             }
@@ -947,6 +960,9 @@ int32_t mochi_mtlio_read_batch(
                         if (zcHead == pendingZc.size()) {
                             pendingZc.clear();
                             zcHead = 0;
+                        } else if (zcHead >= 16 && zcHead * 2 >= pendingZc.size()) {
+                            pendingZc.erase(pendingZc.begin(), pendingZc.begin() + static_cast<std::ptrdiff_t>(zcHead));
+                            zcHead = 0;
                         }
                     };
                     auto drainPendingZc = [&]() {
@@ -1178,10 +1194,11 @@ int32_t mochi_mtlio_read_batch(
     return 0;
 }
 
-int32_t mochi_mtlio_prefetch_async(const char * path, const uint64_t * offsets, const size_t * lengths, int32_t count) {
+static int32_t mtlio_prefetch_async_impl(const char * path, const uint64_t * offsets, const size_t * lengths, int32_t count, bool low_prio) {
     if (!path || !offsets || !lengths || count <= 0) {
         return 0;
     }
+    (void)low_prio;
     if (current_thermal_u8() >= 3) {
         return 0;
     }
@@ -1224,11 +1241,13 @@ int32_t mochi_mtlio_prefetch_async(const char * path, const uint64_t * offsets, 
             {
                 std::lock_guard<std::mutex> lk(s.mu);
                 const size_t reserveSlots = clamp_reserve_slots(s.stagingPool.size(), s.reserveSyncSlots);
-                if (!s.device || !s.prefetchQueue || s.stagingPool.size() <= reserveSlots) {
+                id<MTLIOCommandQueue> chosenQ = static_cast<id<MTLIOCommandQueue>>(
+                    low_prio ? (s.lowPrefetchQueue ? s.lowPrefetchQueue : s.prefetchQueue) : s.prefetchQueue);
+                if (!s.device || !chosenQ || s.stagingPool.size() <= reserveSlots) {
                     return 0;
                 }
                 uint64_t fsz = 0;
-                queue = static_cast<id<MTLIOCommandQueue>>(s.prefetchQueue);
+                queue = chosenQ;
                 handle = static_cast<id<MTLIOFileHandle>>(get_or_open_io_handle(s, path, &fsz));
                 if (!handle) {
                     return 0;
@@ -1342,6 +1361,10 @@ int32_t mochi_mtlio_prefetch_async(const char * path, const uint64_t * offsets, 
     return 0;
 }
 
+int32_t mochi_mtlio_prefetch_async(const char * path, const uint64_t * offsets, const size_t * lengths, int32_t count) {
+    return mtlio_prefetch_async_impl(path, offsets, lengths, count, false);
+}
+
 int32_t mochi_mtlio_prefetch_multi_async(
     const char * const * paths,
     const uint64_t * offsets,
@@ -1396,7 +1419,7 @@ int32_t mochi_mtlio_prefetch_multi_async(
                 offs.push_back(items[k].off);
                 lens.push_back(items[k].len);
             }
-            totalIssued += mochi_mtlio_prefetch_async(items[i].path.c_str(), offs.data(), lens.data(), static_cast<int32_t>(j - i));
+            totalIssued += mtlio_prefetch_async_impl(items[i].path.c_str(), offs.data(), lens.data(), static_cast<int32_t>(j - i), true);
             i = j;
         }
         return totalIssued;
@@ -1959,6 +1982,7 @@ void mochi_mtlio_shutdown(void) {
     s.slotBusy.clear();
     s.ioQueue = nil;
     s.prefetchQueue = nil;
+    s.lowPrefetchQueue = nil;
     s.device = nil;
     s.initialized = false;
     s.shuttingDown = false;

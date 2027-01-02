@@ -300,6 +300,47 @@ public enum MemoryStore {
         )
     }
 
+    /// Deterministic 10-hex-character short hash matching Python `_stable_hash` (lowercased whitespace-collapsed text, preserving punctuation).
+    private static func rawVariantHash(kind: String, text: String) -> String {
+        let normText = text.split(whereSeparator: \.isWhitespace).joined(separator: " ").lowercased()
+        let norm = "\(kind.lowercased()):\(normText)"
+        let digest = SHA256.hash(data: Data(norm.utf8))
+        return digest.prefix(5).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func resolveSelfStateMatches(items: [String], index: Int?, needle: String) -> [Int] {
+        if let idx = index {
+            let zeroBased = idx - 1
+            return (zeroBased >= 0 && zeroBased < items.count) ? [zeroBased] : []
+        }
+        let trimmed = needle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        if trimmed.hasPrefix("#") {
+            let digits = String(trimmed.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !digits.isEmpty, digits.allSatisfy(\.isNumber), let oneBased = Int(digits) {
+                let zeroBased = oneBased - 1
+                return (zeroBased >= 0 && zeroBased < items.count) ? [zeroBased] : []
+            }
+        }
+        let needleKey = normalizedKey(trimmed)
+        guard !needleKey.isEmpty else { return [] }
+        let exact = items.enumerated().compactMap { offset, item -> Int? in
+            normalizedKey(item) == needleKey ? offset : nil
+        }
+        if !exact.isEmpty {
+            return exact
+        }
+        guard needleKey.count >= 6 else {
+            return []
+        }
+        let wrappedNeedle = " \(needleKey) "
+        return items.enumerated().compactMap { offset, item -> Int? in
+            let itemKey = normalizedKey(item)
+            guard !itemKey.isEmpty else { return nil }
+            return (" \(itemKey) ").contains(wrappedNeedle) ? offset : nil
+        }
+    }
+
     public static func inspectSelfState(from payload: [String: Any]) -> String {
         let g = characterGrowth(from: payload)
         var lines: [String] = []
@@ -311,7 +352,7 @@ public enum MemoryStore {
             lines.append("  (none)")
         } else {
             for (i, t) in g.evolvingTraits.enumerated() {
-                lines.append("  [\(i)] \(t)")
+                lines.append("  [#\(i + 1)] \(t)")
             }
         }
 
@@ -320,7 +361,7 @@ public enum MemoryStore {
             lines.append("  (none)")
         } else {
             for (i, o) in g.formedOpinions.enumerated() {
-                lines.append("  [\(i)] \(o)")
+                lines.append("  [#\(i + 1)] \(o)")
             }
         }
 
@@ -456,7 +497,7 @@ public enum MemoryStore {
                 return "Already present in \(key): '\(clipped)'."
             }
             if items.count >= cap {
-                let numbered = items.enumerated().map { "[\($0.offset)] \($0.element)" }.joined(separator: "; ")
+                let numbered = items.enumerated().map { "[#\($0.offset + 1)] \($0.element)" }.joined(separator: "; ")
                 return "\(key) is at capacity (\(cap)/\(cap)). Nothing was silently evicted. Use action=replace or action=remove first. Current: \(numbered)"
             }
             let nearMatches = items.enumerated().filter { tokenOverlap($0.element, clipped) >= 0.65 }
@@ -465,68 +506,86 @@ public enum MemoryStore {
             g["\(key)_ts"] = now
             payload["character_growth"] = g
             clearTombstone(kind: tombKind, hash: stableHash(kind: tombKind, text: clipped), from: &payload)
+            clearTombstone(kind: tombKind, hash: rawVariantHash(kind: tombKind, text: clipped), from: &payload)
             if let near = nearMatches.first {
-                return "Added to \(key) at [\(items.count - 1)]. Note: similar to existing [\(near.offset)] '\(near.element)'; use replace/remove if you want to consolidate."
+                return "Added to \(key) at [#\(items.count)]. Note: similar to existing [#\(near.offset + 1)] '\(near.element)'; use replace/remove if you want to consolidate."
             }
-            return "Added to \(key) at [\(items.count - 1)] (\(items.count)/\(cap))."
+            return "Added to \(key) at [#\(items.count)] (\(items.count)/\(cap))."
 
         case "replace", "edit", "update":
             guard !cleanVal.isEmpty else { return "Specify replacement value." }
-            let clipped = String(cleanVal.prefix(charCap))
-            let targetIdx: Int?
-            if let idx = index, idx >= 0 && idx < items.count {
-                targetIdx = idx
-            } else if !cleanOld.isEmpty {
-                targetIdx = items.firstIndex(where: { $0.range(of: cleanOld, options: .caseInsensitive) != nil })
-            } else {
-                targetIdx = nil
+            if let idx = index, (idx < 1 || idx > items.count) {
+                return "Invalid 1-based index \(idx) for \(key) (valid: #1..#\(items.count))."
             }
-            guard let i = targetIdx else {
-                return "Could not find target in \(key). Run self_state(action=inspect) to check indices."
+            let clipped = String(cleanVal.prefix(charCap))
+            let matched = resolveSelfStateMatches(items: items, index: index, needle: cleanOld)
+            guard let i = matched.first else {
+                return "Could not find target in \(key). Run self_state(action=inspect) to check 1-based #N indices."
+            }
+            let clippedKey = normalizedKey(clipped)
+            if let dupIdx = items.enumerated().first(where: { $0.offset != i && normalizedKey($0.element) == clippedKey })?.offset {
+                return "Already present in \(key) at [#\(dupIdx + 1)]: '\(items[dupIdx])'. Remove the duplicate first if you want to consolidate."
             }
             let oldItem = items[i]
             items[i] = clipped
             g[key] = items
             g["\(key)_ts"] = now
             payload["character_growth"] = g
-            if oldItem.caseInsensitiveCompare(clipped) != .orderedSame {
+            if normalizedKey(oldItem) != clippedKey {
                 recordTombstone(kind: tombKind, hash: stableHash(kind: tombKind, text: oldItem), into: &payload)
                 clearTombstone(kind: tombKind, hash: stableHash(kind: tombKind, text: clipped), from: &payload)
-            }
-            return "Replaced \(key)[\(i)]: '\(oldItem)' -> '\(clipped)'."
-
-        case "remove", "delete":
-            let targetIdx: Int?
-            if let idx = index, idx >= 0 && idx < items.count {
-                targetIdx = idx
-            } else {
-                let needle = !cleanOld.isEmpty ? cleanOld : cleanVal
-                if !needle.isEmpty {
-                    targetIdx = items.firstIndex(where: { $0.range(of: needle, options: .caseInsensitive) != nil })
-                } else {
-                    targetIdx = nil
+                clearTombstone(kind: tombKind, hash: rawVariantHash(kind: tombKind, text: clipped), from: &payload)
+            } else if oldItem.caseInsensitiveCompare(clipped) != .orderedSame {
+                let oldRaw = rawVariantHash(kind: tombKind, text: oldItem)
+                let newRaw = rawVariantHash(kind: tombKind, text: clipped)
+                if oldRaw != newRaw {
+                    recordTombstone(kind: tombKind, hash: oldRaw, into: &payload)
+                    clearTombstone(kind: tombKind, hash: newRaw, from: &payload)
                 }
             }
-            guard let i = targetIdx else {
-                return "Could not find item to remove in \(key). Run self_state(action=inspect) to see indices."
+            return "Replaced \(key)[#\(i + 1)]: '\(oldItem)' -> '\(clipped)'."
+
+        case "remove", "delete":
+            if let idx = index, (idx < 1 || idx > items.count) {
+                return "Invalid 1-based index \(idx) for \(key) (valid: #1..#\(items.count))."
             }
-            let removed = items.remove(at: i)
+            let needle = !cleanOld.isEmpty ? cleanOld : cleanVal
+            let matched = resolveSelfStateMatches(items: items, index: index, needle: needle)
+            guard !matched.isEmpty else {
+                return "Could not find item to remove in \(key). Run self_state(action=inspect) to see 1-based #N indices."
+            }
+            var removedList: [String] = []
+            for rmIdx in matched.reversed() {
+                let removed = items.remove(at: rmIdx)
+                removedList.append(removed)
+                recordTombstone(kind: tombKind, hash: stableHash(kind: tombKind, text: removed), into: &payload)
+            }
             g[key] = items
             g["\(key)_ts"] = now
             payload["character_growth"] = g
-            recordTombstone(kind: tombKind, hash: stableHash(kind: tombKind, text: removed), into: &payload)
-            return "Removed \(key)[\(i)]: '\(removed)' (tombstoned for sync)."
+            if removedList.count == 1, let firstRemoved = removedList.first {
+                return "Removed \(key)[#\(matched[0] + 1)]: '\(firstRemoved)' (tombstoned for sync)."
+            }
+            return "Removed \(removedList.count) matching item(s) from \(key) (tombstoned for sync; \(items.count) remaining)."
 
         case "dedup":
             var deduped: [String] = []
             var seen: Set<String> = []
+            var keptRawHashByFold: [String: String] = [:]
             var exactRemoved = 0
+            var variantsTombstoned = 0
             for item in items {
                 let k = normalizedKey(item)
                 if seen.insert(k).inserted {
                     deduped.append(item)
+                    keptRawHashByFold[k] = rawVariantHash(kind: tombKind, text: item)
                 } else {
                     exactRemoved += 1
+                    let dupRawHash = rawVariantHash(kind: tombKind, text: item)
+                    if let keptRawHash = keptRawHashByFold[k], dupRawHash != keptRawHash {
+                        recordTombstone(kind: tombKind, hash: dupRawHash, into: &payload)
+                        variantsTombstoned += 1
+                    }
                 }
             }
             g[key] = deduped
@@ -536,13 +595,13 @@ public enum MemoryStore {
             for i in 0..<deduped.count {
                 for j in (i + 1)..<deduped.count {
                     if tokenOverlap(deduped[i], deduped[j]) >= 0.65 {
-                        nearPairs.append("[\(i)] '\(deduped[i])' ~ [\(j)] '\(deduped[j])'")
+                        nearPairs.append("[#\(i + 1)] '\(deduped[i])' ~ [#\(j + 1)] '\(deduped[j])'")
                     }
                 }
             }
-            var msg = "Removed \(exactRemoved) exact duplicate(s) from \(key) (\(deduped.count) remaining)."
+            var msg = "Removed \(exactRemoved) exact duplicate(s) from \(key) (\(deduped.count) remaining; \(variantsTombstoned) variant tombstone(s) recorded)."
             if !nearPairs.isEmpty {
-                msg += " Near-duplicates left for your review: " + nearPairs.joined(separator: "; ")
+                msg += " Similar items left for your review (no auto-merge): " + nearPairs.joined(separator: "; ")
             }
             return msg
 
@@ -704,10 +763,10 @@ public enum MemoryStore {
         if knd == "all" || knd == "note" || knd == "notes" || cleanID.hasPrefix("n_") {
             var notes = loadDictNotes()
             if let idx = notes.firstIndex(where: { item in
-                let txt = (item["note"] as? String) ?? (item["text"] as? String) ?? ""
+                let txt = (item["text"] as? String) ?? (item["note"] as? String) ?? ""
                 return matchByIDOrQuery(itemID: stableID(kind: "note", text: txt), text: txt)
             }) {
-                let oldTxt = (notes[idx]["note"] as? String) ?? (notes[idx]["text"] as? String) ?? ""
+                let oldTxt = (notes[idx]["text"] as? String) ?? (notes[idx]["note"] as? String) ?? ""
                 let oldHash = stableHash(kind: "note", text: oldTxt)
                 switch act {
                 case "delete", "remove":
@@ -730,9 +789,7 @@ public enum MemoryStore {
                 case "edit", "replace", "update":
                     guard !cleanText.isEmpty else { return "Specify replacement text for edit." }
                     notes[idx]["text"] = cleanText
-                    if notes[idx]["note"] != nil {
-                        notes[idx]["note"] = cleanText
-                    }
+                    notes[idx].removeValue(forKey: "note")
                     notes[idx]["edited_ts"] = now
                     notes[idx]["stale"] = false
                     payload["life_notes"] = notes
@@ -1051,15 +1108,15 @@ public enum MemoryStore {
                     let imageDataURL = m["image_data_url"] as? String
                     let workDurationS: Double? = {
                         if let d = m["work_duration_s"] as? Double {
-                            return d.isFinite ? d : nil
+                            return d.isFinite ? max(0.0, (d * 100.0).rounded() / 100.0) : nil
                         }
                         if let i = m["work_duration_s"] as? Int {
-                            return Double(i)
+                            return Double(max(0, i))
                         }
                         if let n = m["work_duration_s"] as? NSNumber,
                            CFGetTypeID(n) != CFBooleanGetTypeID() {
                             let d = n.doubleValue
-                            return d.isFinite ? d : nil
+                            return d.isFinite ? max(0.0, (d * 100.0).rounded() / 100.0) : nil
                         }
                         return nil
                     }()
@@ -1120,7 +1177,7 @@ public enum MemoryStore {
                 "ts": m.timestamp,
                 "thought": String(m.thought.prefix(32_000)),
                 "work_steps": serializedSteps,
-                "work_duration_s": m.workDurationS ?? 0.0,
+                "work_duration_s": m.workDurationS.flatMap { $0.isFinite ? max(0.0, ($0 * 100.0).rounded() / 100.0) : nil } ?? 0.0,
                 "work_summary": m.workSummary ?? "",
                 "output_files": m.outputFiles ?? [String](),
                 "client_msg_id": m.id,
@@ -2024,7 +2081,7 @@ public enum MemoryStore {
         let cleanText = String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(16_384))
         guard !cleanText.isEmpty else { return }
         let normSrc = normalizeStreamSource(source)
-        let cleanThought = String(thought.trimmingCharacters(in: .whitespacesAndNewlines).prefix(2_000))
+        let cleanThought = String(thought.trimmingCharacters(in: .whitespacesAndNewlines).prefix(600))
         let cleanSpeaker = String((speaker.isEmpty ? normSrc : speaker).trimmingCharacters(in: .whitespacesAndNewlines).prefix(48))
         let cleanConv = String(convID.trimmingCharacters(in: .whitespacesAndNewlines).prefix(96))
         let stamp = (ts?.isEmpty == false) ? ts! : nowUTCString()
@@ -3372,10 +3429,7 @@ public enum MemoryStore {
         guard !stream.isEmpty else { return "" }
         let lim = max(1, min(30, limit))
         let win = max(0, min(5, window))
-        let qClean = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let qLow = qClean.lowercased()
-        let qTerms = orderedTermsAllowStopwords(qClean, limit: 12)
-        let qTokens = Set(qTerms)
+        var qClean = query.trimmingCharacters(in: .whitespacesAndNewlines)
 
         let rawSrcParts = source.split(separator: ",")
             .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -3390,6 +3444,40 @@ public enum MemoryStore {
         if hasSrcFilter && srcSet.isEmpty {
             return ""
         }
+
+        if !srcSet.isEmpty && !qClean.isEmpty {
+            let qStripLow = qClean.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+            let genericSrcQueries: Set<String> = [
+                "idle", "idle log", "idle logs", "idle_log", "idle mode",
+                "idle study", "idle receipt", "idle receipts",
+                "study", "study log", "study logs", "study_log",
+                "study receipt", "study receipts", "study session", "study sessions",
+                "rsi", "rsi log", "rsi logs", "rsi_log",
+                "diary", "tool", "tool log", "tool_log", "memo", "chat",
+                "recent", "latest", "all", "*",
+                "insight", "insights", "takeaway", "takeaways",
+                "wander", "wandering", "wanderings",
+                "sleep", "rem", "dream", "dreams", "reflection", "reflections",
+            ]
+            let genericSrcTokens: Set<String> = [
+                "idle", "study", "rsi", "diary", "tool", "memo", "chat",
+                "log", "logs", "receipt", "receipts", "session", "sessions",
+                "mode", "recent", "latest", "check", "my", "own", "past",
+                "history", "summary", "today", "all", "show", "list", "entries",
+                "insight", "insights", "takeaway", "takeaways",
+                "wander", "wandering", "wanderings",
+                "sleep", "rem", "dream", "dreams", "reflection", "reflections",
+            ]
+            let rawTokens = qStripLow.split(whereSeparator: { !$0.isLetter && !$0.isNumber && $0 != "_" }).map(String.init)
+            if genericSrcQueries.contains(qStripLow)
+                || srcSet.contains(qStripLow)
+                || (!rawTokens.isEmpty && rawTokens.allSatisfy { genericSrcTokens.contains($0) }) {
+                qClean = ""
+            }
+        }
+        let qLow = qClean.lowercased()
+        let qTerms = orderedTermsAllowStopwords(qClean, limit: 12)
+        let qTokens = Set(qTerms)
 
         let dayLo = resolveDateExpression(dateFrom, now: now)
         let dayHi = resolveDateExpression(dateTo, now: now)
@@ -3531,7 +3619,8 @@ public enum MemoryStore {
                 lines.append("  <- (\((b["speaker"] as? String) ?? src)) \(String(bTxt.prefix(240)))")
             }
             let curTxt = ((e["text"] as? String) ?? "").split(whereSeparator: \.isWhitespace).joined(separator: " ")
-            lines.append("  >> \(String(curTxt.prefix(400)))")
+            let textLimit = (src == "study_log" || src == "idle_log") ? 700 : 400
+            lines.append("  >> \(String(curTxt.prefix(textLimit)))")
             if let th = e["thought"] as? String, !th.isEmpty {
                 lines.append("     [thought] \(String(th.prefix(180)))")
             }

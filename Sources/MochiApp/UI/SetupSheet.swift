@@ -243,6 +243,15 @@ public struct SetupSheet: View {
                 }
                 .listRowBackground(MochiTheme.surface)
 
+                Section("Paired PC (EP=2)") {
+                    Toggle("Enable Paired PC Mode", isOn: $state.pcBridgeEnabled)
+                    Toggle("Allow Private LAN / USB-C NCM", isOn: $state.ep2AllowLAN)
+                    Text("Off accepts local USB tunnel connections only. On also accepts private USB-C cable or local network connections.")
+                        .font(.caption)
+                        .foregroundStyle(MochiTheme.inkSecondary)
+                }
+                .listRowBackground(MochiTheme.surface)
+
                 Section("Privacy & Access") {
                     Toggle("Autonomous Awake Idle", isOn: Binding(
                         get: { state.awakeIdleEnabled },

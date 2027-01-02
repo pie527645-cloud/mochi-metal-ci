@@ -380,6 +380,22 @@ public enum LivingMind {
         return ordered.first ?? eventKind
     }
 
+    public static func hasActiveDesiresOrProjects(in payload: [String: Any]) -> Bool {
+        if !ConativeDesireEngine.load(from: payload).activeDesires().isEmpty {
+            return true
+        }
+        if let wm = payload["world_model"] as? [String: Any],
+           let projects = wm["active_projects"] as? [[String: Any]],
+           projects.contains(where: {
+               let name = (($0["name"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+               let status = (($0["status"] as? String) ?? "active").lowercased()
+               return !name.isEmpty && status != "done" && status != "archived" && status != "closed"
+           }) {
+            return true
+        }
+        return false
+    }
+
     public static func pickCuriosityTopic(
         in payload: [String: Any],
         recentMessages: [ChatMessage] = [],
@@ -423,6 +439,20 @@ public enum LivingMind {
         ]
 
         let greetingPattern = "^(?:hey|hi|hii+|hello|yo|sup|good\\s+(?:morning|afternoon|evening|night)|happy\\s+new\\s+year|what'?s\\s+up|how'?s\\s+it\\s+going)(?:\\s+(?:there|everyone|all|mochi|pie|friend|guys))?[\\s!.?,]*$"
+
+        // Load endogenous ConativeDesireEngine active desires sorted by pull (wanting + Zeigarnik tension).
+        let activeDesires = ConativeDesireEngine.load(from: payload).activeDesires().sorted {
+            let sa = (0.60 * $0.wanting + 0.40 * $0.zeigarnikTension) * (1.0 - 0.60 * $0.boredom) * (1.0 - 0.65 * $0.refractory)
+            let sb = (0.60 * $1.wanting + 0.40 * $1.zeigarnikTension) * (1.0 - 0.60 * $1.boredom) * (1.0 - 0.65 * $1.refractory)
+            if abs(sa - sb) > 1e-12 { return sa > sb }
+            return $0.desireID < $1.desireID
+        }
+        let desireAnchors: [(weight: Double, unit: [Double])] = activeDesires.prefix(4).compactMap { d in
+            let w = max(0.0, (0.60 * d.wanting + 0.40 * d.zeigarnikTension) * (1.0 - 0.60 * d.boredom) * (1.0 - 0.65 * d.refractory))
+            guard w > 1e-6, let u = TasteField.unitVec(d.anchorEmb) else { return nil }
+            let bonus = (d.status == "obsessing") ? 1.25 : 1.0
+            return (w * bonus, u)
+        }
 
         var candidates: [String] = []
         // 1. Recent user turns (skip assistant echoes and casual banter).
@@ -481,8 +511,19 @@ public enum LivingMind {
                 if let txt = n["text"] as? String, !txt.isEmpty { candidates.append(txt) }
             }
         }
+        // 6. Recent grounded study/REM stream items (never idle_log/wander to avoid self-echo).
+        if let stream = payload["autobiographical_stream"] as? [[String: Any]] {
+            for row in stream.reversed().prefix(40) {
+                let src = ((row["source"] as? String) ?? "").lowercased()
+                guard src == "study_log" || src == "rsi_log" else { continue }
+                if ((row["speaker"] as? String) ?? "") == "sleep_consolidate" { continue }
+                let txt = ((row["text"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !txt.isEmpty { candidates.append(txt) }
+            }
+        }
 
-        for raw in candidates {
+        var viable: [(order: Int, affinity: Double, query: String)] = []
+        for (idx, raw) in candidates.enumerated() {
             let cleaned = Sanitizer.stripStageActions(raw).text
                 .replacingOccurrences(of: "https?://\\S+", with: " ", options: .regularExpression)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -512,7 +553,36 @@ public enum LivingMind {
             let queryToks = contentTokens(query, limit: 8)
             guard queryToks.count >= 3 else { continue }
             if seenTokenSets.contains(where: { jaccard(queryToks, $0) >= 0.55 }) { continue }
-            return query
+
+            var bestAffinity = 0.0
+            if !desireAnchors.isEmpty {
+                var embCache: [Int: [Double]] = [:]
+                for da in desireAnchors {
+                    let dim = da.unit.count
+                    let candEmb: [Double]?
+                    if let cached = embCache[dim] {
+                        candEmb = cached
+                    } else if let built = TasteField.unitVec(hashUnitEmbedding(cleaned, dim: dim)) {
+                        embCache[dim] = built
+                        candEmb = built
+                    } else {
+                        candEmb = nil
+                    }
+                    if let ce = candEmb, let sim = TasteField.cosSim(ce, da.unit), sim > 0.0 {
+                        bestAffinity = max(bestAffinity, da.weight * sim)
+                    }
+                }
+            }
+            viable.append((idx, bestAffinity, query))
+        }
+        if !viable.isEmpty {
+            if !desireAnchors.isEmpty {
+                viable.sort { a, b in
+                    if abs(a.affinity - b.affinity) > 1e-9 { return a.affinity > b.affinity }
+                    return a.order < b.order
+                }
+            }
+            return viable[0].query
         }
 
         guard allowSeedFallback else { return nil }
@@ -2744,7 +2814,7 @@ public enum LivingMind {
             if !cleanReply.isEmpty {
                 let rIdx = (turnIdx != nil && !cleanUser.isEmpty) ? (turnIdx! + 1) : turnIdx
                 let rSpeaker = replySpeaker ?? (source == "chat" ? "mochi" : source)
-                let conciseThought = String(thoughtText.split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(2_000))
+                let conciseThought = String(thoughtText.split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(600))
                 MemoryStore.appendStreamEntry(
                     source: source,
                     text: replyText,
@@ -3305,6 +3375,39 @@ public enum LivingMind {
                 "last_replayed_count": replayed.count,
             ]
             _ = writeField(fAfter, into: &payload, sleepMeta: meta, queueEntry: capturePayload, now: now)
+
+            var receiptParts: [String] = [
+                "Sleep consolidation: replayed \(replayed.count) memories, \(revsAdded) belief revision(s) added (\(echoRevisionsBlocked) echo blocked)."
+            ]
+            if !topThemes.isEmpty {
+                receiptParts.append("Themes: \(topThemes.joined(separator: ", ")).")
+            }
+            if remOK && !dreamText.isEmpty {
+                receiptParts.append("REM insight: \(excerpt(dreamText, limit: 240))")
+            }
+            receiptParts.append(String(format: "ADO %.2f->%.2f.", fBefore.ado, fAfter.ado))
+            let titansConsolidated = (titansSleepMeta["consolidated_count"] as? Int) ?? 0
+            let sleepgateSuperseded = (sleepgateRes["superseded_count"] as? Int) ?? 0
+            let receiptThought = String(
+                format: "avg_synaptic_tag=%.3f rem_ok=%@ titans_consolidated=%d sleepgate_superseded=%d",
+                avgTag,
+                remOK ? "true" : "false",
+                titansConsolidated,
+                sleepgateSuperseded
+            )
+            MemoryStore.appendStreamEntry(
+                source: "study_log",
+                text: receiptParts.joined(separator: " "),
+                speaker: "sleep_consolidate",
+                thought: receiptThought,
+                ts: stamp,
+                valence: remOK ? 0.12 : 0.02,
+                salience: max(0.55, min(0.95, 0.55 + avgTag * 0.35)),
+                tags: "study_log,sleep_compress",
+                synapticTag: avgTag > 0.0 ? avgTag : 0.45,
+                affectVec: fAfter.toDict(),
+                into: &payload
+            )
         }
 
         return [
@@ -4830,6 +4933,7 @@ public struct DesireTrace: Codable, Equatable, Sendable {
         case desireID = "desire_id"
         case origin
         case status
+        case anchorDim = "anchor_dim"
         case anchorEmb = "anchor_emb"
         case wanting
         case liking
@@ -4928,6 +5032,28 @@ public struct DesireTrace: Codable, Equatable, Sendable {
         self.errFast = try c.decodeIfPresent(Double.self, forKey: .errFast) ?? ep
         self.errSlow = try c.decodeIfPresent(Double.self, forKey: .errSlow) ?? ep
         self.lpEMA = try c.decodeIfPresent(Double.self, forKey: .lpEMA) ?? 0.0
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(desireID, forKey: .desireID)
+        try c.encode(origin, forKey: .origin)
+        try c.encode(status, forKey: .status)
+        try c.encode(anchorEmb.count, forKey: .anchorDim)
+        try c.encode(anchorEmb, forKey: .anchorEmb)
+        try c.encode(wanting, forKey: .wanting)
+        try c.encode(liking, forKey: .liking)
+        try c.encode(zeigarnikTension, forKey: .zeigarnikTension)
+        try c.encode(compressionProgressEMA, forKey: .compressionProgressEMA)
+        try c.encode(bornTs, forKey: .bornTs)
+        try c.encode(lastTouchTs, forKey: .lastTouchTs)
+        try c.encode(unresolvedHours, forKey: .unresolvedHours)
+        try c.encode(attempts, forKey: .attempts)
+        try c.encode(deadEndCount, forKey: .deadEndCount)
+        try c.encode(successCount, forKey: .successCount)
+        try c.encode(idleHours, forKey: .idleHours)
+        try c.encode(uncertainty, forKey: .uncertainty)
+        // boredom, refractory, streak, err_prev, err_fast, err_slow, lp_ema live exclusively in root meta[desire_id].
     }
 }
 
@@ -5226,13 +5352,16 @@ public struct ConativeDesireState: Codable, Equatable, Sendable {
         }
         self.desires = parsedDesires
 
+        let hasTasteLikesKey = c.contains(.tasteLikes)
+        let hasTasteAversionsKey = c.contains(.tasteAversions)
         let desktopLikes = (try? c.decode([LossyDecodable<TastePrototype>].self, forKey: .tasteLikes))?.compactMap { $0.value }
         let desktopAversions = (try? c.decode([LossyDecodable<TastePrototype>].self, forKey: .tasteAversions))?.compactMap { $0.value }
-        let hasDesktopTaste = !(desktopLikes?.isEmpty ?? true) || !(desktopAversions?.isEmpty ?? true)
-        if hasDesktopTaste {
+        if desktopLikes != nil || desktopAversions != nil {
             self.taste = TasteField(likes: desktopLikes ?? [], aversions: desktopAversions ?? [])
+        } else if hasTasteLikesKey || hasTasteAversionsKey {
+            self.taste = TasteField(likes: [], aversions: [])
         } else {
-            self.taste = (try? c.decode(TasteField.self, forKey: .taste)) ?? TasteField(likes: desktopLikes ?? [], aversions: desktopAversions ?? [])
+            self.taste = (try? c.decode(TasteField.self, forKey: .taste)) ?? TasteField()
         }
         self.vTaste = (try? c.decode([Double].self, forKey: .vTaste)) ?? []
         let rawMaxActive = (try? c.decode(Int.self, forKey: .maxActive)) ?? LivingMind.maxActiveDesires
@@ -5270,7 +5399,6 @@ public struct ConativeDesireState: Codable, Equatable, Sendable {
         try c.encode(seq, forKey: .seq)
         try c.encode(remCycleIdx, forKey: .remCycleIdx)
         try c.encode(lastUpdateTs, forKey: .lastUpdateTs)
-        try c.encode(lastAttendedID, forKey: .lastAttendedID)
     }
 }
 

@@ -1136,11 +1136,91 @@ static void test_q4_ep2_gpu_and_wire_smoke(const std::string & fix_dir) {
     mochi_ep2_clear_secret();
     require_or_fail(mochi_ep2_is_connected() == 0 && mochi_ep2_has_loaded_pack() == 0,
                     "test7 stop did not clean state");
+
+    // 7d: Heat-sorted (non-(layer,expert_id) file_off) pack positive, -EBUSY guard, and negative SHA/gap checks.
+    const std::string heat_dir = "/tmp/q4_ep2_heat_pack";
+    (void)mkdir(heat_dir.c_str(), 0755);
+    std::vector<MochiQ4EPPinRec> hrecs = recs; // strictly sorted by (layer, expert_id)
+    std::vector<uint8_t> hpack_bytes[2];
+    MochiQ4EPPackDesc hpdescs[2]{};
+    std::vector<size_t> pidx_all[2];
+    for (int p = 0; p < 2; ++p) {
+        auto & pidx = pidx_all[p];
+        for (size_t i = 0; i < hrecs.size(); ++i) {
+            if (hrecs[i].pack_id == static_cast<uint16_t>(p)) pidx.push_back(i);
+        }
+        require_or_fail(pidx.size() >= 2u, "test7d heat pack needs >=2 records");
+        std::reverse(pidx.begin(), pidx.end()); // file_off order opposite to (layer, expert_id)
+        CC_SHA256_CTX hctx;
+        CC_SHA256_Init(&hctx);
+        for (size_t i : pidx) {
+            const uint64_t foff = static_cast<uint64_t>(hpack_bytes[p].size());
+            const auto & eb = exp_raw[static_cast<size_t>(hrecs[i].layer) * E + hrecs[i].expert_id];
+            hrecs[i].file_off = foff;
+            hpack_bytes[p].insert(hpack_bytes[p].end(), eb.begin(), eb.end());
+            CC_SHA256_Update(&hctx, eb.data(), static_cast<CC_LONG>(eb.size()));
+        }
+        hpdescs[p].file_size = static_cast<uint64_t>(hpack_bytes[p].size());
+        hpdescs[p].n_records = static_cast<uint64_t>(pidx.size());
+        CC_SHA256_Final(hpdescs[p].sha256, &hctx);
+        const std::string ppath = heat_dir + "/q4ep_pack_" + std::to_string(p) + ".bin";
+        const int fd = open(ppath.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        require_or_fail(fd >= 0 && e2e_write_all_fd(fd, hpack_bytes[p].data(), hpack_bytes[p].size()), "test7d write heat pack failed");
+        close(fd);
+    }
+    const std::string hmpath = heat_dir + "/q4ep_manifest.bin";
+    auto write_hmanifest = [&](const std::vector<MochiQ4EPPinRec> & mr, const MochiQ4EPPackDesc * mp) {
+        std::vector<uint8_t> htbl;
+        htbl.insert(htbl.end(), reinterpret_cast<const uint8_t *>(ldescs),
+                    reinterpret_cast<const uint8_t *>(ldescs) + sizeof(ldescs));
+        htbl.insert(htbl.end(), reinterpret_cast<const uint8_t *>(mr.data()),
+                    reinterpret_cast<const uint8_t *>(mr.data()) + mr.size() * sizeof(MochiQ4EPPinRec));
+        htbl.insert(htbl.end(), reinterpret_cast<const uint8_t *>(mp),
+                    reinterpret_cast<const uint8_t *>(mp) + sizeof(MochiQ4EPPackDesc) * 2u);
+        MochiQ4EPManifestHdr hmh = mh;
+        CC_SHA256(htbl.data(), static_cast<CC_LONG>(htbl.size()), hmh.hdr_table_sha256);
+        const int fd = open(hmpath.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        require_or_fail(fd >= 0 && e2e_write_all_fd(fd, &hmh, sizeof(hmh)) &&
+                        e2e_write_all_fd(fd, htbl.data(), htbl.size()), "test7d write heat manifest failed");
+        close(fd);
+    };
+    write_hmanifest(hrecs, hpdescs);
+    require_or_fail(mochi_ep2_load_q4_pack(heat_dir.c_str(), 1) == 0 && mochi_ep2_has_loaded_pack() == 1,
+                    "test7d heat-sorted pack failed verify_sha=1");
+    require_or_fail(mochi_ep2_load_q4_pack(heat_dir.c_str(), 1) == -EBUSY && mochi_ep2_has_loaded_pack() == 1,
+                    "test7d double load did not return -EBUSY");
+    mochi_ep2_unload_q4_pack();
+    // Negative 1: 1-byte flip in packs[0].sha256 must fail closed with -EINVAL.
+    MochiQ4EPPackDesc bad_pd[2] = { hpdescs[0], hpdescs[1] };
+    bad_pd[0].sha256[0] ^= 0x01u;
+    write_hmanifest(hrecs, bad_pd);
+    require_or_fail(mochi_ep2_load_q4_pack(heat_dir.c_str(), 1) == -EINVAL && mochi_ep2_has_loaded_pack() == 0,
+                    "test7d tampered pack sha did not return -EINVAL");
+    // Negative 2: 1-record file_off gap (passes validate_q4ep_buffer) must fail closed with -EINVAL.
+    std::vector<MochiQ4EPPinRec> gap_recs = hrecs;
+    MochiQ4EPPackDesc gap_pd[2] = { hpdescs[0], hpdescs[1] };
+    gap_recs[pidx_all[0].back()].file_off += static_cast<uint64_t>(fileStride);
+    gap_pd[0].file_size += static_cast<uint64_t>(fileStride);
+    {
+        std::vector<uint8_t> pad(fileStride, 0u);
+        hpack_bytes[0].insert(hpack_bytes[0].end(), pad.begin(), pad.end());
+        const int fd = open((heat_dir + "/q4ep_pack_0.bin").c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        require_or_fail(fd >= 0 && e2e_write_all_fd(fd, hpack_bytes[0].data(), hpack_bytes[0].size()), "test7d write gap pack failed");
+        close(fd);
+    }
+    write_hmanifest(gap_recs, gap_pd);
+    require_or_fail(mochi_ep2_load_q4_pack(heat_dir.c_str(), 1) == -EINVAL && mochi_ep2_has_loaded_pack() == 0,
+                    "test7d gapped pack did not return -EINVAL");
+    (void)unlink(hmpath.c_str());
+    (void)unlink((heat_dir + "/q4ep_pack_0.bin").c_str());
+    (void)unlink((heat_dir + "/q4ep_pack_1.bin").c_str());
+    (void)rmdir(heat_dir.c_str());
+
     (void)unlink((pack_dir + "/q4ep_manifest.bin").c_str());
     (void)unlink((pack_dir + "/q4ep_pack_0.bin").c_str());
     (void)unlink((pack_dir + "/q4ep_pack_1.bin").c_str());
     (void)rmdir(pack_dir.c_str());
-    std::fprintf(stderr, "test7 ep2_gpu_parity_ok=1 ep2_wire_smoke_ok=1 ep2_frag_dedup_ok=1 ep2_codecs_ok=1\n");
+    std::fprintf(stderr, "test7 ep2_gpu_parity_ok=1 ep2_wire_smoke_ok=1 ep2_frag_dedup_ok=1 ep2_codecs_ok=1 ep2_heat_sha_ok=1\n");
 }
 
 int main(int argc, char ** argv) {

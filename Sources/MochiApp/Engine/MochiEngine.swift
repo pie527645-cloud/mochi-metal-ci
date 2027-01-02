@@ -150,7 +150,6 @@ public final class MochiEngine: @unchecked Sendable {
     }
     // Un-itemized legacy Qwen4 floor (commit b23d30c); [DEVICE CAPTURE REQUIRED] for itemized breakdown.
     private static let qwen4LegacyReserveMiB = 3050
-    private static let qwen4LegacyMinSafeAvailMiB = 256 // pending device verification; do not stack with legacy -256
 
     public static func isMiniCPM5Model(path: String) -> Bool {
         let low = path.lowercased()
@@ -765,7 +764,8 @@ public final class MochiEngine: @unchecked Sendable {
         if miniCPM5Active {
             guard requested > 0 else { return 0 }
             let singleReserve = miniCPM5NonCacheReserveMiB(ctx: ctx, kvMode: kvMode, implicitCausalMaskless: implicitCausalMaskless)
-            let maxSafe = max(0, min(miniCPM5MaxExpertCacheMiB, headroomMB - miniCPM5NonRoutedMiB - singleReserve - miniCPM5MinSafeAvailMiB))
+            let requiredFloorMB = miniCPM5NonRoutedMiB + singleReserve + miniCPM5MinSafeAvailMiB
+            let maxSafe = max(0, min(miniCPM5MaxExpertCacheMiB, headroomMB - requiredFloorMB))
             return min(requested, maxSafe)
         }
         return clampedExpertCacheMB(requested: requested, currentFootprintBytes: snap.now, availableBytes: snap.available, miniCPM5Active: false)
@@ -819,7 +819,8 @@ public final class MochiEngine: @unchecked Sendable {
         }
         if miniCPM5Active {
             guard requested > 0 else { return 0 }
-            let maxSafe = max(0, min(miniCPM5MaxExpertCacheMiB, headroomMB - miniCPM5NonRoutedMiB - miniCPM5NonCacheReserveMiB - miniCPM5MinSafeAvailMiB))
+            let requiredFloorMB = miniCPM5NonRoutedMiB + miniCPM5NonCacheReserveMiB + miniCPM5MinSafeAvailMiB
+            let maxSafe = max(0, min(miniCPM5MaxExpertCacheMiB, headroomMB - requiredFloorMB))
             return min(requested, maxSafe)
         }
         if ds41Active {
@@ -854,11 +855,12 @@ public final class MochiEngine: @unchecked Sendable {
         }
         // availMB is already net of baseline 85 MiB app overhead; include miniCPM5NonRoutedMiB once.
         let postAppReserveMB = miniCPM5Active ? (miniCPM5NonRoutedMiB + (miniCPM5NonCacheReserveMiB - 85)) : (qwen4LegacyReserveMiB - 85)
-        let minSafeMB = miniCPM5Active ? miniCPM5MinSafeAvailMiB : qwen4LegacyMinSafeAvailMiB
+        let minSafeMB = miniCPM5Active ? miniCPM5MinSafeAvailMiB : 0
+        let requiredPostAppMB = postAppReserveMB + minSafeMB
         let capMB = miniCPM5Active ? miniCPM5MaxExpertCacheMiB : 3584
-        if availMB > postAppReserveMB + minSafeMB {
+        if availMB > requiredPostAppMB {
             let floorMB = miniCPM5Active ? 512 : 1536
-            return max(floorMB, min(capMB, availMB - postAppReserveMB - minSafeMB))
+            return max(floorMB, min(capMB, availMB - requiredPostAppMB))
         }
         if miniCPM5Active { return totalRAM >= 10_000_000_000 ? miniCPM5MaxExpertCacheMiB : 1536 }
         return totalRAM >= 10_000_000_000 ? 3584 : 1536

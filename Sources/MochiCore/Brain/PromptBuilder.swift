@@ -89,7 +89,7 @@ public enum PromptBuilder {
         - eval_math(expression): Exact sandboxed JavaScript math, statistics, and equation solver.
         - run_js(code, files): Isolated sandboxed JavaScript runner for multi-line scripts and calculations.
         - recall_memories(query) / remember_note(note) / manage_memory(action, kind, id, query, text, reason) / diary(action, date, entry) / learn_fact(subject, relation, object): Vault memory and diary continuity.
-        - self_state(action, field, value, index, old_value) / track_projects(name, status, next_step, note): Living self-state and project tracking.
+        - self_state(action, field, value, index, old_value) / track_projects(name, status, next_step, note): Living self-state (inspect/add/replace/remove/dedup/set_style/set_appearance with 1-based #1..N indices) and project tracking.
         - search_knowledge(query) / read_knowledge(archive, path, offset): Offline ZIM archive lookup.
         - web_search(query) / read_webpage(url): Optional online lookup when enabled and online.
         """
@@ -136,7 +136,8 @@ public enum PromptBuilder {
         foldedDigest: String? = nil,
         photoContext: String? = nil,
         actionLog: String? = nil,
-        deepReasoning: Bool = false
+        deepReasoning: Bool = false,
+        includeClock: Bool = true
     ) -> String {
         var sections: [String] = []
 
@@ -147,35 +148,43 @@ public enum PromptBuilder {
         sections.append(message)
 
         var tailLines: [String] = []
-        let dateStr: String
-        if let ds = currentDateString, !ds.isEmpty {
-            dateStr = ds
-        } else {
-            let fmt = DateFormatter()
-            fmt.dateFormat = "EEEE, yyyy-MM-dd"
-            dateStr = fmt.string(from: Date())
+        if includeClock {
+            let dateStr: String
+            if let ds = currentDateString, !ds.isEmpty {
+                dateStr = ds
+            } else {
+                let fmt = DateFormatter()
+                fmt.dateFormat = "EEEE, yyyy-MM-dd"
+                dateStr = fmt.string(from: Date())
+            }
+            let timeStr: String
+            if let ts = currentTimeString, !ts.isEmpty {
+                timeStr = ts
+            } else {
+                let tf = DateFormatter()
+                tf.dateFormat = "HH:mm"
+                timeStr = tf.string(from: Date())
+            }
+            tailLines.append("Current clock: \(dateStr) \(timeStr)")
         }
-        let timeStr: String
-        if let ts = currentTimeString, !ts.isEmpty {
-            timeStr = ts
-        } else {
-            let tf = DateFormatter()
-            tf.dateFormat = "HH:mm"
-            timeStr = tf.string(from: Date())
-        }
-        tailLines.append("Current clock: \(dateStr) \(timeStr)")
 
         if !characterGrowth.appearance.isEmpty {
-            tailLines.append("Current look (editable via self_state): \(characterGrowth.appearance)")
+            tailLines.append("Current look (editable via self_state): \(String(characterGrowth.appearance.prefix(400)))")
         }
         if !characterGrowth.evolvingTraits.isEmpty {
-            tailLines.append("Current traits (editable via self_state): \(characterGrowth.evolvingTraits.joined(separator: ", "))")
+            let cappedTraits = characterGrowth.evolvingTraits.suffix(12)
+            tailLines.append("Current traits (editable via self_state): \(cappedTraits.joined(separator: ", "))")
         }
         if !characterGrowth.selfStyleNote.isEmpty {
-            tailLines.append("Your own style note: \(characterGrowth.selfStyleNote)")
+            tailLines.append("Your own style note: \(String(characterGrowth.selfStyleNote.prefix(400)))")
         }
         if !characterGrowth.formedOpinions.isEmpty {
-            tailLines.append("Opinions you've formed: \(characterGrowth.formedOpinions.joined(separator: "; "))")
+            let totalOpinions = characterGrowth.formedOpinions.count
+            let startIdx = max(0, totalOpinions - 4)
+            let formattedOpinions = characterGrowth.formedOpinions.suffix(4).enumerated().map { off, op in
+                "[#\(startIdx + off + 1)] \(op)"
+            }
+            tailLines.append("Opinions you've formed: \(formattedOpinions.joined(separator: "; "))")
         }
         if let log = actionLog, !log.isEmpty {
             tailLines.append("Completed actions this turn: \(log)")
@@ -195,9 +204,28 @@ public enum PromptBuilder {
         if let gw = globalWorkspaceBlock?.trimmingCharacters(in: .whitespacesAndNewlines), !gw.isEmpty {
             tailLines.append(String(gw.prefix(900)))
         } else if !associativeRecall.isEmpty {
-            tailLines.append("Earlier context (do not announce source):")
-            for hit in associativeRecall {
-                tailLines.append("- [\(hit.source)] \(String(hit.text.prefix(220)))")
+            let memKeys = Set(memoryHits.map { MemoryStore.normalizedKey($0.text) })
+            let memTokenSets = memoryHits.map { MemoryStore.tokenize($0.text) }.filter { !$0.isEmpty }
+            let dedupedAssoc = associativeRecall.filter { hit in
+                let key = MemoryStore.normalizedKey(hit.text)
+                guard !key.isEmpty, !memKeys.contains(key) else { return false }
+                let toks = MemoryStore.tokenize(hit.text)
+                if !toks.isEmpty {
+                    for mt in memTokenSets {
+                        let inter = Double(toks.intersection(mt).count)
+                        let union = Double(toks.union(mt).count)
+                        if union > 0.0 && (inter / union) >= 0.55 {
+                            return false
+                        }
+                    }
+                }
+                return true
+            }
+            if !dedupedAssoc.isEmpty {
+                tailLines.append("Earlier context (do not announce source):")
+                for hit in dedupedAssoc {
+                    tailLines.append("- [\(hit.source)] \(String(hit.text.prefix(220)))")
+                }
             }
         }
 

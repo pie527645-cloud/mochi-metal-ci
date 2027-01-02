@@ -195,11 +195,11 @@ public final class PCBridgeServer: ObservableObject {
     }
 
     @discardableResult
-    public func setEnabledAsync(_ enabled: Bool, packDirectory: URL?) async -> Bool {
+    public func setEnabledAsync(_ enabled: Bool, packDirectory: URL?, allowLAN: Bool? = nil) async -> Bool {
         isEnabled = enabled
         if enabled {
             let expectedEpoch = workerEpoch &+ 1
-            let ok = await startEP2WorkerAsync(packDirectory: packDirectory)
+            let ok = await startEP2WorkerAsync(packDirectory: packDirectory, allowLAN: allowLAN)
             guard workerEpoch == expectedEpoch else {
                 return false
             }

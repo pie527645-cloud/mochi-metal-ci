@@ -1814,7 +1814,11 @@ MochiDS4Session *ds4_open(
         // Default 4 x 1 MiB = 4 MiB staging fallback ring; aligned slices bypass it via zero-copy newBufferWithBytesNoCopy.
         auto parse_u32_env = [](const char * name, uint32_t def) -> uint32_t {
             const char * v = std::getenv(name);
-            if (!v || v[0] == '\0') return def;
+            if (!v) return def;
+            while (*v == ' ' || *v == '\t' || *v == '\r' || *v == '\n' || *v == '\v' || *v == '\f') {
+                ++v;
+            }
+            if (*v == '\0' || *v == '-') return def;
             char * endp = nullptr;
             errno = 0;
             const unsigned long p = std::strtoul(v, &endp, 10);
@@ -1825,7 +1829,7 @@ MochiDS4Session *ds4_open(
         const uint32_t rr = parse_u32_env("MOCHI_MTLIO_RESERVE_SLOTS", 2U);
         const uint32_t sk = parse_u32_env("MOCHI_MTLIO_SLOT_KIB", 1024U);
         const size_t sb = (sk <= (UINT32_MAX / 1024U)) ? (static_cast<size_t>(sk) * 1024U) : 0U;
-        if (mochi_mtlio_configure_ring_ex(rd, rr, sb) != 0) {
+        if (mochi_mtlio_configure_ring_ex(rd, rr, sb) == -1) {
             (void)mochi_mtlio_configure_ring_ex(4U, 2U, 1024U * 1024U); // fail closed
         }
         uint32_t eff_rd = 4U, eff_rr = 2U;

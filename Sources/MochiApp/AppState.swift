@@ -93,6 +93,18 @@ public final class AppState: ObservableObject {
             }
         }
     }
+    @Published public var ep2AllowLAN: Bool {
+        didSet {
+            UserDefaults.standard.set(ep2AllowLAN, forKey: "mochi.ep2.allowlan")
+            guard oldValue != ep2AllowLAN else { return }
+            pcBridge.setEP2AllowLAN(ep2AllowLAN)
+            if isUnlocked && pcBridgeEnabled && currentScenePhase == .active {
+                Task { @MainActor [weak self] in
+                    await self?.applyPCBridgeEnabled(true, restartWorker: true)
+                }
+            }
+        }
+    }
     @Published public var expertCacheMB: Int {
         didSet {
             UserDefaults.standard.set(expertCacheMB, forKey: "mochi.cache.mb")
@@ -151,6 +163,8 @@ public final class AppState: ObservableObject {
     private var lastVaultDiskSignature: VaultDiskSignature?
     private var injectedGrowthConvID: String?
     private var injectedGrowthSnap: CharacterGrowth?
+    private var injectedClockConvID: String?
+    private var injectedClockDayKey: String?
     private var currentScenePhase: ScenePhase = .active
     private var idleTask: Task<Void, Never>?
     private var act247 = ACT247Controller()
@@ -199,11 +213,13 @@ public final class AppState: ObservableObject {
         self.voiceReplyEnabled = UserDefaults.standard.object(forKey: "mochi.voice.reply") as? Bool ?? false
         self.webSearchEnabled = UserDefaults.standard.object(forKey: "mochi.web.enabled") as? Bool ?? false
         self.pcBridgeEnabled = UserDefaults.standard.object(forKey: "mochi.pcbridge.enabled") as? Bool ?? false
+        self.ep2AllowLAN = UserDefaults.standard.object(forKey: "mochi.ep2.allowlan") as? Bool ?? false
         self.expertCacheMB = UserDefaults.standard.object(forKey: "mochi.cache.mb") as? Int ?? MochiEngine.defaultExpertCacheMB(qwen4Active: true)
         let savedVar = UserDefaults.standard.string(forKey: "mochi.model.variant") ?? ModelVariant.heretic.rawValue
         self.selectedVariant = ModelVariant(rawValue: savedVar) ?? .heretic
         self.activeModelFolder = UserDefaults.standard.string(forKey: "mochi.active.model.folder") ?? ""
         self.faceIDEnabled = UserDefaults.standard.object(forKey: "mochi.faceid.enabled") as? Bool ?? false
+        self.pcBridge.setEP2AllowLAN(self.ep2AllowLAN)
 
         restoreExternalFolderBookmark()
         refreshVaultAndStorageState()
@@ -866,7 +882,7 @@ public final class AppState: ObservableObject {
         refreshVaultAndStorageState()
     }
 
-    private func applyPCBridgeEnabled(_ enabled: Bool) async {
+    private func applyPCBridgeEnabled(_ enabled: Bool, restartWorker: Bool = false) async {
         pcBridgeEpoch &+= 1
         let myEpoch = pcBridgeEpoch
         if !enabled {
@@ -884,10 +900,13 @@ public final class AppState: ObservableObject {
         cacheNeedsReload = false
         await engine.unload()
         guard isUnlocked, currentScenePhase == .active, pcBridgeEpoch == myEpoch, pcBridgeEnabled else { return }
+        if restartWorker {
+            pcBridge.stopEP2Worker(clearSecret: false)
+        }
         let packDir = modelsRootURL.appendingPathComponent("q4ep_pack", isDirectory: true)
         let manifestURL = packDir.appendingPathComponent("q4ep_manifest.bin")
         let targetPack: URL? = FileManager.default.fileExists(atPath: manifestURL.path) ? packDir : nil
-        let ok = await pcBridge.setEnabledAsync(true, packDirectory: targetPack)
+        let ok = await pcBridge.setEnabledAsync(true, packDirectory: targetPack, allowLAN: ep2AllowLAN)
         if !ok && pcBridgeEpoch == myEpoch {
             modelError = pcBridge.lastBridgeEvent.isEmpty ? "Unable to start paired PC worker." : pcBridge.lastBridgeEvent
         }
@@ -917,6 +936,10 @@ public final class AppState: ObservableObject {
         pcBridge.stop()
         inMemoryPassphrase = nil
         lastVaultDiskSignature = nil
+        injectedGrowthConvID = nil
+        injectedGrowthSnap = nil
+        injectedClockConvID = nil
+        injectedClockDayKey = nil
         payload = MochiVault.defaultPayload()
         streamingReply = ""
         streamingThought = ""
@@ -1094,6 +1117,7 @@ public final class AppState: ObservableObject {
         let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !isGenerating, !isSendingMessage, isUnlocked else { return }
         let startEpoch = vaultEpoch
+        let turnStartedAt = Date()
         isSendingMessage = true
         defer { isSendingMessage = false }
 
@@ -1267,10 +1291,12 @@ public final class AppState: ObservableObject {
         var forceFinalNoTools = false
 
         var currentRole = "user"
+        let curDateKey = MemoryStore.todayDateKey()
+        let includeClock = !isBanter && (didReset || priorMessages.isEmpty || injectedClockConvID != targetConvID || injectedClockDayKey != curDateKey || isDeepTurn)
         let effSomaticTail = isBanter ? "" : somaticTail
         let effWorkspaceBlock = isBanter ? "" : workspaceBlock
         var currentTurnPrompt: String
-        if !needGrowth && memHits.isEmpty && effWorkspaceBlock.isEmpty && effSomaticTail.isEmpty && digestForTurn == nil && photoSnap == nil && !isDeepTurn {
+        if !needGrowth && !includeClock && memHits.isEmpty && effWorkspaceBlock.isEmpty && effSomaticTail.isEmpty && digestForTurn == nil && photoSnap == nil && !isDeepTurn {
             currentTurnPrompt = trimmed
         } else {
             currentTurnPrompt = PromptBuilder.composeUserTurn(
@@ -1282,7 +1308,8 @@ public final class AppState: ObservableObject {
                 globalWorkspaceBlock: effWorkspaceBlock,
                 foldedDigest: digestForTurn,
                 photoContext: photoSnap,
-                deepReasoning: isDeepTurn
+                deepReasoning: isDeepTurn,
+                includeClock: includeClock
             )
         }
 
@@ -1451,15 +1478,16 @@ public final class AppState: ObservableObject {
                 let actionSummary = turnActionLog.isEmpty ? nil : turnActionLog.joined(separator: "; ")
                 let rebuiltBase = PromptBuilder.composeUserTurn(
                     trimmed,
-                    characterGrowth: growth,
+                    characterGrowth: turnGrowth,
                     memoryHits: memHits,
                     associativeRecall: assocHits,
-                    somaticLine: somaticTail,
-                    globalWorkspaceBlock: workspaceBlock,
+                    somaticLine: effSomaticTail,
+                    globalWorkspaceBlock: effWorkspaceBlock,
                     foldedDigest: tight.summary,
                     photoContext: photoSnap,
                     actionLog: actionSummary,
-                    deepReasoning: isDeepTurn
+                    deepReasoning: isDeepTurn,
+                    includeClock: includeClock
                 )
                 currentRole = "user"
                 currentTurnPrompt = (round == 0) ? rebuiltBase : (rebuiltBase + "\n\n" + currentTurnPrompt)
@@ -1716,12 +1744,14 @@ public final class AppState: ObservableObject {
         }
 
         if !accumulatedVisible.isEmpty || !combinedThought.isEmpty {
+            let turnDurationS = max(0.1, (Date().timeIntervalSince(turnStartedAt) * 100.0).rounded() / 100.0)
             let assistantMsg = ChatMessage(
                 role: "assistant",
                 text: accumulatedVisible.isEmpty ? "(stopped)" : accumulatedVisible,
                 thought: combinedThought,
                 workSteps: collectedToolSteps,
-                motionHTML: finalMotion
+                motionHTML: finalMotion,
+                workDurationS: turnDurationS
             )
             var saveConv = conversations.first(where: { $0.id == targetConvID }) ?? conv
             saveConv.messages.append(assistantMsg)
@@ -1746,6 +1776,10 @@ public final class AppState: ObservableObject {
                 engine.markSynced(convID: targetConvID, lastMessageID: assistantMsg.id)
                 injectedGrowthConvID = targetConvID
                 injectedGrowthSnap = MemoryStore.characterGrowth(from: payload)
+                injectedClockConvID = targetConvID
+                if includeClock {
+                    injectedClockDayKey = curDateKey
+                }
             }
         } else {
             scheduleVaultSave()
@@ -1972,29 +2006,42 @@ public final class AppState: ObservableObject {
             _ = maybeRunBiologicalSleepIfDue(host: effHost)
 
         case "DMN_INNER_DRIFT":
-            guard let topic = LivingMind.pickCuriosityTopic(in: payload, recentMessages: activeConversation.messages, allowSeedFallback: true) else {
+            let allowSeed = !LivingMind.hasActiveDesiresOrProjects(in: payload)
+            guard let topic = LivingMind.pickCuriosityTopic(in: payload, recentMessages: activeConversation.messages, allowSeedFallback: allowSeed) else {
                 act247 = prevACT
                 if replied { userRepliedSinceLastIdle = true }
                 return
             }
-            let related = MemoryStore.searchMemories(query: topic, in: payload, limit: 2)
-                .map { String($0.text.prefix(100)) }
+            let relatedHits = MemoryStore.searchMemories(query: topic, in: payload, limit: 3)
+            let related = relatedHits
+                .map { "[\($0.source)] \(String($0.text.prefix(120)))" }
                 .joined(separator: " | ")
+            let topScore = relatedHits.first?.score ?? 0.0
+            let driftNovelty = max(0.20, min(0.95, 1.0 - min(0.80, topScore * 0.40)))
+            let driftTag = LivingMind.computeSynapticTag(affectMag: abs(field.valenceEMA), novelty: driftNovelty)
+            let driftReflection = related.isEmpty
+                ? "Open curiosity thread queued for deeper lookup: \(topic)"
+                : "Connected '\(topic)' with \(relatedHits.count) saved memory link(s): \(related)"
+            let driftThought = String(format: "dmn_links=%d novelty=%.2f", relatedHits.count, driftNovelty)
             var driftWanderings = (payload["wanderings"] as? [[String: Any]]) ?? []
             driftWanderings.append([
                 "ts": MemoryStore.nowUTCString(),
+                "day": MemoryStore.todayDateKey(),
                 "topic": topic,
+                "query": topic,
+                "sources": relatedHits.map(\.source),
                 "spoke": false,
+                "summary": driftReflection,
+                "reflection": driftReflection,
             ])
             payload["wanderings"] = Array(driftWanderings.suffix(2000))
-            let driftNote = related.isEmpty
-                ? "Inner drift noted open thread on: \(topic) (logged to memory)."
-                : "Inner drift linked '\(topic)' with saved memory: \(related)"
             MemoryStore.appendStreamEntry(
                 source: "idle_log",
-                text: driftNote,
+                text: driftReflection,
                 speaker: "mochi",
+                thought: driftThought,
                 tags: "idle_log,dmn_inner_drift",
+                synapticTag: driftTag,
                 into: &payload
             )
             scheduleVaultSave()
@@ -2005,17 +2052,20 @@ public final class AppState: ObservableObject {
                 if replied { userRepliedSinceLastIdle = true }
                 return
             }
-            guard let topic = LivingMind.pickCuriosityTopic(in: payload, recentMessages: activeConversation.messages, allowSeedFallback: true) else {
+            let allowSeed = !LivingMind.hasActiveDesiresOrProjects(in: payload)
+            guard let topic = LivingMind.pickCuriosityTopic(in: payload, recentMessages: activeConversation.messages, allowSeedFallback: allowSeed) else {
                 act247 = prevACT
                 if replied { userRepliedSinceLastIdle = true }
                 return
             }
-
+            let idleStartedAt = Date()
+            var gatheredSources: [String] = []
             var gatheredContext = ""
             if webSearchEnabled && WebFetchTool.isOnline {
                 let webRes = await WebFetchTool.searchDuckDuckGoInstant(topic)
                 if webRes.hasPrefix("<<<UNTRUSTED_DATA_WEB_SEARCH>>>") {
                     gatheredContext = webRes
+                    gatheredSources.append("web:ddg")
                 }
             }
             if gatheredContext.isEmpty && (!zeroZimSoloModeEnabled || !zimArchives.isEmpty) {
@@ -2026,6 +2076,7 @@ public final class AppState: ObservableObject {
                 if !hits.isEmpty {
                     let body = hits.map { "[\($0.archiveName) | path=\($0.path)] \($0.title): \($0.snippet)" }.joined(separator: "\n")
                     gatheredContext = "<<<UNTRUSTED_DATA_ZIM>>>\n\(Sanitizer.sanitizeUntrustedExternal(body))\n<<<END_UNTRUSTED_DATA_ZIM>>>"
+                    gatheredSources.append(contentsOf: hits.prefix(3).map { "\($0.archiveName):\($0.path)" })
                 }
             }
             if gatheredContext.isEmpty,
@@ -2038,6 +2089,11 @@ public final class AppState: ObservableObject {
                 }.value
                 if !memHits.isEmpty {
                     gatheredContext = memHits.map { "[\($0.source)] \($0.text)" }.joined(separator: "\n")
+                    var seenMemSrc: Set<String> = []
+                    for mh in memHits where seenMemSrc.insert(mh.source).inserted {
+                        gatheredSources.append(mh.source)
+                        if gatheredSources.count >= 3 { break }
+                    }
                 }
             }
 
@@ -2152,10 +2208,12 @@ public final class AppState: ObservableObject {
                 return
             }
 
+            let idleDurationS = max(0.1, (Date().timeIntervalSince(idleStartedAt) * 100.0).rounded() / 100.0)
             let assistantMsg = ChatMessage(
                 role: "assistant",
                 text: cleanReply,
-                thought: parsed.thinking
+                thought: parsed.thinking,
+                workDurationS: idleDurationS
             )
             var saveConv = conversations.first(where: { $0.id == targetConvID }) ?? activeConversation
             saveConv.messages.append(assistantMsg)
@@ -2163,19 +2221,32 @@ public final class AppState: ObservableObject {
             saveConv.updatedAt = MemoryStore.nowUTCString()
             saveConversationState(saveConv)
 
-            _ = LivingMind.afterResponse(
+            let srcTag = Array(gatheredSources.prefix(3)).joined(separator: ",")
+            let idleTags = srcTag.isEmpty ? "idle_log,wander" : "idle_log,wander,grounded"
+            let lmRes = LivingMind.afterResponse(
                 userText: "[idle wander] \(topic)",
                 replyText: cleanReply,
                 thoughtText: parsed.thinking,
                 source: "idle_log",
                 convID: saveConv.id,
                 turnIdx: asstTurnIdx,
+                tags: idleTags,
                 isIdle: true,
                 eventKind: "web_discovery",
                 host: effHost,
                 persistUserEntry: false,
                 into: &payload
             )
+            if !srcTag.isEmpty,
+               let eid = lmRes.entryIDs.last,
+               var stream = payload["autobiographical_stream"] as? [[String: Any]],
+               let sIdx = stream.lastIndex(where: { ($0["id"] as? Int) == eid }) {
+                let curText = (stream[sIdx]["text"] as? String) ?? ""
+                if !curText.contains("[src:") {
+                    stream[sIdx]["text"] = String("\(curText) [src: \(srcTag)]".prefix(16_384))
+                    payload["autobiographical_stream"] = stream
+                }
+            }
             _ = MemoryStore.manageDiary(
                 action: "append",
                 date: MemoryStore.todayDateKey(),
@@ -2185,9 +2256,13 @@ public final class AppState: ObservableObject {
             var wanderings = (payload["wanderings"] as? [[String: Any]]) ?? []
             wanderings.append([
                 "ts": MemoryStore.nowUTCString(),
+                "day": MemoryStore.todayDateKey(),
                 "topic": topic,
+                "query": topic,
+                "sources": Array(gatheredSources.prefix(4)),
                 "spoke": true,
                 "summary": String(cleanReply.prefix(400)),
+                "reflection": String(cleanReply.prefix(400)),
             ])
             if wanderings.count > 2000 {
                 wanderings = Array(wanderings.suffix(2000))
@@ -2314,6 +2389,26 @@ public final class AppState: ObservableObject {
         case "files", "list_files", "read_file", "write_file", "edit_file", "append_file", "move_file", "delete_file", "search_files":
             return await executeFileTool(toolName: name, call: call)
 
+        case "remove_opinion":
+            let value = firstArg(call, keys: ["opinion", "value", "text", "match", "query"], allowSingleFallback: true)
+            let idxStr = firstArg(call, keys: ["index", "idx"], allowSingleFallback: false)
+            let cleanIdx = idxStr.trimmingCharacters(in: CharacterSet(charactersIn: "# "))
+            let idx = Int(cleanIdx)
+            let msg = MemoryStore.manageSelfState(
+                action: "remove",
+                field: "opinion",
+                value: value,
+                index: idx,
+                into: &payload
+            )
+            let isNoOpOrErr = msg.hasPrefix("Could not find")
+                || msg.hasPrefix("Specify ")
+                || msg.hasPrefix("Invalid ")
+            if !isNoOpOrErr {
+                scheduleVaultSave()
+            }
+            return msg
+
         case "self_state":
             let rawAction = firstArg(call, keys: ["action", "op", "mode"], allowSingleFallback: true)
             let lowerAction = rawAction.lowercased()
@@ -2323,7 +2418,7 @@ public final class AppState: ObservableObject {
             let value = firstArg(call, keys: ["value", "text", "trait", "opinion", "style_note", "appearance"], allowSingleFallback: false)
             let oldValue = firstArg(call, keys: ["old_value", "old", "match", "query"], allowSingleFallback: false)
             let idxStr = firstArg(call, keys: ["index", "idx"], allowSingleFallback: false)
-            let idx = Int(idxStr)
+            let idx = Int(idxStr.trimmingCharacters(in: CharacterSet(charactersIn: "# ")))
             let msg = MemoryStore.manageSelfState(
                 action: effAction,
                 field: effField,
@@ -2338,6 +2433,7 @@ public final class AppState: ObservableObject {
                 || msg.hasPrefix("Could not find")
                 || msg.hasPrefix("Specify ")
                 || msg.hasPrefix("Unknown ")
+                || msg.hasPrefix("Invalid ")
                 || msg.contains("is at capacity")
             if isMutating && !isNoOpOrErr {
                 scheduleVaultSave()
@@ -2345,18 +2441,50 @@ public final class AppState: ObservableObject {
             return msg
 
         case "update_self_traits":
+            let parseListArg: (String) -> [String] = { raw in
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return [] }
+                if trimmed.hasPrefix("["),
+                   let data = trimmed.data(using: .utf8),
+                   let arr = try? JSONSerialization.jsonObject(with: data) as? [Any] {
+                    return arr.map { String(describing: $0).trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                }
+                return [trimmed]
+            }
             let trait = firstArg(call, keys: ["trait"], allowSingleFallback: false)
             let style = firstArg(call, keys: ["style_note", "style"], allowSingleFallback: false)
             let opinion = firstArg(call, keys: ["opinion"], allowSingleFallback: false)
             let appearance = firstArg(call, keys: ["appearance", "look"], allowSingleFallback: false)
-            let msg = MemoryStore.updateCharacterGrowth(
-                trait: trait.isEmpty ? nil : trait,
-                styleNote: style.isEmpty ? nil : style,
-                opinion: opinion.isEmpty ? nil : opinion,
-                appearance: appearance.isEmpty ? nil : appearance,
-                into: &payload
-            )
-            scheduleVaultSave()
+            var reports: [String] = []
+            let removeOpinions = parseListArg(firstArg(call, keys: ["remove_opinion", "remove_opinions", "delete_opinions", "drop_opinions"], allowSingleFallback: false))
+            for rm in removeOpinions {
+                reports.append(MemoryStore.manageSelfState(action: "remove", field: "opinion", value: rm, into: &payload))
+            }
+            let removeTraits = parseListArg(firstArg(call, keys: ["remove_trait", "remove_traits", "delete_traits", "drop_traits"], allowSingleFallback: false))
+            for rm in removeTraits {
+                reports.append(MemoryStore.manageSelfState(action: "remove", field: "trait", value: rm, into: &payload))
+            }
+            if !trait.isEmpty || !style.isEmpty || !opinion.isEmpty || !appearance.isEmpty {
+                reports.append(MemoryStore.updateCharacterGrowth(
+                    trait: trait.isEmpty ? nil : trait,
+                    styleNote: style.isEmpty ? nil : style,
+                    opinion: opinion.isEmpty ? nil : opinion,
+                    appearance: appearance.isEmpty ? nil : appearance,
+                    into: &payload
+                ))
+            }
+            let addOpinions = parseListArg(firstArg(call, keys: ["add_opinions", "opinions"], allowSingleFallback: false))
+            for op in addOpinions {
+                reports.append(MemoryStore.manageSelfState(action: "add", field: "opinion", value: op, into: &payload))
+            }
+            let addTraits = parseListArg(firstArg(call, keys: ["add_traits", "traits"], allowSingleFallback: false))
+            for tr in addTraits {
+                reports.append(MemoryStore.manageSelfState(action: "add", field: "trait", value: tr, into: &payload))
+            }
+            let msg = reports.isEmpty ? "No changes specified." : reports.joined(separator: " ")
+            if !reports.isEmpty {
+                scheduleVaultSave()
+            }
             return msg
 
         case "manage_memory":

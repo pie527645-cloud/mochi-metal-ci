@@ -957,6 +957,7 @@ struct EP2ServerState {
     size_t seenNonceHead = 0u;
     size_t seenNonceCount = 0u;
 
+    std::atomic<bool> packLoading{false};
     std::mutex packMu;
     Q4PackState pack;
 };
@@ -1922,6 +1923,15 @@ int32_t mochi_ep2_set_model_dir(const char * dir_path) {
 
 int32_t mochi_ep2_load_q4_pack(const char * pack_dir, int32_t verify_sha) {
     if (!pack_dir || pack_dir[0] == '\0') return -1;
+    if (g_ep2().packLoading.exchange(true)) return -EBUSY;
+    struct PackLoadGuard {
+        std::atomic<bool> & flag;
+        ~PackLoadGuard() { flag.store(false); }
+    } loadGuard{ g_ep2().packLoading };
+    {
+        std::lock_guard<std::mutex> plk(g_ep2().packMu);
+        if (g_ep2().pack.loaded) return -EBUSY;
+    }
 
     std::string mpath = std::string(pack_dir) + "/q4ep_manifest.bin";
     struct stat msb{};
@@ -2058,9 +2068,27 @@ int32_t mochi_ep2_load_q4_pack(const char * pack_dir, int32_t verify_sha) {
             }
             CC_SHA256_CTX sc;
             if (verify_sha != 0) CC_SHA256_Init(&sc);
+            std::vector<size_t> packRecIdx;
+            packRecIdx.reserve(static_cast<size_t>(next.packs[p].n_records));
             for (size_t i = 0; i < next.recs.size(); ++i) {
+                if (next.recs[i].pack_id == p) packRecIdx.push_back(i);
+            }
+            if (static_cast<uint64_t>(packRecIdx.size()) != next.packs[p].n_records) {
+                close(pfd);
+                next.clear();
+                return -EINVAL;
+            }
+            std::sort(packRecIdx.begin(), packRecIdx.end(), [&](size_t a, size_t b) {
+                return next.recs[a].file_off < next.recs[b].file_off;
+            });
+            uint64_t expectedOff = 0ULL;
+            for (size_t i : packRecIdx) {
                 const MochiQ4EPPinRec & r = next.recs[i];
-                if (r.pack_id != p) continue;
+                if (r.file_off != expectedOff) {
+                    close(pfd);
+                    next.clear();
+                    return -EINVAL;
+                }
                 const MochiQ4EPLayerDesc & ld = next.descs[r.layer];
                 const uint32_t si = recSlab[i];
                 const uint64_t off = recOff[i];
@@ -2086,6 +2114,12 @@ int32_t mochi_ep2_load_q4_pack(const char * pack_dir, int32_t verify_sha) {
                 next.expLocs[li].buf_id = si;
                 next.residentBm[static_cast<size_t>(r.layer) * csyncRowBytes + (r.expert_id >> 3)] |=
                     static_cast<uint8_t>(1u << (r.expert_id & 7u));
+                expectedOff += static_cast<uint64_t>(ld.file_stride);
+            }
+            if (expectedOff != next.packs[p].file_size) {
+                close(pfd);
+                next.clear();
+                return -EINVAL;
             }
             close(pfd);
             if (verify_sha != 0) {
@@ -2100,9 +2134,18 @@ int32_t mochi_ep2_load_q4_pack(const char * pack_dir, int32_t verify_sha) {
     }
 
     next.loaded = true;
+    bool busy = false;
     {
         std::lock_guard<std::mutex> plk(g_ep2().packMu);
-        g_ep2().pack = std::move(next);
+        if (g_ep2().pack.loaded) {
+            busy = true;
+        } else {
+            g_ep2().pack = std::move(next);
+        }
+    }
+    if (busy) {
+        next.clear();
+        return -EBUSY;
     }
     return 0;
 }
