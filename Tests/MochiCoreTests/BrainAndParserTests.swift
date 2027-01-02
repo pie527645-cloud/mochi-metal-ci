@@ -592,7 +592,7 @@ final class BrainAndParserTests: XCTestCase {
             tH: 10.6, hourOfDay: 14.0, wanting: 0.6, tension: 0.2, lpEMA: 0.0, surprise: 0.1,
             ado: 0.2, tempC: 40.0, batteryPct: 100.0, userRepliedSinceLast: false, userActiveChat: false
         )
-        XCTAssertEqual(dmnDec.action, "DMN_INNER_DRIFT")
+        XCTAssertEqual(dmnDec.action, "WANDER")
     }
 
     func testWave5AutonomyReceiptsSelfStateAndContextCaps() {
@@ -857,7 +857,9 @@ final class BrainAndParserTests: XCTestCase {
         // 5. Monotonic provenance floor + pending_reflections + tainted note/fact guards.
         XCTAssertEqual(MemoryStore.minProvenanceTier(["user_teach", "single_web"]), "single_web")
         XCTAssertEqual(MemoryStore.minProvenanceTier(["single_web", "self_echo"]), "self_echo")
-        XCTAssertEqual(MemoryStore.minProvenanceTier(["chat", "archive"]), "archive")
+        XCTAssertEqual(MemoryStore.minProvenanceTier(["chat", "archive"]), "chat")
+        XCTAssertEqual(MemoryStore.minProvenanceTier(["archive", "chat"]), "archive")
+        XCTAssertEqual(MemoryStore.minProvenanceTier(["multi_domain_web", "chat"]), "chat")
 
         var refPayload = MochiVault.defaultPayload()
         let refID = MemoryStore.appendPendingReflection(

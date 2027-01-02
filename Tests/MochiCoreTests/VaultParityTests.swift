@@ -380,7 +380,7 @@ final class VaultParityTests: XCTestCase {
             tH: t0H + 0.1, hourOfDay: 14.1, wanting: 0.6, tension: 0.2, lpEMA: 0.0, surprise: 0.1,
             ado: 0.2, tempC: 40.0, batteryPct: 82.0, userRepliedSinceLast: false, userActiveChat: false
         )
-        XCTAssertEqual(dmn.action, "DMN_INNER_DRIFT")
+        XCTAssertEqual(dmn.action, "WANDER")
 
         var payload = MochiVault.defaultPayload()
         ACT247Controller.save(ctrl, into: &payload)
